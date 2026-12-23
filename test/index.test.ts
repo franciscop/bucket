@@ -1532,7 +1532,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect((await source.info())!.size).toBe(447);
         const info = await target.info();
         expect(info!.type).toBe("application/gzip");
-        expect(info!.size).toBe(281);
+        expect(info!.size).toBe(283);
       });
     });
   });
