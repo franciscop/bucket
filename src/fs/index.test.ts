@@ -241,6 +241,8 @@ describe("FileSystem folders are not files", () => {
       file.text().catch((err) => err.code);
     expect(await read(dir.file("sub"))).toBe("NOT_FOUND");
     expect(await read(dir.file("sub").slice(0, 1))).toBe("NOT_FOUND");
+    // Past the folder's own size, which is always the case on Windows (0)
+    expect(await read(dir.file("sub").slice(1e6, 1e6 + 1))).toBe("NOT_FOUND");
     await child.remove();
   });
 });

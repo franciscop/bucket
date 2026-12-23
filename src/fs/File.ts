@@ -53,7 +53,14 @@ export class FSFile extends BaseFile<FSContext> {
     const { start, end } = this.range;
     const fh = await node.fsp.open(this.#abs).catch(fsError);
     try {
-      const size = (await fh.stat()).size;
+      const stat = await fh.stat();
+      // Clamping to a folder's size can leave nothing to read, so no EISDIR
+      if (stat.isDirectory())
+        throw new BucketError(`${this.path} is a folder, not a file`, {
+          provider: this.provider,
+          code: "NOT_FOUND",
+        });
+      const size = stat.size;
       const from = Math.min(start, size);
       const to = end === undefined ? size : Math.min(end, size);
       const len = Math.max(0, to - from);
