@@ -9,14 +9,15 @@ import * as node from "../lib/node.ts";
 import type { BucketFile, FileInfo, WriteOptions } from "../lib/types.ts";
 
 // Map a Node filesystem error to a BucketError so `.code` is uniform with the
-// remote providers (ENOENT → NOT_FOUND, permission → FORBIDDEN).
+// remote providers (ENOENT → NOT_FOUND, permission → FORBIDDEN). A folder is
+// not a file, so reading one is NOT_FOUND too.
 export function fsError(err: unknown): never {
   if (err instanceof BucketError) throw err;
   const code = (err as NodeJS.ErrnoException).code;
   throw new BucketError((err as Error).message, {
     provider: "FILESYSTEM",
     code:
-      code === "ENOENT"
+      code === "ENOENT" || code === "EISDIR"
         ? "NOT_FOUND"
         : code === "EACCES" || code === "EPERM"
           ? "FORBIDDEN"
@@ -59,6 +60,8 @@ export class FSFile extends BaseFile<FSContext> {
       const buf = Buffer.alloc(len);
       if (len > 0) await fh.read(buf, 0, len, from);
       return buf;
+    } catch (err) {
+      return fsError(err);
     } finally {
       await fh.close();
     }
@@ -66,12 +69,16 @@ export class FSFile extends BaseFile<FSContext> {
 
   async info(opts?: ReadOptions): Promise<FileInfo | null> {
     throwIfAborted(opts?.signal);
-    let stat: { size: number; mtime: Date };
+    let stat: import("node:fs").Stats;
     try {
       stat = await node.fsp.stat(this.#abs);
-    } catch {
-      return null;
+    } catch (err) {
+      const { code } = err as NodeJS.ErrnoException;
+      // ENOTDIR: a parent in the path is a file, so nothing can exist there
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      return fsError(err);
     }
+    if (!stat.isFile()) return null;
     return {
       size: rangeSize(this.range, stat.size),
       type: getContentType(this.path) ?? null,

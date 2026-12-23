@@ -23,7 +23,9 @@ const tick = () => new Promise((r) => setTimeout(r, 50));
 describe("promiseToReadable", () => {
   it("reads ahead only as far as the consumer asks", async () => {
     const { source, state } = counted();
-    promiseToReadable(async () => source);
+    await promiseToReadable(async () => source)
+      .getReader()
+      .read();
     await tick();
     expect(state.pulled).toBeLessThan(5);
   });
@@ -38,8 +40,37 @@ describe("promiseToReadable", () => {
 
   it("cancels the source when the consumer cancels", async () => {
     const { source, state } = counted();
-    const stream = promiseToReadable(async () => source);
-    await stream.cancel();
+    const reader = promiseToReadable(async () => source).getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(state.cancelled).toBe(true);
+  });
+
+  it("never opens the source when nothing reads it", async () => {
+    let opened = 0;
+    const open = () =>
+      promiseToReadable(async () => {
+        opened++;
+        return counted().source;
+      });
+    open();
+    await open().cancel();
+    await tick();
+    expect(opened).toBe(0);
+  });
+
+  it("cancels a source that was still opening", async () => {
+    const { source, state } = counted();
+    const opening = Promise.withResolvers<void>();
+    const reader = promiseToReadable(async () => {
+      opening.resolve();
+      await tick();
+      return source;
+    }).getReader();
+    const read = reader.read();
+    await opening.promise;
+    await reader.cancel();
+    expect((await read).done).toBe(true);
     expect(state.cancelled).toBe(true);
   });
 

@@ -689,7 +689,7 @@ Returns a web `ReadableStream<Uint8Array>` of the file contents, synchronously:
 bucket.file("video.mp4").stream();
 ```
 
-Works in any runtime and matches `Blob.stream()`, so it plugs straight into `Response`, `pipeTo()`, and other web APIs.
+Works in any runtime and matches `Blob.stream()`, so it plugs straight into `Response`, `pipeTo()`, and other web APIs. Remote providers send the request on the first read, so a stream you never read downloads nothing.
 
 ```js
 const stream = bucket.file("video.mp4").stream();

@@ -317,20 +317,22 @@ var parse_default = parse;
 
 // src/lib/promiseToReadable.ts
 function promiseToReadable(work) {
-  const body = typeof work === "function" ? work() : work;
   let reader;
-  return new ReadableStream({
-    async pull(controller) {
-      reader ??= (await body).getReader();
-      const { done, value } = await reader.read();
-      if (done) controller.close();
-      else controller.enqueue(value);
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        reader ??= work().then((body) => body.getReader());
+        const { done, value } = await (await reader).read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      async cancel(reason) {
+        await (await reader)?.cancel(reason);
+      }
     },
-    async cancel(reason) {
-      reader ??= (await body).getReader();
-      await reader.cancel(reason);
-    }
-  });
+    // The default of 1 pulls on creation, before anyone reads.
+    { highWaterMark: 0 }
+  );
 }
 
 // src/lib/publicUrl.ts
@@ -823,7 +825,7 @@ function fsError(err) {
   const code = err.code;
   throw new BucketError(err.message, {
     provider: "FILESYSTEM",
-    code: code === "ENOENT" ? "NOT_FOUND" : code === "EACCES" || code === "EPERM" ? "FORBIDDEN" : "UNKNOWN",
+    code: code === "ENOENT" || code === "EISDIR" ? "NOT_FOUND" : code === "EACCES" || code === "EPERM" ? "FORBIDDEN" : "UNKNOWN",
     cause: err
   });
 }
@@ -856,6 +858,8 @@ var FSFile = class extends BaseFile {
       const buf = Buffer.alloc(len);
       if (len > 0) await fh.read(buf, 0, len, from);
       return buf;
+    } catch (err) {
+      return fsError(err);
     } finally {
       await fh.close();
     }
@@ -865,9 +869,12 @@ var FSFile = class extends BaseFile {
     let stat;
     try {
       stat = await fsp.stat(this.#abs);
-    } catch {
-      return null;
+    } catch (err) {
+      const { code } = err;
+      if (code === "ENOENT" || code === "ENOTDIR") return null;
+      return fsError(err);
     }
+    if (!stat.isFile()) return null;
     return {
       size: rangeSize(this.range, stat.size),
       type: getContentType(this.path) ?? null,

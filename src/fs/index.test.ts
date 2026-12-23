@@ -223,3 +223,45 @@ describe("FileSystem streaming writes", () => {
     }
   });
 });
+
+describe("FileSystem folders are not files", () => {
+  const dir = bucket.folder("not-a-file");
+
+  it("info() and exists() report a folder as missing", async () => {
+    const child = await dir.file("sub/a.txt").write("hi");
+    expect(await dir.file("sub").info()).toBe(null);
+    expect(await dir.file("sub").exists()).toBe(false);
+    expect(await child.exists()).toBe(true);
+    await child.remove();
+  });
+
+  it("reading a folder rejects with NOT_FOUND", async () => {
+    const child = await dir.file("sub/b.txt").write("hi");
+    const read = (file: { text(): Promise<string> }) =>
+      file.text().catch((err) => err.code);
+    expect(await read(dir.file("sub"))).toBe("NOT_FOUND");
+    expect(await read(dir.file("sub").slice(0, 1))).toBe("NOT_FOUND");
+    await child.remove();
+  });
+});
+
+describe("FileSystem info() errors", () => {
+  it("returns null when a parent in the path is a file", async () => {
+    const parent = await bucket.file("info-parent.txt").write("hi");
+    expect(await bucket.file("info-parent.txt/child").info()).toBe(null);
+    await parent.remove();
+  });
+
+  it("throws anything other than a missing file", async () => {
+    const denied = Object.assign(new Error("denied"), { code: "EACCES" });
+    const stat = spyOn(fs.promises, "stat").mockRejectedValue(denied);
+    try {
+      const file = bucket.file("private.txt");
+      const code = (err: { code?: string }) => err.code;
+      expect(await file.info().catch(code)).toBe("FORBIDDEN");
+      expect(await file.exists().catch(code)).toBe("FORBIDDEN");
+    } finally {
+      stat.mockRestore();
+    }
+  });
+});
