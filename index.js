@@ -384,11 +384,12 @@ var Http = class {
         body: options.body
       };
       const req = options.auth === false ? plain : await authorize2(plain);
+      const headers = req.method === "HEAD" ? { ...req.headers, "Accept-Encoding": "identity" } : req.headers;
       let res;
       try {
         res = await request(provider, options.what ?? method, req.url, {
           method: req.method,
-          headers: req.headers,
+          headers,
           body: req.body,
           signal: options.signal
         });

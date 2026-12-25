@@ -199,13 +199,19 @@ export class Http {
         body: options.body,
       };
       const req = options.auth === false ? plain : await authorize(plain);
+      // Cloudflare leaves the size out of a response that it compresses. Added
+      // after signing, since proxies can change this header.
+      const headers =
+        req.method === "HEAD"
+          ? { ...req.headers, "Accept-Encoding": "identity" }
+          : req.headers;
       // Only the transport goes in the try: a bad status is decided below, so
       // that throwing on a 403 can never look like a network failure to retry.
       let res: Response;
       try {
         res = await request(provider, options.what ?? method, req.url, {
           method: req.method,
-          headers: req.headers,
+          headers,
           body: req.body as BodyInit | undefined,
           signal: options.signal,
         });
