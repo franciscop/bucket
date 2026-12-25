@@ -1,18 +1,14 @@
-# Bugs before 1.0
+# After 1.0
 
-"From reading" means found in the code but not reproduced.
+There are no known bugs left before 1.0.
 
-## Postponed
+## Batch deletes on Azure and GCS
 
-### 7. Unlimited parallel deletes
+`bucket.remove()` on Azure and GCS sends one request per file, up to 50 at once.
 
-`bucket.remove()` on GCS, Azure and B2 starts one request per file, all at once.
+**Proposal:** use their batch requests, of up to 256 files on Azure and 100 on GCS. Both limits still need checking in their docs.
 
-**To decide:** the right approach depends on each provider: its rate limits, whether it has a batch delete, and whether its deletes are retried.
-
-## After 1.0
-
-### 20. Write plain objects and arrays as JSON
+## Write plain objects and arrays as JSON
 
 `write({ name: "Ana" })` throws `INVALID_CONTENT`.
 

@@ -275,7 +275,9 @@ try {
 
 Only errors from this step carry them. If listing the files fails, or you abort, neither is set. It is safe to call it again with the same filter, which finds only the files that are left.
 
-On S3 and R2 the deletion is batched into as few requests as possible, and if one of those requests fails the next ones are not sent.
+On S3, R2 and Backblaze it deletes up to 1000 files per request, and on the other providers up to 50 files at the same time. If one of those requests fails on S3 or R2, the next ones are not sent.
+
+Backblaze only accepts these larger requests with an application key that is not the master key. With the master key it removes the files one by one, which is slower for a large folder.
 
 Removing is about the path, not the bytes. Afterwards the path stops resolving
 everywhere: `.exists()` is `false`, reads throw `NOT_FOUND`, `.info()` is
@@ -1574,9 +1576,9 @@ Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-reada
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Failed connections and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, removals on Backblaze, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3, R2 and Backblaze.
+Failed connections and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3, R2 and Backblaze.
 
-Uploads to Backblaze are the exception: it expects them to be repeated, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. A connection that fails while you are reading a file is not retried.
+Uploads and removals on Backblaze are the exception: they are safe to repeat, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. A connection that fails while you are reading a file is not retried.
 
 ```js
 import { BucketError } from "bucket";

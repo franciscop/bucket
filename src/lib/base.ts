@@ -35,6 +35,9 @@ import type {
   WriteOptions,
 } from "./types.ts";
 
+/** Files that a bulk remove() deletes at once, without a batch delete. */
+const MAX_REMOVES = 50;
+
 /** What every provider's context carries, whatever else it adds. */
 export interface FileContext {
   /** Label for error messages and `BucketError.provider`. */
@@ -447,16 +450,19 @@ export abstract class BaseBucket<
     opts?: ReadOptions,
   ): Promise<FailedFile[]> {
     const failed: FailedFile[] = [];
-    await Promise.all(
-      files.map(async (file) => {
+    // Shared, so each worker takes the next file that nobody has.
+    const queue = files.values();
+    const work = async () => {
+      for (const file of queue)
         try {
           await file.remove(opts);
         } catch (err) {
           throwIfAborted(opts?.signal);
           failed.push({ file, error: this.failure(err) });
         }
-      }),
-    );
+    };
+    const workers = Math.min(files.length, MAX_REMOVES);
+    await Promise.all(Array.from({ length: workers }, work));
     return failed;
   }
 

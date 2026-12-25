@@ -1,15 +1,9 @@
 import { sha1hex } from "../lib/webcrypto.ts";
-import type BucketError from "../lib/BucketError.ts";
 import { encodeKey } from "../lib/encodeKey.ts";
 import metaFromHeaders, { metaExtras } from "../lib/meta.ts";
 import { publicUrlFrom } from "../lib/publicUrl.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import {
-  backoff,
-  isTransient,
-  type Http,
-  type SendOptions,
-} from "../lib/http.ts";
+import { retry, type Http, type SendOptions } from "../lib/http.ts";
 import { rangeHeader, rangeSize } from "../lib/range.ts";
 import { metaHeaders } from "../lib/writeMeta.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
@@ -25,9 +19,20 @@ interface B2UploadAuth {
 export interface B2Context extends FileContext {
   session: B2Session;
   http: Http;
+  /** Signs for the S3-compatible API, with the same keys. */
+  s3: Http;
 }
 
-const UPLOAD_ATTEMPTS = 5;
+// B2 sends this on every private file that has no Cache-Control of its own.
+const NO_CACHE = "max-age=0, no-cache, no-store";
+
+const decode = (value: string): string => {
+  try {
+    return decodeURIComponent(value.replaceAll("+", " "));
+  } catch {
+    return value;
+  }
+};
 
 export class B2File extends BaseFile<B2Context> {
   // The download-by-name URL, only known once the account has authorized.
@@ -69,31 +74,24 @@ export class B2File extends BaseFile<B2Context> {
     signal?: AbortSignal,
   ): Promise<string> {
     const sha1 = await sha1hex(data);
-    for (let attempt = 1; ; attempt++) {
+    await retry(async () => {
       const auth = await this.#uploadAuth(query, signal);
-      try {
-        const res = await this.ctx.http.post(auth.uploadUrl, {
-          // The URL's own token replaces the account's.
-          auth: false,
-          body: data,
-          headers: {
-            Authorization: auth.authorizationToken,
-            "X-Bz-Content-Sha1": sha1,
-            "Content-Length": String(data.length),
-            ...headers,
-          },
-          signal,
-          what: "upload",
-        });
-        await res.json();
-        return sha1;
-      } catch (err) {
-        const timedOut = (err as BucketError).status === 408;
-        if (attempt >= UPLOAD_ATTEMPTS || !(timedOut || isTransient(err)))
-          throw err;
-      }
-      await backoff(attempt, signal);
-    }
+      const res = await this.ctx.http.post(auth.uploadUrl, {
+        // The URL's own token replaces the account's.
+        auth: false,
+        body: data,
+        headers: {
+          Authorization: auth.authorizationToken,
+          "X-Bz-Content-Sha1": sha1,
+          "Content-Length": String(data.length),
+          ...headers,
+        },
+        signal,
+        what: "upload",
+      });
+      await res.json();
+    }, signal);
+    return sha1;
   }
 
   protected async fetch(opts?: ReadOptions): Promise<Response> {
@@ -116,6 +114,11 @@ export class B2File extends BaseFile<B2Context> {
     });
     if (res.status === 404) return null;
     const ts = res.headers.get("x-bz-upload-timestamp");
+    const cacheControl = res.headers.get("cache-control");
+    const metadata = metaFromHeaders(res.headers, "x-bz-info-", (k) =>
+      k.startsWith("b2-"),
+    );
+    for (const key in metadata) metadata[key] = decode(metadata[key]);
     return {
       size: rangeSize(
         this.range,
@@ -124,12 +127,10 @@ export class B2File extends BaseFile<B2Context> {
       type: res.headers.get("content-type"),
       modified: ts ? new Date(Number(ts)) : new Date(),
       version: res.headers.get("x-bz-file-id"),
-      metadata: metaFromHeaders(res.headers, "x-bz-info-", (k) =>
-        k.startsWith("b2-"),
-      ),
+      metadata,
       ...metaExtras(
-        res.headers.get("x-bz-info-b2-cache-control"),
-        res.headers.get("x-bz-info-b2-content-disposition"),
+        cacheControl === NO_CACHE ? null : cacheControl,
+        res.headers.get("content-disposition"),
       ),
     };
   }
@@ -152,12 +153,12 @@ export class B2File extends BaseFile<B2Context> {
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const auth = await this.ctx.session.get();
     const headers: Record<string, string> = {
-      // B2 requires the name percent-encoded; raw, "?" and non-ASCII break.
+      // B2 requires the name and the info percent-encoded.
       "X-Bz-File-Name": encodeKey(this.path),
       "Content-Type": this.#type(options),
     };
     for (const [k, v] of Object.entries(this.#fileInfo(options)))
-      headers[`X-Bz-Info-${k}`] = v;
+      headers[`X-Bz-Info-${k}`] = encodeURIComponent(v);
     await this.#upload(
       "b2_get_upload_url?bucketId=" + auth.bucketId,
       data,
@@ -243,19 +244,20 @@ export class B2File extends BaseFile<B2Context> {
     // stops the path resolving and keeps the history for lifecycle rules.
     // A move relies on this too: it must never destroy history that removing
     // the same file would have kept.
-    const res = await this.#api(
-      "b2_hide_file",
-      { bucketId: auth.bucketId, fileName: this.path },
-      { signal: opts?.signal, raw: true },
-    );
-    if (!res.ok) {
+    await retry(async () => {
+      const res = await this.#api(
+        "b2_hide_file",
+        { bucketId: auth.bucketId, fileName: this.path },
+        { signal: opts?.signal, raw: true },
+      );
+      if (res.ok) return;
       // Already hidden, or never there: a no-op, and no second hide marker
       const { code } = (await res.json().catch(() => ({}))) as {
         code?: string;
       };
-      if (!/file_not_present|no_such_file/.test(code ?? ""))
+      if (!/already_hidden|file_not_present|no_such_file/.test(code ?? ""))
         this.check(res, "b2_hide_file");
-    }
+    }, opts?.signal);
   }
 
   protected async canonicalUrl() {

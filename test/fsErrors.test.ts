@@ -1,5 +1,5 @@
 // Node's own errors must come out as BucketError, like on every provider.
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, promises, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -42,6 +42,31 @@ describe("FileSystem errors", () => {
       ])
         expect(await codeOf(write)).toBe("CONFLICT");
       expect(await bucket.file("a.txt").text()).toBe("hello");
+      expect(readdirSync(root).sort()).toEqual(["a.txt", "folder"]);
+    });
+
+  for (const [path, code] of [
+    ["folder", "CONFLICT"],
+    ["a.txt", "FORBIDDEN"],
+  ])
+    it(`writing ${path} is ${code} when Windows answers EPERM`, async () => {
+      const source = await bucket.file("source.txt").write("x");
+      const { rename } = promises;
+      promises.rename = async () => {
+        throw Object.assign(new Error("EPERM: rename"), { code: "EPERM" });
+      };
+      try {
+        const file = bucket.file(path);
+        for (const write of [
+          () => file.write("x"),
+          () => file.write(new Blob(["x"]).stream()),
+          () => source.moveTo(file),
+        ])
+          expect(await codeOf(write)).toBe(code);
+      } finally {
+        promises.rename = rename;
+        await source.remove();
+      }
       expect(readdirSync(root).sort()).toEqual(["a.txt", "folder"]);
     });
 

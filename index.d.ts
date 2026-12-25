@@ -465,7 +465,6 @@ interface S3Context extends FileContext {
 	http: Http;
 }
 declare class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
-	#private;
 	readonly type: string;
 	constructor(ctx: S3Context);
 	protected make(key: string): S3LikeFile;
@@ -713,6 +712,8 @@ interface B2Auth {
 	/** Download origin, with a trailing slash. */
 	base: string;
 	absoluteMinimumPartSize: number;
+	/** The bucket in the S3-compatible API; "" when the account has none. */
+	s3Url: string;
 }
 declare class B2Session {
 	#private;
@@ -726,6 +727,8 @@ declare class B2Session {
 interface B2Context extends FileContext {
 	session: B2Session;
 	http: Http;
+	/** Signs for the S3-compatible API, with the same keys. */
+	s3: Http;
 }
 declare class B2File extends BaseFile<B2Context> {
 	#private;
@@ -758,6 +761,7 @@ declare class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
 	protected make(key: string): B2File;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
 	protected pages(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<B2File[], void, unknown>;
+	protected removeAll(files: B2File[], opts?: ReadOptions): Promise<FailedFile[]>;
 }
 /**
  * Create a Backblaze B2 bucket handle.

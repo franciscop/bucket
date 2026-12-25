@@ -130,12 +130,30 @@ export class FSFile extends BaseFile<FSContext> {
     await node.fsp.mkdir(dir, { recursive: true }).catch(writeError);
   }
 
+  // Renames a file into this one. A folder in its place has a different error
+  // on each system, and Windows reports it as missing permissions.
+  async #replaceWith(from: string): Promise<void> {
+    try {
+      await node.fsp.rename(from, this.#abs);
+    } catch (err) {
+      const { code, message } = err as NodeJS.ErrnoException;
+      if (code === "ENOENT" || code === "EXDEV") throw err;
+      const stat = await node.fsp.stat(this.#abs).catch(() => null);
+      if (!stat?.isDirectory()) throw err;
+      throw new BucketError(message, {
+        provider: this.provider,
+        code: "CONFLICT",
+        cause: err,
+      });
+    }
+  }
+
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const tmp = this.#tmp();
     try {
       await this.#mkdir();
       await node.fsp.writeFile(tmp, data, { signal: options.signal });
-      await node.fsp.rename(tmp, this.#abs);
+      await this.#replaceWith(tmp);
     } catch (err) {
       await node.fsp.unlink(tmp).catch(() => {});
       return writeError(err);
@@ -178,7 +196,7 @@ export class FSFile extends BaseFile<FSContext> {
     dst.assertWhole("moveTo");
     await dst.#mkdir();
     try {
-      await node.fsp.rename(this.#abs, dst.#abs);
+      await dst.#replaceWith(this.#abs);
     } catch (err) {
       // Another disk: nothing to rename, so copy and delete
       if ((err as NodeJS.ErrnoException).code === "EXDEV")
@@ -252,7 +270,7 @@ export class FSFile extends BaseFile<FSContext> {
     // Stream into a temp sibling and rename on close: readers never observe
     // a half-written file, and a failed or aborted write leaves the previous
     // content (or absence) untouched.
-    const finalPath = this.#abs;
+    const commit = () => this.#replaceWith(tmpPath);
     const tmpPath = this.#tmp();
     let writer: import("node:fs").WriteStream | null = null;
     let failed: Error | null = null;
@@ -314,7 +332,7 @@ export class FSFile extends BaseFile<FSContext> {
           });
           if (failed) throw failed;
           throwIfAborted(options?.signal);
-          await node.fsp.rename(tmpPath, finalPath);
+          await commit();
         } catch (err) {
           return rethrow(err);
         }

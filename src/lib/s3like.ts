@@ -3,8 +3,8 @@
 // and in whether the storage endpoint doubles as a public URL.
 import signS3 from "./signS3.ts";
 import { encodeKey } from "./encodeKey.ts";
-import { escapeXml, unescapeXml, extractTags, getTag } from "./xml.ts";
-import { sha256base64 } from "./webcrypto.ts";
+import { unescapeXml, extractTags, getTag } from "./xml.ts";
+import deleteObjects, { MAX_DELETE } from "./deleteObjects.ts";
 import { scope } from "./prefix.ts";
 import BucketError, { type FailedFile } from "./BucketError.ts";
 import { address } from "./config.ts";
@@ -129,54 +129,24 @@ export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
     } while (token);
   }
 
-  // DeleteObjects: up to 1000 keys per request, each with its own outcome.
   protected async removeAll(files: S3LikeFile[], opts?: ReadOptions) {
+    const { provider, http } = this.ctx;
+    const url = makeUrl(this.ctx);
+    const signal = opts?.signal;
     const failed: FailedFile[] = [];
-    for (let i = 0; i < files.length; i += 1000) {
-      const batch = files.slice(i, i + 1000);
-      let xml: string;
+    for (let i = 0; i < files.length; i += MAX_DELETE) {
+      const batch = files.slice(i, i + MAX_DELETE);
       try {
-        xml = await this.#removeBatch(batch, opts);
+        const options = { provider, http, url, signal };
+        failed.push(...(await deleteObjects(batch, options)));
       } catch (err) {
-        throwIfAborted(opts?.signal);
+        throwIfAborted(signal);
         // The next batches would likely fail too, so none of them is tried.
         const error = this.failure(err);
         return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
       }
-      const key = (tag: string) => unescapeXml(getTag(tag, "Key"));
-      const deleted = new Set(extractTags(xml, "Deleted").map(key));
-      const errors = new Map(
-        extractTags(xml, "Error").map((tag) => [key(tag), getTag(tag, "Code")]),
-      );
-      for (const file of batch) {
-        const code = errors.get(file.path);
-        if (deleted.has(file.path) || code === "NoSuchKey") continue;
-        const { provider } = this.ctx;
-        const error = new BucketError(code || "not confirmed as removed", {
-          provider,
-          code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN",
-        });
-        failed.push({ file, error });
-      }
     }
     return failed;
-  }
-
-  async #removeBatch(batch: S3LikeFile[], opts?: ReadOptions): Promise<string> {
-    const keys = batch.map(
-      (f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`,
-    );
-    const body = `<Delete>${keys.join("")}</Delete>`;
-    const url = new URL(makeUrl(this.ctx));
-    url.searchParams.set("delete", "");
-    const res = await this.ctx.http.post(url.toString(), {
-      body,
-      // Required body integrity header; S3/R2/MinIO 400 without it.
-      headers: { "x-amz-checksum-sha256": await sha256base64(body) },
-      signal: opts?.signal,
-      what: "delete",
-    });
-    return res.text();
   }
 }
 

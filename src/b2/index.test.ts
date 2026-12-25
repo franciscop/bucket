@@ -591,9 +591,9 @@ describe("B2 file().info()", () => {
           makeResponse(null, 200, {
             "content-length": "5",
             "content-type": "text/plain",
-            "x-bz-info-b2-cache-control": "max-age=60",
-            "x-bz-info-b2-content-disposition": "inline",
-            "x-bz-info-owner": "ana",
+            "cache-control": "max-age=60",
+            "content-disposition": "inline",
+            "x-bz-info-owner": "ana+b%2Bc+100%25",
           }),
         );
       return Promise.resolve(makeResponse(null));
@@ -601,8 +601,19 @@ describe("B2 file().info()", () => {
     const info = await bucket.file("hello.txt").info();
     expect(info!.cacheControl).toBe("max-age=60");
     expect(info!.disposition).toBe("inline");
-    // The b2-* entries are B2's own, not user metadata
-    expect(info!.metadata).toEqual({ owner: "ana" });
+    expect(info!.metadata).toEqual({ owner: "ana b+c 100%" });
+  });
+
+  it("does not report the Cache-Control that B2 adds by itself", async () => {
+    const bucket = await makeBucket(() =>
+      Promise.resolve(
+        makeResponse(null, 200, {
+          "cache-control": "max-age=0, no-cache, no-store",
+        }),
+      ),
+    );
+    const info = await bucket.file("hello.txt").info();
+    expect(info).not.toHaveProperty("cacheControl");
   });
 
   it("returns null when the HEAD 404s", async () => {

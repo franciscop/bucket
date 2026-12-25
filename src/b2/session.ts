@@ -17,6 +17,8 @@ export interface B2Auth {
   /** Download origin, with a trailing slash. */
   base: string;
   absoluteMinimumPartSize: number;
+  /** The bucket in the S3-compatible API; "" when the account has none. */
+  s3Url: string;
 }
 
 // b2_authorize_account. `allowed` describes what the application key may do:
@@ -27,6 +29,7 @@ interface B2AuthResponse {
   authorizationToken: string;
   apiUrl: string;
   downloadUrl: string;
+  s3ApiUrl?: string;
   absoluteMinimumPartSize?: number;
   allowed: {
     capabilities?: string[];
@@ -68,6 +71,13 @@ async function authorize(
     absoluteMinimumPartSize: data.absoluteMinimumPartSize ?? 5 * 1024 * 1024,
   };
 
+  const done = (bucketId: string, bucketName: string): B2Auth => ({
+    ...auth,
+    bucketId,
+    bucketName,
+    s3Url: data.s3ApiUrl ? `${data.s3ApiUrl}/${bucketName}` : "",
+  });
+
   // A bucket-restricted key already tells us the bucket: use it, and make sure
   // it is the one that was asked for instead of silently working on another.
   const allowedId = data.allowed?.bucketId ?? "";
@@ -77,12 +87,11 @@ async function authorize(
       authError(
         `B2 key is restricted to the bucket "${allowedName}", so it cannot be used for "${name}"`,
       );
-    return { ...auth, bucketId: allowedId, bucketName: allowedName || name };
+    return done(allowedId, allowedName || name);
   }
 
   // A re-authorization already knows the id, so skip the lookup below.
-  if (knownBucketId)
-    return { ...auth, bucketId: knownBucketId, bucketName: name };
+  if (knownBucketId) return done(knownBucketId, name);
 
   // Otherwise the id has to be looked up by name, which needs both a name and
   // the listBuckets capability.
@@ -116,7 +125,7 @@ async function authorize(
     authError(
       `B2 bucket "${name}" does not exist, or this key cannot access it`,
     );
-  return { ...auth, bucketId: found!.bucketId, bucketName: name };
+  return done(found!.bucketId, name);
 }
 
 export class B2Session {

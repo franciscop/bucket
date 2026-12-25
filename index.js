@@ -288,7 +288,7 @@ async function writeChunked(target, data) {
 // src/lib/http.ts
 var RETRIABLE = /* @__PURE__ */ new Set([429, 500, 502, 503, 504]);
 var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
-var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
+var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || err.status === 408 || RETRIABLE.has(err.status ?? 0));
 var backoff = (attempt, signal) => new Promise((resolve) => {
   const done = () => {
     clearTimeout(timer);
@@ -300,6 +300,17 @@ var backoff = (attempt, signal) => new Promise((resolve) => {
   signal?.addEventListener("abort", done);
   if (signal?.aborted) done();
 });
+async function retry(fn, signal) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= 5 || !isTransient(err)) throw err;
+    }
+    await backoff(attempt, signal);
+    throwIfAborted(signal);
+  }
+}
 function connectionError(err, provider, what, signal) {
   if (err instanceof BucketError) throw err;
   try {
@@ -694,6 +705,7 @@ function metaHeaders(meta, names) {
 }
 
 // src/lib/base.ts
+var MAX_REMOVES = 50;
 var hide = (target, key, value) => {
   Object.defineProperty(target, key, { value, writable: true });
 };
@@ -958,16 +970,18 @@ var BaseBucket = class {
    * Overridden where the provider has a batch delete. */
   async removeAll(files, opts) {
     const failed = [];
-    await Promise.all(
-      files.map(async (file) => {
+    const queue = files.values();
+    const work = async () => {
+      for (const file of queue)
         try {
           await file.remove(opts);
         } catch (err) {
           throwIfAborted(opts?.signal);
           failed.push({ file, error: this.failure(err) });
         }
-      })
-    );
+    };
+    const workers = Math.min(files.length, MAX_REMOVES);
+    await Promise.all(Array.from({ length: workers }, work));
     return failed;
   }
   failure(err) {
@@ -1143,12 +1157,29 @@ var FSFile = class _FSFile extends BaseFile {
     const dir = path.dirname(this.#abs);
     await fsp.mkdir(dir, { recursive: true }).catch(writeError);
   }
+  // Renames a file into this one. A folder in its place has a different error
+  // on each system, and Windows reports it as missing permissions.
+  async #replaceWith(from) {
+    try {
+      await fsp.rename(from, this.#abs);
+    } catch (err) {
+      const { code, message } = err;
+      if (code === "ENOENT" || code === "EXDEV") throw err;
+      const stat = await fsp.stat(this.#abs).catch(() => null);
+      if (!stat?.isDirectory()) throw err;
+      throw new BucketError(message, {
+        provider: this.provider,
+        code: "CONFLICT",
+        cause: err
+      });
+    }
+  }
   async put(data, options) {
     const tmp = this.#tmp();
     try {
       await this.#mkdir();
       await fsp.writeFile(tmp, data, { signal: options.signal });
-      await fsp.rename(tmp, this.#abs);
+      await this.#replaceWith(tmp);
     } catch (err) {
       await fsp.unlink(tmp).catch(() => {
       });
@@ -1184,7 +1215,7 @@ var FSFile = class _FSFile extends BaseFile {
     dst.assertWhole("moveTo");
     await dst.#mkdir();
     try {
-      await fsp.rename(this.#abs, dst.#abs);
+      await dst.#replaceWith(this.#abs);
     } catch (err) {
       if (err.code === "EXDEV")
         return super.moveTo(dst, opts);
@@ -1243,7 +1274,7 @@ var FSFile = class _FSFile extends BaseFile {
   }
   writable(options) {
     this.assertWhole("writable");
-    const finalPath = this.#abs;
+    const commit = () => this.#replaceWith(tmpPath);
     const tmpPath = this.#tmp();
     let writer = null;
     let failed = null;
@@ -1300,7 +1331,7 @@ var FSFile = class _FSFile extends BaseFile {
           });
           if (failed) throw failed;
           throwIfAborted(options?.signal);
-          await fsp.rename(tmpPath, finalPath);
+          await commit();
         } catch (err) {
           return rethrow2(err);
         }
@@ -1556,6 +1587,40 @@ var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all
   return ENTITIES[entity] ?? all;
 });
 
+// src/lib/deleteObjects.ts
+var MAX_DELETE = 1e3;
+async function deleteObjects(files, options) {
+  const { provider, http, url, signal } = options;
+  const keys = files.map(
+    (f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`
+  );
+  const body = `<Delete>${keys.join("")}</Delete>`;
+  const res = await http.post(`${url}?delete=`, {
+    body,
+    // Required body integrity header; S3/R2/MinIO 400 without it.
+    headers: { "x-amz-checksum-sha256": await sha256base64(body) },
+    signal,
+    what: "delete"
+  });
+  const xml = await res.text();
+  const key = (tag) => unescapeXml(getTag(tag, "Key"));
+  const deleted = new Set(extractTags(xml, "Deleted").map(key));
+  const errors = new Map(
+    extractTags(xml, "Error").map((tag) => [key(tag), getTag(tag, "Code")])
+  );
+  const failed = [];
+  for (const file of files) {
+    const code = errors.get(file.path);
+    if (deleted.has(file.path) || code === "NoSuchKey") continue;
+    const error = new BucketError(code || "not confirmed as removed", {
+      provider,
+      code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN"
+    });
+    failed.push({ file, error });
+  }
+  return failed;
+}
+
 // src/lib/presignS3.ts
 async function presignS3(url, method, auth, expiresSeconds) {
   const u = new URL(url);
@@ -1752,52 +1817,23 @@ var S3LikeBucket = class extends BaseBucket {
       token = getTag(xml, "IsTruncated") === "true" ? getTag(xml, "NextContinuationToken") : void 0;
     } while (token);
   }
-  // DeleteObjects: up to 1000 keys per request, each with its own outcome.
   async removeAll(files, opts) {
+    const { provider, http } = this.ctx;
+    const url = makeUrl(this.ctx);
+    const signal = opts?.signal;
     const failed = [];
-    for (let i = 0; i < files.length; i += 1e3) {
-      const batch = files.slice(i, i + 1e3);
-      let xml;
+    for (let i = 0; i < files.length; i += MAX_DELETE) {
+      const batch = files.slice(i, i + MAX_DELETE);
       try {
-        xml = await this.#removeBatch(batch, opts);
+        const options = { provider, http, url, signal };
+        failed.push(...await deleteObjects(batch, options));
       } catch (err) {
-        throwIfAborted(opts?.signal);
+        throwIfAborted(signal);
         const error = this.failure(err);
         return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
       }
-      const key = (tag) => unescapeXml(getTag(tag, "Key"));
-      const deleted = new Set(extractTags(xml, "Deleted").map(key));
-      const errors = new Map(
-        extractTags(xml, "Error").map((tag) => [key(tag), getTag(tag, "Code")])
-      );
-      for (const file of batch) {
-        const code = errors.get(file.path);
-        if (deleted.has(file.path) || code === "NoSuchKey") continue;
-        const { provider } = this.ctx;
-        const error = new BucketError(code || "not confirmed as removed", {
-          provider,
-          code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN"
-        });
-        failed.push({ file, error });
-      }
     }
     return failed;
-  }
-  async #removeBatch(batch, opts) {
-    const keys = batch.map(
-      (f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`
-    );
-    const body = `<Delete>${keys.join("")}</Delete>`;
-    const url = new URL(makeUrl(this.ctx));
-    url.searchParams.set("delete", "");
-    const res = await this.ctx.http.post(url.toString(), {
-      body,
-      // Required body integrity header; S3/R2/MinIO 400 without it.
-      headers: { "x-amz-checksum-sha256": await sha256base64(body) },
-      signal: opts?.signal,
-      what: "delete"
-    });
-    return res.text();
   }
 };
 var S3LikeFile = class extends BaseFile {
@@ -2919,6 +2955,12 @@ async function authorize(id, secret, name, knownBucketId = "") {
     base: data.downloadUrl.replace(/\/$/, "") + "/",
     absoluteMinimumPartSize: data.absoluteMinimumPartSize ?? 5 * 1024 * 1024
   };
+  const done = (bucketId2, bucketName) => ({
+    ...auth,
+    bucketId: bucketId2,
+    bucketName,
+    s3Url: data.s3ApiUrl ? `${data.s3ApiUrl}/${bucketName}` : ""
+  });
   const allowedId = data.allowed?.bucketId ?? "";
   const allowedName = data.allowed?.bucketName ?? "";
   if (allowedId) {
@@ -2926,10 +2968,9 @@ async function authorize(id, secret, name, knownBucketId = "") {
       authError(
         `B2 key is restricted to the bucket "${allowedName}", so it cannot be used for "${name}"`
       );
-    return { ...auth, bucketId: allowedId, bucketName: allowedName || name };
+    return done(allowedId, allowedName || name);
   }
-  if (knownBucketId)
-    return { ...auth, bucketId: knownBucketId, bucketName: name };
+  if (knownBucketId) return done(knownBucketId, name);
   if (!name)
     authError(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to BackBlaze() or set B2_BUCKET"
@@ -2953,7 +2994,7 @@ async function authorize(id, secret, name, knownBucketId = "") {
     authError(
       `B2 bucket "${name}" does not exist, or this key cannot access it`
     );
-  return { ...auth, bucketId: found.bucketId, bucketName: name };
+  return done(found.bucketId, name);
 }
 var B2Session = class {
   #id;
@@ -3003,7 +3044,14 @@ var B2Session = class {
 };
 
 // src/b2/File.ts
-var UPLOAD_ATTEMPTS = 5;
+var NO_CACHE = "max-age=0, no-cache, no-store";
+var decode2 = (value) => {
+  try {
+    return decodeURIComponent(value.replaceAll("+", " "));
+  } catch {
+    return value;
+  }
+};
 var B2File = class extends BaseFile {
   // The download-by-name URL, only known once the account has authorized.
   async #downloadUrl() {
@@ -3033,31 +3081,24 @@ var B2File = class extends BaseFile {
   // points to one server, which may be busy, so each attempt needs a new one.
   async #upload(query, data, headers, signal) {
     const sha1 = await sha1hex(data);
-    for (let attempt = 1; ; attempt++) {
+    await retry(async () => {
       const auth = await this.#uploadAuth(query, signal);
-      try {
-        const res = await this.ctx.http.post(auth.uploadUrl, {
-          // The URL's own token replaces the account's.
-          auth: false,
-          body: data,
-          headers: {
-            Authorization: auth.authorizationToken,
-            "X-Bz-Content-Sha1": sha1,
-            "Content-Length": String(data.length),
-            ...headers
-          },
-          signal,
-          what: "upload"
-        });
-        await res.json();
-        return sha1;
-      } catch (err) {
-        const timedOut = err.status === 408;
-        if (attempt >= UPLOAD_ATTEMPTS || !(timedOut || isTransient(err)))
-          throw err;
-      }
-      await backoff(attempt, signal);
-    }
+      const res = await this.ctx.http.post(auth.uploadUrl, {
+        // The URL's own token replaces the account's.
+        auth: false,
+        body: data,
+        headers: {
+          Authorization: auth.authorizationToken,
+          "X-Bz-Content-Sha1": sha1,
+          "Content-Length": String(data.length),
+          ...headers
+        },
+        signal,
+        what: "upload"
+      });
+      await res.json();
+    }, signal);
+    return sha1;
   }
   async fetch(opts) {
     const rh = this.range && rangeHeader(this.range);
@@ -3076,6 +3117,13 @@ var B2File = class extends BaseFile {
     });
     if (res.status === 404) return null;
     const ts = res.headers.get("x-bz-upload-timestamp");
+    const cacheControl = res.headers.get("cache-control");
+    const metadata = metaFromHeaders(
+      res.headers,
+      "x-bz-info-",
+      (k) => k.startsWith("b2-")
+    );
+    for (const key in metadata) metadata[key] = decode2(metadata[key]);
     return {
       size: rangeSize(
         this.range,
@@ -3084,14 +3132,10 @@ var B2File = class extends BaseFile {
       type: res.headers.get("content-type"),
       modified: ts ? new Date(Number(ts)) : /* @__PURE__ */ new Date(),
       version: res.headers.get("x-bz-file-id"),
-      metadata: metaFromHeaders(
-        res.headers,
-        "x-bz-info-",
-        (k) => k.startsWith("b2-")
-      ),
+      metadata,
       ...metaExtras(
-        res.headers.get("x-bz-info-b2-cache-control"),
-        res.headers.get("x-bz-info-b2-content-disposition")
+        cacheControl === NO_CACHE ? null : cacheControl,
+        res.headers.get("content-disposition")
       )
     };
   }
@@ -3111,12 +3155,12 @@ var B2File = class extends BaseFile {
   async put(data, options) {
     const auth = await this.ctx.session.get();
     const headers = {
-      // B2 requires the name percent-encoded; raw, "?" and non-ASCII break.
+      // B2 requires the name and the info percent-encoded.
       "X-Bz-File-Name": encodeKey(this.path),
       "Content-Type": this.#type(options)
     };
     for (const [k, v] of Object.entries(this.#fileInfo(options)))
-      headers[`X-Bz-Info-${k}`] = v;
+      headers[`X-Bz-Info-${k}`] = encodeURIComponent(v);
     await this.#upload(
       "b2_get_upload_url?bucketId=" + auth.bucketId,
       data,
@@ -3187,16 +3231,17 @@ var B2File = class extends BaseFile {
   }
   async delete(opts) {
     const auth = await this.ctx.session.get();
-    const res = await this.#api(
-      "b2_hide_file",
-      { bucketId: auth.bucketId, fileName: this.path },
-      { signal: opts?.signal, raw: true }
-    );
-    if (!res.ok) {
+    await retry(async () => {
+      const res = await this.#api(
+        "b2_hide_file",
+        { bucketId: auth.bucketId, fileName: this.path },
+        { signal: opts?.signal, raw: true }
+      );
+      if (res.ok) return;
       const { code } = await res.json().catch(() => ({}));
-      if (!/file_not_present|no_such_file/.test(code ?? ""))
+      if (!/already_hidden|file_not_present|no_such_file/.test(code ?? ""))
         this.check(res, "b2_hide_file");
-    }
+    }, opts?.signal);
   }
   async canonicalUrl() {
     const auth = await this.ctx.session.get();
@@ -3227,7 +3272,7 @@ var {
   B2_APPLICATION_KEY: ENV_KEY4,
   B2_PUBLIC_URL: ENV_PUBLIC_URL6
 } = env;
-function b2Context(session, publicUrl) {
+function b2Context(session, publicUrl, keys) {
   return {
     provider: "BACKBLAZE",
     prefix: "",
@@ -3242,6 +3287,13 @@ function b2Context(session, publicUrl) {
       // A 401 on a 24h-old token just means it expired. Upload URLs carry a
       // separate token and are sent with `auth: false`, so they never land here.
       refresh: (req) => session.refresh(req.headers.Authorization)
+    }),
+    s3: new Http({
+      provider: "BACKBLAZE",
+      authorize: (req) => {
+        const region = new URL(req.url).hostname.split(".")[1];
+        return signS3(req, { id: keys.id, secret: keys.secret, region });
+      }
     })
   };
 }
@@ -3278,6 +3330,29 @@ var BackBlazeInstance = class extends BaseBucket {
       nextFileName = data.nextFileName;
     } while (nextFileName);
   }
+  // Only the S3-compatible API deletes in batches. It also hides the files, but
+  // it refuses master keys, so whatever it leaves is hidden one by one.
+  async removeAll(files, opts) {
+    const { provider, s3: http, session } = this.ctx;
+    const { s3Url: url } = await session.get();
+    const signal = opts?.signal;
+    const failed = [];
+    let batches = url !== "";
+    for (let i = 0; i < files.length; i += MAX_DELETE) {
+      let left = files.slice(i, i + MAX_DELETE);
+      if (batches)
+        try {
+          const options = { provider, http, url, signal };
+          const missed = await deleteObjects(left, options);
+          left = missed.map(({ file }) => file);
+        } catch (err) {
+          throwIfAborted(signal);
+          batches = isTransient(err);
+        }
+      failed.push(...await super.removeAll(left, opts));
+    }
+    return failed;
+  }
 };
 function BackBlaze(name = ENV_NAME || "", { id, secret, publicUrl = ENV_PUBLIC_URL6 || "" } = {}) {
   if (name !== "") assertName("B2 bucket name", name);
@@ -3287,7 +3362,7 @@ function BackBlaze(name = ENV_NAME || "", { id, secret, publicUrl = ENV_PUBLIC_U
     { id: ENV_ID3, secret: ENV_KEY4 }
   );
   const session = new B2Session(keys.id, keys.secret, name);
-  const ctx = b2Context(session, publicOrigin("B2 publicUrl", publicUrl));
+  const ctx = b2Context(session, publicOrigin("B2 publicUrl", publicUrl), keys);
   return new BackBlazeInstance(ctx);
 }
 

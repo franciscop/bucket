@@ -42,7 +42,9 @@ const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE"]);
 /** Whether the same request may work a moment later. */
 export const isTransient = (err: unknown): boolean =>
   err instanceof BucketError &&
-  (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
+  (err.code === "NETWORK" ||
+    err.status === 408 ||
+    RETRIABLE.has(err.status ?? 0));
 
 /** Waits before another attempt, or until aborted. Exponential with jitter, so
  * clients throttled together do not all come back at once. */
@@ -58,6 +60,23 @@ export const backoff = (attempt: number, signal?: AbortSignal) =>
     signal?.addEventListener("abort", done);
     if (signal?.aborted) done();
   });
+
+/** Runs `fn` up to 5 times while it fails for a temporary reason. It is for a
+ * POST that is safe to repeat, since Http sends those only once. */
+export async function retry<T>(
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= 5 || !isTransient(err)) throw err;
+    }
+    await backoff(attempt, signal);
+    throwIfAborted(signal);
+  }
+}
 
 /** Rethrows a failed connection as ABORTED or NETWORK. */
 export function connectionError(

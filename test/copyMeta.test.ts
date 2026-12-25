@@ -117,9 +117,9 @@ describe("remote copies", () => {
       }
       return makeResponse("hello", 200, {
         "content-type": meta.type,
-        "x-bz-info-b2-cache-control": meta.cacheControl,
-        "x-bz-info-b2-content-disposition": meta.disposition,
-        "x-bz-info-author": "ana",
+        "cache-control": "public, max-age=60",
+        "content-disposition": 'attachment; filename="a b.txt"',
+        "x-bz-info-author": "ana+100%25",
       });
     });
     const file = B2("b", keys).file("a.txt");
@@ -130,9 +130,14 @@ describe("remote copies", () => {
       sent = new Headers();
       await run();
       expect(sent.get("content-type")).toBe(meta.type);
-      expect(sent.get("x-bz-info-b2-cache-control")).toBe(meta.cacheControl);
-      expect(sent.get("x-bz-info-b2-content-disposition")).toBe("attachment");
-      expect(sent.get("x-bz-info-author")).toBe("ana");
+      // B2 refuses an upload whose values are not percent-encoded.
+      expect(sent.get("x-bz-info-b2-cache-control")).toBe(
+        "public%2C%20max-age%3D60",
+      );
+      expect(sent.get("x-bz-info-b2-content-disposition")).toBe(
+        "attachment%3B%20filename%3D%22a%20b.txt%22",
+      );
+      expect(sent.get("x-bz-info-author")).toBe("ana%20100%25");
     }
   });
 });
