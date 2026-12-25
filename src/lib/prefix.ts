@@ -67,6 +67,8 @@ export function scope(
     query: dir,
     test: (key) => {
       if (!key.startsWith(dir)) return false;
+      // An empty object that some services and consoles create for a folder.
+      if (key.endsWith("/")) return false;
       if (!filter) return true;
       // A /g or /y RegExp resumes from lastIndex, which skips every other key.
       filter.lastIndex = 0;

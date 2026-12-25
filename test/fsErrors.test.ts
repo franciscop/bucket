@@ -88,6 +88,54 @@ describe("FileSystem errors", () => {
   });
 });
 
+describe("FileSystem copies", () => {
+  it("copying over a folder is a CONFLICT, leaving nothing behind", async () => {
+    const before = readdirSync(root, { recursive: true }).sort();
+    const copy = () => bucket.file("a.txt").copyTo("folder");
+    expect(await codeOf(copy)).toBe("CONFLICT");
+    expect(readdirSync(root, { recursive: true }).sort()).toEqual(before);
+  });
+
+  it("copying a missing file or a folder is NOT_FOUND", async () => {
+    await bucket.file("kept.txt").write("old");
+    for (const path of ["missing.txt", "folder"]) {
+      const copy = () => bucket.file(path).copyTo("kept.txt");
+      expect(await codeOf(copy)).toBe("NOT_FOUND");
+    }
+    expect(await bucket.file("kept.txt").text()).toBe("old");
+    expect(readdirSync(root).filter((name) => /\.tmp$/.test(name))).toEqual([]);
+    await bucket.file("kept.txt").remove();
+  });
+
+  it("copies over a file, also onto itself", async () => {
+    await bucket.file("old.txt").write("a longer old text");
+    await bucket.file("a.txt").copyTo("old.txt");
+    await bucket.file("old.txt").copyTo("old.txt");
+    expect(await bucket.file("old.txt").text()).toBe("hello");
+    await bucket.file("old.txt").remove();
+  });
+
+  it("never shows a half copied file", async () => {
+    await bucket.file("big.txt").write("x".repeat(1000));
+    await bucket.file("dest.txt").write("old");
+    const { rename } = promises;
+    let during = "";
+    promises.rename = async (...args) => {
+      during = await bucket.file("dest.txt").text();
+      return rename(...args);
+    };
+    try {
+      await bucket.file("big.txt").copyTo("dest.txt");
+    } finally {
+      promises.rename = rename;
+    }
+    expect(during).toBe("old");
+    expect((await bucket.file("dest.txt").info())?.size).toBe(1000);
+    await bucket.file("big.txt").remove();
+    await bucket.file("dest.txt").remove();
+  });
+});
+
 describe("FileSystem temporary files", () => {
   it("lists files that only look temporary", async () => {
     const names = ["x.tmp-1a", ".bucket-mine.tmp", "y.tmp"];

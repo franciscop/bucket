@@ -176,6 +176,8 @@ await bucket.list();
 await bucket.list(/\.jpe?g$/);
 ```
 
+Only files are listed, not folders. That includes the empty objects ending in `/` that some services and dashboards create for a folder, which `.scan()`, `.count()` and `.remove()` skip as well.
+
 Accepts an optional `RegExp` to filter by pattern; to scope to a path prefix, use [`.folder()`](#folder), whose filters match below the folder.
 
 ```js
@@ -931,7 +933,7 @@ Paths are bucket-relative, exactly like the remote providers: a leading `/` mean
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
-Writes go to a hidden `.bucket-<id>.tmp` file in the same folder, which is renamed into place on completion, so a file is never observable half-written. `list()` skips these files, which are only left behind if the process dies during a write.
+Writes and copies go to a hidden `.bucket-<id>.tmp` file in the same folder, which is renamed into place on completion, so a file is never observable half-written. `list()` skips these files, which are only left behind if the process dies partway.
 
 ### Memory
 
@@ -1020,6 +1022,24 @@ S3("my-bucket", { url: "http://127.0.0.1:9000" });
 ```
 
 With no `url`, requests use AWS's virtual-hosted endpoint, `https://my-bucket.s3.<region>.amazonaws.com`. With one, the bucket is appended as a path segment, which is what MinIO, DigitalOcean Spaces and Ceph expect. Leave it unset for real AWS: S3 has deprecated path-style addressing.
+
+#### Bunny Storage
+
+Create the storage zone with **S3 Compatibility** turned on, since it cannot be enabled later, and find the credentials in its **Access** tab:
+
+```js
+import { S3 } from "bucket";
+
+const bucket = S3("my-zone", {
+  id: "my-zone", // the zone name again
+  secret: "...", // the zone password
+  region: "de", // the zone's main region
+  url: "https://de-s3.storage.bunnycdn.com", // starts with the same region
+  publicUrl: "https://my-zone.b-cdn.net", // optional: its pull zone, for publicUrl()
+});
+```
+
+Avoid `?`, `<`, `>` and `"` in file names. Bunny removes the last three and cuts the name at a `?`, without an error, so `a?1.txt` and `a?2.txt` overwrite each other. It also ignores metadata keys that have an underscore.
 
 ### Cloudflare R2
 

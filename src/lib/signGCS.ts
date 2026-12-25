@@ -19,8 +19,19 @@ const enc = new TextEncoder();
 const b64urlJson = (o: unknown): string =>
   toBase64Url(enc.encode(JSON.stringify(o)));
 
+interface TokenResponse {
+  access_token: string;
+  expires_in?: number;
+}
+
+/** The token and when to replace it, a minute before it expires. */
+const withExpiry = (data: TokenResponse): [string, number] => [
+  data.access_token,
+  Date.now() + ((data.expires_in ?? 3600) - 60) * 1000,
+];
+
 // Create a signed JWT and exchange it for an OAuth2 access token
-export async function getAccessToken(auth: GCSAuth): Promise<string> {
+export async function getAccessToken(auth: GCSAuth): Promise<[string, number]> {
   const now = Math.floor(Date.now() / 1000);
   const header = b64urlJson({ alg: "RS256", typ: "JWT" });
   const payload = b64urlJson({
@@ -54,12 +65,12 @@ export async function getAccessToken(auth: GCSAuth): Promise<string> {
       status: res.status,
       code: "UNAUTHORIZED",
     });
-  const data = (await res.json()) as { access_token: string };
-  return data.access_token;
+  return withExpiry((await res.json()) as TokenResponse);
 }
 
-// Get a short-lived access token from the GCP metadata server (Cloud Run, GKE, etc.)
-export async function getMetadataToken(): Promise<string> {
+// Get an access token from the GCP metadata server (Cloud Run, GKE, etc.). It
+// hands out cached tokens, so one can have only a few minutes left.
+export async function getMetadataToken(): Promise<[string, number]> {
   const res = await request(
     "GCS",
     "metadata token",
@@ -72,8 +83,7 @@ export async function getMetadataToken(): Promise<string> {
       status: res.status,
       code: "UNAUTHORIZED",
     });
-  const { access_token } = (await res.json()) as { access_token: string };
-  return access_token;
+  return withExpiry((await res.json()) as TokenResponse);
 }
 
 export interface PresignGCSOptions {

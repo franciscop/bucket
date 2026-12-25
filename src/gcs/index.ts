@@ -109,11 +109,9 @@ function gcsContext(config: GCSResolved): GCSContext {
     // An emulator only uses them to sign URLs.
     if (!config.anonymous) throw err;
   }
-  // Tokens last an hour; refresh five minutes early.
-  const token = new TokenCache<string>(async () => {
-    const value = auth ? await getAccessToken(auth) : await getMetadataToken();
-    return [value, Date.now() + 55 * 60 * 1000];
-  });
+  const token = new TokenCache(() =>
+    auth ? getAccessToken(auth) : getMetadataToken(),
+  );
   return {
     provider: "GCS",
     prefix: "",

@@ -73,6 +73,14 @@ export class FSFile extends BaseFile<FSContext> {
     });
   }
 
+  #isFolder(cause?: unknown): never {
+    throw new BucketError(`${this.path} is a folder, not a file`, {
+      provider: this.provider,
+      code: "NOT_FOUND",
+      cause,
+    });
+  }
+
   async #read(signal?: AbortSignal): Promise<Buffer> {
     if (!this.range)
       return withAbort(signal, () =>
@@ -83,11 +91,7 @@ export class FSFile extends BaseFile<FSContext> {
     try {
       const stat = await fh.stat();
       // Clamping to a folder's size can leave nothing to read, so no EISDIR
-      if (stat.isDirectory())
-        throw new BucketError(`${this.path} is a folder, not a file`, {
-          provider: this.provider,
-          code: "NOT_FOUND",
-        });
+      if (stat.isDirectory()) this.#isFolder();
       const size = stat.size;
       const from = Math.min(start, size);
       const to = end === undefined ? size : Math.min(end, size);
@@ -172,8 +176,20 @@ export class FSFile extends BaseFile<FSContext> {
 
   protected async copy(key: string): Promise<void> {
     const dst = this.at(key);
+    const tmp = dst.#tmp();
     await dst.#mkdir();
-    await node.fsp.copyFile(this.#abs, dst.#abs).catch(fsError);
+    try {
+      await node.fsp.copyFile(this.#abs, tmp).catch(async (err) => {
+        // Each system has a different error for copying a folder.
+        const stat = await node.fsp.stat(this.#abs).catch(() => null);
+        if (stat?.isDirectory()) this.#isFolder(err);
+        return fsError(err);
+      });
+      await dst.#replaceWith(tmp);
+    } catch (err) {
+      await node.fsp.unlink(tmp).catch(() => {});
+      return writeError(err);
+    }
   }
 
   protected same(other: this): boolean {

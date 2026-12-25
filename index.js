@@ -63,6 +63,7 @@ function scope(prefix, filter) {
     query: dir,
     test: (key) => {
       if (!key.startsWith(dir)) return false;
+      if (key.endsWith("/")) return false;
       if (!filter) return true;
       filter.lastIndex = 0;
       return filter.test(key.slice(dir.length));
@@ -1105,6 +1106,13 @@ var FSFile = class _FSFile extends BaseFile {
       headers: type ? { "content-type": type } : {}
     });
   }
+  #isFolder(cause) {
+    throw new BucketError(`${this.path} is a folder, not a file`, {
+      provider: this.provider,
+      code: "NOT_FOUND",
+      cause
+    });
+  }
   async #read(signal) {
     if (!this.range)
       return withAbort(
@@ -1115,11 +1123,7 @@ var FSFile = class _FSFile extends BaseFile {
     const fh = await fsp.open(this.#abs).catch(fsError);
     try {
       const stat = await fh.stat();
-      if (stat.isDirectory())
-        throw new BucketError(`${this.path} is a folder, not a file`, {
-          provider: this.provider,
-          code: "NOT_FOUND"
-        });
+      if (stat.isDirectory()) this.#isFolder();
       const size = stat.size;
       const from = Math.min(start, size);
       const to = end === void 0 ? size : Math.min(end, size);
@@ -1197,8 +1201,20 @@ var FSFile = class _FSFile extends BaseFile {
   }
   async copy(key) {
     const dst = this.at(key);
+    const tmp = dst.#tmp();
     await dst.#mkdir();
-    await fsp.copyFile(this.#abs, dst.#abs).catch(fsError);
+    try {
+      await fsp.copyFile(this.#abs, tmp).catch(async (err) => {
+        const stat = await fsp.stat(this.#abs).catch(() => null);
+        if (stat?.isDirectory()) this.#isFolder(err);
+        return fsError(err);
+      });
+      await dst.#replaceWith(tmp);
+    } catch (err) {
+      await fsp.unlink(tmp).catch(() => {
+      });
+      return writeError(err);
+    }
   }
   same(other) {
     return this.#abs === other.#abs;
@@ -2085,6 +2101,10 @@ function CloudflareR2(name = ENV_BUCKET2 || "", {
 // src/lib/signGCS.ts
 var enc2 = new TextEncoder();
 var b64urlJson = (o) => toBase64Url(enc2.encode(JSON.stringify(o)));
+var withExpiry = (data) => [
+  data.access_token,
+  Date.now() + ((data.expires_in ?? 3600) - 60) * 1e3
+];
 async function getAccessToken(auth) {
   const now = Math.floor(Date.now() / 1e3);
   const header = b64urlJson({ alg: "RS256", typ: "JWT" });
@@ -2117,8 +2137,7 @@ async function getAccessToken(auth) {
       status: res.status,
       code: "UNAUTHORIZED"
     });
-  const data = await res.json();
-  return data.access_token;
+  return withExpiry(await res.json());
 }
 async function getMetadataToken() {
   const res = await request(
@@ -2133,8 +2152,7 @@ async function getMetadataToken() {
       status: res.status,
       code: "UNAUTHORIZED"
     });
-  const { access_token } = await res.json();
-  return access_token;
+  return withExpiry(await res.json());
 }
 async function presignGCS({
   url,
@@ -2410,10 +2428,9 @@ function gcsContext(config) {
   } catch (err) {
     if (!config.anonymous) throw err;
   }
-  const token = new TokenCache(async () => {
-    const value = auth ? await getAccessToken(auth) : await getMetadataToken();
-    return [value, Date.now() + 55 * 60 * 1e3];
-  });
+  const token = new TokenCache(
+    () => auth ? getAccessToken(auth) : getMetadataToken()
+  );
   return {
     provider: "GCS",
     prefix: "",

@@ -116,6 +116,16 @@ describe("scope (unscoped bucket is back-compatible)", () => {
   });
 });
 
+describe("scope (folder placeholders)", () => {
+  it("skips them, whatever the prefix or filter", () => {
+    expect(scope("").test("deep/")).toBe(false);
+    expect(scope("", /./).test("deep/")).toBe(false);
+    expect(scope("deep").test("deep/")).toBe(false);
+    expect(scope("deep").test("deep/er/")).toBe(false);
+    expect(scope("deep").test("deep/a.txt")).toBe(true);
+  });
+});
+
 describe("scope (inside a folder)", () => {
   it("RegExp is tested folder-relative and never leaks out", () => {
     const s = scope("public", /^app\./);
