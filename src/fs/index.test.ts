@@ -269,6 +269,25 @@ describe("FileSystem folders are not files", () => {
   });
 });
 
+describe("FileSystem moving a folder", () => {
+  it("rejects with NOT_FOUND and leaves it in place", async () => {
+    const dir = bucket.folder("move-folder");
+    const child = await dir.file("sub/a.txt").write("hi");
+    const code = (move: Promise<unknown>) =>
+      move.then(
+        () => "moved",
+        (err) => err.code,
+      );
+    expect(await code(dir.file("sub").moveTo("other"))).toBe("NOT_FOUND");
+    expect(await code(dir.file("sub").rename("other"))).toBe("NOT_FOUND");
+    expect(await code(dir.file("sub").moveTo(dir.file("other")))).toBe(
+      "NOT_FOUND",
+    );
+    expect(await child.text()).toBe("hi");
+    await child.remove();
+  });
+});
+
 describe("FileSystem info() errors", () => {
   it("returns null when a parent in the path is a file", async () => {
     const parent = await bucket.file("info-parent.txt").write("hi");

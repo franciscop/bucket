@@ -2,9 +2,9 @@ import { sha1hex } from "../lib/webcrypto.ts";
 import { encodeKey } from "../lib/encodeKey.ts";
 import metaFromHeaders, { metaExtras } from "../lib/meta.ts";
 import { publicUrlFrom } from "../lib/publicUrl.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import type { ReadOptions } from "../lib/abort.ts";
 import { retry, type Http, type SendOptions } from "../lib/http.ts";
-import { rangeHeader, rangeSize } from "../lib/range.ts";
+import { rangeHeader } from "../lib/range.ts";
 import { metaHeaders } from "../lib/writeMeta.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
@@ -34,7 +34,7 @@ const decode = (value: string): string => {
   }
 };
 
-export class B2File extends BaseFile<B2Context> {
+export class B2File extends BaseFile<B2Context, string, null> {
   // The download-by-name URL, only known once the account has authorized.
   async #downloadUrl(): Promise<string> {
     const auth = await this.ctx.session.get();
@@ -103,8 +103,7 @@ export class B2File extends BaseFile<B2Context> {
     });
   }
 
-  async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
     // B2 has no metadata-by-name endpoint, but a HEAD on the download-by-name
     // URL returns it in headers.
     const res = await this.ctx.http.head(await this.#downloadUrl(), {
@@ -120,10 +119,7 @@ export class B2File extends BaseFile<B2Context> {
     );
     for (const key in metadata) metadata[key] = decode(metadata[key]);
     return {
-      size: rangeSize(
-        this.range,
-        Number(res.headers.get("content-length") ?? 0),
-      ),
+      size: Number(res.headers.get("content-length") ?? 0),
       type: res.headers.get("content-type"),
       modified: ts ? new Date(Number(ts)) : new Date(),
       version: res.headers.get("x-bz-file-id"),
@@ -222,11 +218,6 @@ export class B2File extends BaseFile<B2Context> {
     };
   }
 
-  // B2 has no server-side copy: stream the bytes through.
-  protected async copy(key: string, opts?: ReadOptions): Promise<void> {
-    await this.at(key).write(this, opts);
-  }
-
   // The name can be omitted, so compare the ids. The session is cached.
   protected async same(other: this): Promise<boolean> {
     if (this.path !== other.path) return false;
@@ -265,23 +256,18 @@ export class B2File extends BaseFile<B2Context> {
     return publicUrlFrom(`${auth.base}file/${auth.bucketName}`, this.path);
   }
 
-  async signedUrl(opts: { expires: number | string }): Promise<string> {
-    const expires = this.expires("signedUrl", opts);
+  protected async sign(method: "GET" | "PUT", seconds: number) {
+    // B2 uploads need auth headers, so a standalone upload URL cannot exist.
+    if (method === "PUT") return null;
     const auth = await this.ctx.session.get();
     const res = await this.#api("b2_get_download_authorization", {
       bucketId: auth.bucketId,
       fileNamePrefix: this.path,
-      validDurationInSeconds: expires,
+      validDurationInSeconds: seconds,
     });
     const { authorizationToken } = (await res.json()) as {
       authorizationToken: string;
     };
     return `${await this.#downloadUrl()}?Authorization=${encodeURIComponent(authorizationToken)}`;
-  }
-
-  // B2 uploads need auth headers, so a standalone upload URL cannot exist.
-  async uploadUrl(opts: { expires: number | string }): Promise<null> {
-    this.expires("uploadUrl", opts);
-    return null;
   }
 }

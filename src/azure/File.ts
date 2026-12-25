@@ -7,7 +7,7 @@ import { toBase64 } from "../lib/webcrypto.ts";
 import metaFromHeaders, { metaExtras } from "../lib/meta.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
-import { rangeHeader, rangeSize } from "../lib/range.ts";
+import { rangeHeader } from "../lib/range.ts";
 import { metaHeaders } from "../lib/writeMeta.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
@@ -15,15 +15,12 @@ import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export type AzureFileAuth =
-  | { type: "shared-key"; key: string }
-  | { type: "managed-identity"; getToken: () => Promise<string> };
-
 export interface AzureContext extends FileContext {
   account: string;
   container: string;
   url: string;
-  auth: AzureFileAuth;
+  /** The account key; "" means Managed Identity, which cannot sign URLs. */
+  key: string;
   http: Http;
 }
 
@@ -48,8 +45,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     });
   }
 
-  async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
     const res = await this.ctx.http.head(this.#url(), {
       signal: opts?.signal,
       ok: [404],
@@ -57,10 +53,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     });
     if (res.status === 404) return null;
     return {
-      size: rangeSize(
-        this.range,
-        parseInt(res.headers.get("content-length") ?? "0", 10),
-      ),
+      size: parseInt(res.headers.get("content-length") ?? "0", 10),
       type: res.headers.get("content-type"),
       modified: new Date(res.headers.get("last-modified") ?? Date.now()),
       version: res.headers.get("x-ms-version-id"),
@@ -185,25 +178,17 @@ export class AzureFile extends BaseFile<AzureContext> {
     return this.#blobUrl();
   }
 
-  async #presign(perm: "r" | "w", expires: number) {
-    const auth = this.ctx.auth;
-    if (auth.type === "managed-identity") return null;
+  protected async sign(method: "GET" | "PUT", seconds: number) {
+    const { url, account, container, key } = this.ctx;
+    if (!key) return null;
     return presignAzure({
-      url: this.ctx.url,
-      account: this.ctx.account,
-      container: this.ctx.container,
+      url,
+      account,
+      container,
       path: this.path,
-      key: auth.key,
-      permission: perm,
-      expires,
+      key,
+      permission: method === "GET" ? "r" : "w",
+      expires: seconds,
     });
-  }
-
-  async signedUrl(opts: { expires: number | string }) {
-    return this.#presign("r", this.expires("signedUrl", opts));
-  }
-
-  async uploadUrl(opts: { expires: number | string }) {
-    return this.#presign("w", this.expires("uploadUrl", opts));
   }
 }

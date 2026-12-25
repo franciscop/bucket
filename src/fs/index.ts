@@ -1,5 +1,4 @@
 import BucketError from "../lib/BucketError.ts";
-import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { invalidConfig, publicOrigin } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
@@ -51,8 +50,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
   }
 
   // The filesystem has no pagination: readdir returns everything at once.
-  protected async *pages(filter?: RegExp) {
-    const s = scope(this.ctx.prefix, filter);
+  protected async page(prefix: string) {
     let raw: import("node:fs").Dirent[];
     try {
       raw = await node.fsp.readdir(this.path, {
@@ -62,24 +60,19 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
     } catch (err) {
       const { code } = err as NodeJS.ErrnoException;
       // ENOTDIR: a folder whose path is a file, so nothing is under it
-      if (code === "ENOENT" || code === "ENOTDIR") return;
+      if (code === "ENOENT" || code === "ENOTDIR") return { keys: [] };
       return fsError(err);
     }
-    yield raw
-      .filter((d) => d.isFile())
+    const keys = raw
+      .filter((d) => d.isFile() && !TMP_FILE.test(d.name))
       .map((d) => {
         const dir =
           (d as unknown as { parentPath?: string }).parentPath ??
           (d as unknown as { path: string }).path;
-        const rel = node
-          .path!.relative(this.path, node.path.join(dir, d.name))
-          .split(node.path.sep)
-          .join("/");
-        return this.ctx.prefix ? `${this.ctx.prefix}/${rel}` : rel;
-      })
-      .filter((key) => !TMP_FILE.test(key) && s.test(key))
-      .sort((a, b) => a.localeCompare(b))
-      .map((key) => this.make(key));
+        const rel = node.path.relative(this.path, node.path.join(dir, d.name));
+        return prefix + rel.split(node.path.sep).join("/");
+      });
+    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
   }
 }
 

@@ -1,4 +1,3 @@
-import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http, isTransient } from "../lib/http.ts";
 import signS3 from "../lib/signS3.ts";
@@ -75,31 +74,23 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
     };
   }
 
-  protected async *pages(filter?: RegExp, opts?: ReadOptions) {
+  protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
     const auth = await this.ctx.session.get();
-    let nextFileName: string | undefined;
-    const s = scope(this.ctx.prefix, filter);
-    do {
-      let url =
-        auth.apiBase +
-        "b2_list_file_names?bucketId=" +
-        encodeURIComponent(auth.bucketId);
-      if (s.query) url += "&prefix=" + encodeURIComponent(s.query);
-      if (nextFileName)
-        url += "&startFileName=" + encodeURIComponent(nextFileName);
-      const res = await this.ctx.http.get(url, {
-        signal: opts?.signal,
-        what: "list",
-      });
-      const data = (await res.json()) as {
-        files: { fileName: string }[];
-        nextFileName?: string;
-      };
-      yield data.files
-        .filter((f) => s.test(f.fileName))
-        .map((f) => this.make(f.fileName));
-      nextFileName = data.nextFileName;
-    } while (nextFileName);
+    let url =
+      auth.apiBase +
+      "b2_list_file_names?bucketId=" +
+      encodeURIComponent(auth.bucketId);
+    if (prefix) url += "&prefix=" + encodeURIComponent(prefix);
+    if (cursor) url += "&startFileName=" + encodeURIComponent(cursor);
+    const res = await this.ctx.http.get(url, {
+      signal: opts?.signal,
+      what: "list",
+    });
+    const data = (await res.json()) as {
+      files: { fileName: string }[];
+      nextFileName?: string;
+    };
+    return { keys: data.files.map((f) => f.fileName), next: data.nextFileName };
   }
 
   // Only the S3-compatible API deletes in batches. It also hides the files, but

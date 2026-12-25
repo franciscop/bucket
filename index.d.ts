@@ -234,7 +234,7 @@ interface FileContext {
 	/** Configured public origin; "" when unset. */
 	publicUrl: string;
 }
-declare abstract class BaseFile<Ctx extends FileContext = FileContext> implements BucketFile {
+declare abstract class BaseFile<Ctx extends FileContext = FileContext, Read extends string | null = string | null, Write extends string | null = Read> implements BucketFile {
 	#private;
 	name: string;
 	path: string;
@@ -246,25 +246,22 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	protected abstract fetch(opts?: ReadOptions): Promise<Response>;
 	/** One-request upload of a whole body. */
 	protected abstract put(data: Uint8Array, options: WriteOptions): Promise<void>;
-	/** The provider's chunked-upload mechanism; the base runs the machine. */
-	protected abstract target(options: WriteOptions): ChunkedTarget<unknown, unknown>;
-	/** Server-side copy of this file to an already-resolved key in the same
-	 * bucket. Providers without one stream the bytes through. */
-	protected abstract copy(key: string, opts?: ReadOptions): Promise<void>;
+	/** Describes the whole file, ignoring any slice; null when it is missing. */
+	protected abstract stat(opts?: ReadOptions): Promise<FileInfo | null>;
 	/** Whether `other` is this same stored file, reached through any bucket or
 	 * folder. Compares config and paths only, never the stored files. */
 	protected abstract same(other: this): boolean | Promise<boolean>;
 	/** Deletes this file. Already gone is success, so removing twice is a no-op. */
 	protected abstract delete(opts?: ReadOptions): Promise<void>;
+	/** A URL to read or write this file for some seconds, or null when the
+	 * provider cannot sign one. */
+	protected abstract sign(method: "GET" | "PUT", seconds: number): Promise<Read | Write>;
+	/** The provider's chunked-upload mechanism; the base runs the machine. */
+	protected target(options: WriteOptions): ChunkedTarget<unknown, unknown>;
+	/** Copies this file to an already-resolved key in the same bucket. */
+	protected copy(key: string, opts?: ReadOptions): Promise<void>;
 	/** The provider's own public address, or null when it has none. */
-	protected abstract canonicalUrl(): Promise<string | null>;
-	abstract info(opts?: ReadOptions): Promise<FileInfo | null>;
-	abstract signedUrl(opts: {
-		expires: number | string;
-	}): Promise<string | null>;
-	abstract uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<string | null>;
+	protected canonicalUrl(): Promise<string | null>;
 	protected get provider(): string;
 	/** A fresh handle for another key in the same bucket scope. */
 	protected at(path: string): this;
@@ -278,6 +275,7 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	/** A slice can only be read: anything else would reach its whole file. */
 	protected assertWhole(method: string): void;
 	protected get(opts?: ReadOptions): Promise<Response>;
+	info(opts?: ReadOptions): Promise<FileInfo | null>;
 	exists(opts?: ReadOptions): Promise<boolean>;
 	text(opts?: ReadOptions): Promise<string>;
 	json(opts?: ReadOptions): Promise<unknown>;
@@ -297,19 +295,25 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream;
 	writable(options?: WriteOptions): WritableStream;
 	nodeWritable(options?: WriteOptions): NodeJS.WritableStream;
-	/** Checks a request to sign a URL, even where nothing can be signed. */
-	protected expires(method: string, opts: {
+	signedUrl(opts: {
 		expires: number | string;
-	}): number;
+	}): Promise<Read>;
+	uploadUrl(opts: {
+		expires: number | string;
+	}): Promise<Write>;
 	publicUrl(): Promise<string | null>;
+}
+interface Page {
+	keys: string[];
+	next?: string;
 }
 declare abstract class BaseBucket<Ctx extends FileContext, F extends BaseFile<Ctx>> implements Bucket {
 	abstract readonly type: string;
 	protected readonly ctx: Ctx;
 	constructor(ctx: Ctx);
-	/** Yields the bucket's files a provider page at a time, already scoped to
-	 * the folder and filter. */
-	protected abstract pages(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F[]>;
+	/** Lists a page of the keys that start with `prefix`. The first page has no
+	 * `cursor`, and the last one returns no `next`. */
+	protected abstract page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<Page>;
 	/** A handle for an already-resolved key. */
 	protected abstract make(key: string): F;
 	abstract info(opts?: ReadOptions): Promise<BucketInfo>;
@@ -321,6 +325,7 @@ declare abstract class BaseBucket<Ctx extends FileContext, F extends BaseFile<Ct
 	 * Overridden where the provider has a batch delete. */
 	protected removeAll(files: F[], opts?: ReadOptions): Promise<FailedFile[]>;
 	protected failure(err: unknown): BucketError;
+	private pages;
 	scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F>;
 	private iterate;
 	list(filter?: RegExp, opts?: ReadOptions): Promise<F[]>;
@@ -332,25 +337,18 @@ declare abstract class BaseBucket<Ctx extends FileContext, F extends BaseFile<Ct
 interface FSContext extends FileContext {
 	root: string;
 }
-declare class FSFile extends BaseFile<FSContext> {
+declare class FSFile extends BaseFile<FSContext, null> {
 	#private;
 	protected get storesMeta(): boolean;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
-	info(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected stat(): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
-	protected target(options: WriteOptions): ChunkedTarget<never, never>;
 	copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
 	protected copy(key: string): Promise<void>;
 	protected same(other: this): boolean;
 	moveTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
 	protected delete(): Promise<void>;
-	protected canonicalUrl(): Promise<null>;
-	signedUrl(opts: {
-		expires: number | string;
-	}): Promise<null>;
-	uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<null>;
+	protected sign(): Promise<null>;
 	stream(opts?: ReadOptions): ReadableStream;
 	nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream;
 	writable(options?: WriteOptions): WritableStream;
@@ -368,7 +366,9 @@ declare class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
 	file(name: string): FSFile;
 	folder(path: string): this;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp): AsyncGenerator<FSFile[], undefined, unknown>;
+	protected page(prefix: string): Promise<{
+		keys: string[];
+	}>;
 }
 /**
  * Create a local filesystem bucket handle.
@@ -469,25 +469,23 @@ declare class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
 	constructor(ctx: S3Context);
 	protected make(key: string): S3LikeFile;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<S3LikeFile[], void, unknown>;
+	protected page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<{
+		keys: string[];
+		next: string | undefined;
+	}>;
 	protected removeAll(files: S3LikeFile[], opts?: ReadOptions): Promise<FailedFile[]>;
 }
-declare class S3LikeFile extends BaseFile<S3Context> {
+declare class S3LikeFile extends BaseFile<S3Context, string> {
 	#private;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
-	info(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
 	protected target(options: WriteOptions): ChunkedTarget<string, string>;
 	protected copy(key: string, opts?: ReadOptions): Promise<void>;
 	protected same(other: this): boolean;
 	protected delete(opts?: ReadOptions): Promise<void>;
 	protected canonicalUrl(): Promise<string | null>;
-	signedUrl(opts: {
-		expires: number | string;
-	}): Promise<string>;
-	uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<string>;
+	protected sign(method: "GET" | "PUT", seconds: number): Promise<string>;
 }
 interface S3Config {
 	id?: string;
@@ -564,21 +562,21 @@ interface R2Config {
  * await bucket.file("hello.txt").write("hello");
  */
 export function CloudflareR2(name?: string, { id, secret, sessionToken, region, account, url, publicUrl, }?: R2Config): S3LikeBucket;
-type GCSAuth = {
+interface GCSAuth {
 	clientEmail: string;
 	privateKey: string;
-} | null;
+}
 interface GCSContext extends FileContext {
 	bucket: string;
-	auth: GCSAuth;
+	/** Null under the metadata server, which gives no key to sign with. */
+	auth: GCSAuth | null;
 	url: string;
-	anonymous: boolean;
 	http: Http;
 }
 declare class GCSFile extends BaseFile<GCSContext> {
 	#private;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
-	info(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
 	protected target(options: WriteOptions): ChunkedTarget<{
 		uri: string;
@@ -588,12 +586,7 @@ declare class GCSFile extends BaseFile<GCSContext> {
 	protected same(other: this): boolean;
 	protected delete(opts?: ReadOptions): Promise<void>;
 	protected canonicalUrl(): Promise<string>;
-	signedUrl(opts: {
-		expires: number | string;
-	}): Promise<string | null>;
-	uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<string | null>;
+	protected sign(method: "GET" | "PUT", seconds: number): Promise<string | null>;
 }
 interface GCSConfig {
 	/** Override the API host (falls back to `GCS_URL`). Use for the
@@ -610,7 +603,10 @@ declare class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
 	readonly type = "GCS";
 	protected make(key: string): GCSFile;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<GCSFile[], void, unknown>;
+	protected page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<{
+		keys: string[];
+		next: string | undefined;
+	}>;
 }
 /**
  * Create a Google Cloud Storage bucket handle.
@@ -630,36 +626,25 @@ declare class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
  * await bucket.file("hello.txt").write("hello");
  */
 export function GCS(bucket?: string, config?: GCSConfig): GCSBucket;
-type AzureFileAuth = {
-	type: "shared-key";
-	key: string;
-} | {
-	type: "managed-identity";
-	getToken: () => Promise<string>;
-};
 interface AzureContext extends FileContext {
 	account: string;
 	container: string;
 	url: string;
-	auth: AzureFileAuth;
+	/** The account key; "" means Managed Identity, which cannot sign URLs. */
+	key: string;
 	http: Http;
 }
 declare class AzureFile extends BaseFile<AzureContext> {
 	#private;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
-	info(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
 	protected target(options: WriteOptions): ChunkedTarget<string[], string>;
 	protected copy(key: string, opts?: ReadOptions): Promise<void>;
 	protected same(other: this): boolean;
 	protected delete(opts?: ReadOptions): Promise<void>;
 	protected canonicalUrl(): Promise<string>;
-	signedUrl(opts: {
-		expires: number | string;
-	}): Promise<string | null>;
-	uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<string | null>;
+	protected sign(method: "GET" | "PUT", seconds: number): Promise<string | null>;
 }
 interface AzureConfig {
 	/** Storage account name (falls back to `AZURE_ACCOUNT`) */
@@ -681,7 +666,10 @@ declare class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
 	readonly type = "AZURE";
 	protected make(key: string): AzureFile;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<AzureFile[], void, unknown>;
+	protected page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<{
+		keys: string[];
+		next: string;
+	}>;
 }
 /**
  * Create an Azure Blob Storage container handle.
@@ -730,24 +718,18 @@ interface B2Context extends FileContext {
 	/** Signs for the S3-compatible API, with the same keys. */
 	s3: Http;
 }
-declare class B2File extends BaseFile<B2Context> {
+declare class B2File extends BaseFile<B2Context, string, null> {
 	#private;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
-	info(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
 	protected target(options: WriteOptions): ChunkedTarget<{
 		fileId: string;
 	}, string>;
-	protected copy(key: string, opts?: ReadOptions): Promise<void>;
 	protected same(other: this): Promise<boolean>;
 	protected delete(opts?: ReadOptions): Promise<void>;
 	protected canonicalUrl(): Promise<string>;
-	signedUrl(opts: {
-		expires: number | string;
-	}): Promise<string>;
-	uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<null>;
+	protected sign(method: "GET" | "PUT", seconds: number): Promise<string | null>;
 }
 interface B2Config {
 	id?: string;
@@ -760,7 +742,10 @@ declare class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
 	readonly type = "BACKBLAZE";
 	protected make(key: string): B2File;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<B2File[], void, unknown>;
+	protected page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<{
+		keys: string[];
+		next: string | undefined;
+	}>;
 	protected removeAll(files: B2File[], opts?: ReadOptions): Promise<FailedFile[]>;
 }
 /**
@@ -791,22 +776,15 @@ interface MemoryContext extends FileContext {
 	files: Map<string, MemoryEntry>;
 	name: string;
 }
-declare class MemoryFile extends BaseFile<MemoryContext> {
+declare class MemoryFile extends BaseFile<MemoryContext, null> {
 	#private;
 	protected fetch(): Promise<Response>;
-	info(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected stat(): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
-	protected target(options: WriteOptions): ChunkedTarget<never, never>;
 	protected copy(key: string): Promise<void>;
 	protected same(other: this): boolean;
 	protected delete(): Promise<void>;
-	protected canonicalUrl(): Promise<null>;
-	signedUrl(opts: {
-		expires: number | string;
-	}): Promise<null>;
-	uploadUrl(opts: {
-		expires: number | string;
-	}): Promise<null>;
+	protected sign(): Promise<null>;
 }
 interface MemoryConfig {
 	/** Public origin to pretend the bucket is served from (falls back to
@@ -818,7 +796,9 @@ declare class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
 	readonly type = "MEMORY";
 	protected make(key: string): MemoryFile;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp): AsyncGenerator<MemoryFile[], void, unknown>;
+	protected page(): Promise<{
+		keys: string[];
+	}>;
 }
 /**
  * Create an in-memory bucket handle, backed by a Map.

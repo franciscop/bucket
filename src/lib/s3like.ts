@@ -5,16 +5,15 @@ import signS3 from "./signS3.ts";
 import { encodeKey } from "./encodeKey.ts";
 import { unescapeXml, extractTags, getTag } from "./xml.ts";
 import deleteObjects, { MAX_DELETE } from "./deleteObjects.ts";
-import { scope } from "./prefix.ts";
-import BucketError, { type FailedFile } from "./BucketError.ts";
+import type { FailedFile } from "./BucketError.ts";
 import { address } from "./config.ts";
 import { throwIfAborted, type ReadOptions } from "./abort.ts";
 import { Http } from "./http.ts";
 import { presignS3 } from "./presignS3.ts";
-import multipartS3 from "./multipartS3.ts";
+import multipartS3, { assertDone } from "./multipartS3.ts";
 import metaFromHeaders, { metaExtras } from "./meta.ts";
 import { publicUrlFrom } from "./publicUrl.ts";
-import { rangeHeader, rangeSize } from "./range.ts";
+import { rangeHeader } from "./range.ts";
 import { metaHeaders } from "./writeMeta.ts";
 import { TokenCache } from "./TokenCache.ts";
 import { BaseBucket, BaseFile, type FileContext } from "./base.ts";
@@ -104,29 +103,25 @@ export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
     };
   }
 
-  protected async *pages(filter?: RegExp, opts?: ReadOptions) {
-    let token: string | undefined;
-    const s = scope(this.ctx.prefix, filter);
-    do {
-      throwIfAborted(opts?.signal);
-      const url = new URL(makeUrl(this.ctx));
-      url.searchParams.set("list-type", "2");
-      if (s.query) url.searchParams.set("prefix", s.query);
-      if (token) url.searchParams.set("continuation-token", token);
-      const res = await this.ctx.http.get(url.toString(), {
-        signal: opts?.signal,
-        what: "list",
-      });
-      const xml = await res.text();
-      yield extractTags(xml, "Contents")
-        .map((item) => unescapeXml(getTag(item, "Key")))
-        .filter((key) => s.test(key))
-        .map((key) => this.make(key));
-      token =
+  protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
+    const url = new URL(makeUrl(this.ctx));
+    url.searchParams.set("list-type", "2");
+    if (prefix) url.searchParams.set("prefix", prefix);
+    if (cursor) url.searchParams.set("continuation-token", cursor);
+    const res = await this.ctx.http.get(url.toString(), {
+      signal: opts?.signal,
+      what: "list",
+    });
+    const xml = await res.text();
+    return {
+      keys: extractTags(xml, "Contents").map((item) =>
+        unescapeXml(getTag(item, "Key")),
+      ),
+      next:
         getTag(xml, "IsTruncated") === "true"
           ? getTag(xml, "NextContinuationToken")
-          : undefined;
-    } while (token);
+          : undefined,
+    };
   }
 
   protected async removeAll(files: S3LikeFile[], opts?: ReadOptions) {
@@ -150,7 +145,7 @@ export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
   }
 }
 
-export class S3LikeFile extends BaseFile<S3Context> {
+export class S3LikeFile extends BaseFile<S3Context, string> {
   #url(path: string): string {
     return makeUrl(this.ctx, path);
   }
@@ -163,8 +158,7 @@ export class S3LikeFile extends BaseFile<S3Context> {
     });
   }
 
-  async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
     const res = await this.ctx.http.head(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404],
@@ -172,10 +166,7 @@ export class S3LikeFile extends BaseFile<S3Context> {
     });
     if (res.status === 404) return null;
     return {
-      size: rangeSize(
-        this.range,
-        parseInt(res.headers.get("content-length") ?? "0", 10),
-      ),
+      size: parseInt(res.headers.get("content-length") ?? "0", 10),
       type: res.headers.get("content-type"),
       modified: new Date(res.headers.get("last-modified") ?? Date.now()),
       version: res.headers.get("x-amz-version-id"),
@@ -225,13 +216,8 @@ export class S3LikeFile extends BaseFile<S3Context> {
       signal: opts?.signal,
       what: "COPY",
     });
-    // S3 can answer 200 with an <Error> body, and a move deletes the source next.
-    const xml = await res.text();
-    if (extractTags(xml, "Error").length)
-      throw new BucketError(
-        `${this.provider} COPY error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
-        { provider: this.provider },
-      );
+    // A move deletes the source next, so the copy has to be there.
+    assertDone(await res.text(), this.provider, "COPY");
   }
 
   protected same(other: this): boolean {
@@ -255,16 +241,8 @@ export class S3LikeFile extends BaseFile<S3Context> {
       : null;
   }
 
-  async #presign(method: "GET" | "PUT", expires: number) {
+  protected async sign(method: "GET" | "PUT", seconds: number) {
     const auth = await this.ctx.auth.get();
-    return presignS3(makeUrl(this.ctx, this.path), method, auth, expires);
-  }
-
-  async signedUrl(opts: { expires: number | string }) {
-    return this.#presign("GET", this.expires("signedUrl", opts));
-  }
-
-  async uploadUrl(opts: { expires: number | string }) {
-    return this.#presign("PUT", this.expires("uploadUrl", opts));
+    return presignS3(this.#url(this.path), method, auth, seconds);
   }
 }

@@ -1,8 +1,7 @@
-import { signAzure, accountPathPrefix } from "../lib/signAzure.ts";
+import { signAzure } from "../lib/signAzure.ts";
 import { toBytes } from "../lib/bytes.ts";
 import { unescapeXml, extractTags, getTag } from "../lib/xml.ts";
 import BucketError from "../lib/BucketError.ts";
-import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http, request } from "../lib/http.ts";
 import {
@@ -14,7 +13,7 @@ import {
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
-import { AzureFile, type AzureContext, type AzureFileAuth } from "./File.ts";
+import { AzureFile, type AzureContext } from "./File.ts";
 import { env } from "../lib/env.ts";
 
 const {
@@ -174,9 +173,6 @@ async function fetchIdentityToken(): Promise<[string, number]> {
 function azureContext(config: AzureResolved): AzureContext {
   const { account, container, key, publicUrl } = config;
   const token = new TokenCache(fetchIdentityToken);
-  const auth: AzureFileAuth = key
-    ? { type: "shared-key", key }
-    : { type: "managed-identity", getToken: () => token.get() };
   // Default to the public cloud host; an explicit url (emulator, custom
   // or sovereign cloud) overrides it and already includes the account path.
   const host = config.url || `https://${account}.blob.core.windows.net`;
@@ -187,7 +183,7 @@ function azureContext(config: AzureResolved): AzureContext {
     account,
     container,
     url: host,
-    auth,
+    key,
     http: new Http({
       provider: "AZURE",
       authorize: async (req) => {
@@ -199,17 +195,14 @@ function azureContext(config: AzureResolved): AzureContext {
             ? { "Content-Length": String(toBytes(req.body).byteLength) }
             : {}),
         };
-        if (auth.type === "shared-key") {
-          // SharedKey signs the canonical resource, which is the account path
-          // plus the container and blob, and every query parameter.
-          const path = u.pathname.replace(accountPathPrefix(host), "");
+        if (key) {
           return {
             ...req,
             headers: await signAzure(
               req.method,
-              `${accountPathPrefix(host)}${path}`,
+              u.pathname,
               headers,
-              { account, key: auth.key },
+              { account, key },
               Object.keys(params).length ? params : undefined,
             ),
           };
@@ -246,28 +239,22 @@ class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
     };
   }
 
-  protected async *pages(filter?: RegExp, opts?: ReadOptions) {
-    let marker: string | undefined;
-    const s = scope(this.ctx.prefix, filter);
+  protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
     const { container, url } = this.ctx;
-    do {
-      const params: Record<string, string> = {
-        restype: "container",
-        comp: "list",
-        ...(s.query ? { prefix: s.query } : {}),
-        ...(marker ? { marker } : {}),
-      };
-      const res = await this.ctx.http.get(
-        `${url}/${container}?${new URLSearchParams(params)}`,
-        { signal: opts?.signal, what: "list" },
-      );
-      const xml = await res.text();
-      yield extractTags(xml, "Blob")
-        .map((item) => unescapeXml(getTag(item, "Name")))
-        .filter((name) => s.test(name))
-        .map((name) => this.make(name));
-      marker = getTag(xml, "NextMarker") || undefined;
-    } while (marker);
+    const params = new URLSearchParams({ restype: "container", comp: "list" });
+    if (prefix) params.set("prefix", prefix);
+    if (cursor) params.set("marker", cursor);
+    const res = await this.ctx.http.get(`${url}/${container}?${params}`, {
+      signal: opts?.signal,
+      what: "list",
+    });
+    const xml = await res.text();
+    return {
+      keys: extractTags(xml, "Blob").map((item) =>
+        unescapeXml(getTag(item, "Name")),
+      ),
+      next: getTag(xml, "NextMarker"),
+    };
   }
 }
 

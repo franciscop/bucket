@@ -1,5 +1,8 @@
-import { getAccessToken, getMetadataToken } from "../lib/signGCS.ts";
-import { scope } from "../lib/prefix.ts";
+import {
+  getAccessToken,
+  getMetadataToken,
+  type GCSAuth,
+} from "../lib/signGCS.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
 import {
@@ -12,12 +15,7 @@ import { fs } from "../lib/node.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
-import {
-  GCSFile,
-  type GCSAuth,
-  type GCSContext,
-  type GCSObjectMeta,
-} from "./File.ts";
+import { GCSFile, type GCSContext, type GCSObjectMeta } from "./File.ts";
 import { env } from "../lib/env.ts";
 
 const {
@@ -88,7 +86,7 @@ function readServiceAccount(path: string): GCSAuth {
   };
 }
 
-function loadAuth(): GCSAuth {
+function loadAuth(): GCSAuth | null {
   const credPath = env.GOOGLE_APPLICATION_CREDENTIALS;
   if (credPath) return readServiceAccount(credPath);
   // Individual environment variables, for some platforms (Vercel, Railway, etc.)
@@ -102,7 +100,7 @@ function loadAuth(): GCSAuth {
 }
 
 function gcsContext(config: GCSResolved): GCSContext {
-  let auth: GCSAuth = null;
+  let auth: GCSAuth | null = null;
   try {
     auth = loadAuth();
   } catch (err) {
@@ -118,7 +116,6 @@ function gcsContext(config: GCSResolved): GCSContext {
     publicUrl: config.publicUrl,
     bucket: config.bucket,
     auth,
-    anonymous: config.anonymous,
     url: config.url,
     http: new Http({
       provider: "GCS",
@@ -156,26 +153,22 @@ class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
     };
   }
 
-  protected async *pages(filter?: RegExp, opts?: ReadOptions) {
-    let pageToken: string | undefined;
-    const s = scope(this.ctx.prefix, filter);
-    do {
-      const params = new URLSearchParams({ maxResults: "1000" });
-      if (s.query) params.set("prefix", s.query);
-      if (pageToken) params.set("pageToken", pageToken);
-      const res = await this.ctx.http.get(
-        `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o?${params}`,
-        { signal: opts?.signal, what: "list" },
-      );
-      const data = (await res.json()) as {
-        items?: GCSObjectMeta[];
-        nextPageToken?: string;
-      };
-      yield (data.items ?? [])
-        .filter((item) => s.test(item.name))
-        .map((item) => this.make(item.name));
-      pageToken = data.nextPageToken;
-    } while (pageToken);
+  protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
+    const params = new URLSearchParams({ maxResults: "1000" });
+    if (prefix) params.set("prefix", prefix);
+    if (cursor) params.set("pageToken", cursor);
+    const res = await this.ctx.http.get(
+      `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o?${params}`,
+      { signal: opts?.signal, what: "list" },
+    );
+    const data = (await res.json()) as {
+      items?: GCSObjectMeta[];
+      nextPageToken?: string;
+    };
+    return {
+      keys: (data.items ?? []).map((item) => item.name),
+      next: data.nextPageToken,
+    };
   }
 }
 

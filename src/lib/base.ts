@@ -1,7 +1,7 @@
 // Everything a provider does NOT have to write. A file is defined by its
-// primitives (fetch a range, describe itself, put a body, open a chunked
-// target, copy to a key, delete, sign a URL); a bucket by two (list a page,
-// describe itself). The public API is derived from those here, once, so the
+// primitives (fetch a range, describe itself, put a body, delete, sign a URL,
+// and a better way to chunk or copy if it has one); a bucket by two (list a
+// page, describe itself). The public API is derived from those here, once, so the
 // seven providers agree by construction rather than by copy.
 //
 // Both halves share one context object, which carries what every provider has
@@ -23,8 +23,13 @@ import { publicUrlFrom } from "./publicUrl.ts";
 import { throwIfAborted, withAbort, type ReadOptions } from "./abort.ts";
 import { assertFilter, requireFilter } from "./filter.ts";
 import { randomName } from "./nanoid.ts";
-import { destKey, fileKey, folderKey } from "./prefix.ts";
-import { composeRange, isEmptyRange, type ByteRange } from "./range.ts";
+import { destKey, fileKey, folderKey, scope } from "./prefix.ts";
+import {
+  composeRange,
+  isEmptyRange,
+  rangeSize,
+  type ByteRange,
+} from "./range.ts";
 import { writeMeta, type WriteMeta } from "./writeMeta.ts";
 import type {
   Bucket,
@@ -66,8 +71,25 @@ export const expiresIn = (opts: { expires: number | string }): number => {
   });
 };
 
+/** A chunked target for providers with nothing to chunk: one put() on close. */
+function wholeBody(
+  put: (data: Uint8Array) => Promise<void>,
+): ChunkedTarget<unknown, unknown> {
+  return {
+    partSize: Infinity,
+    single: put,
+    start: async () => {},
+    part: async () => {},
+    finish: async () => {},
+    abort: async () => {},
+  };
+}
+
+/** `Read` and `Write` are what signing a URL for each resolves to. */
 export abstract class BaseFile<
   Ctx extends FileContext = FileContext,
+  Read extends string | null = string | null,
+  Write extends string | null = Read,
 > implements BucketFile {
   name: string;
   path: string;
@@ -91,27 +113,34 @@ export abstract class BaseFile<
     data: Uint8Array,
     options: WriteOptions,
   ): Promise<void>;
-  /** The provider's chunked-upload mechanism; the base runs the machine. */
-  protected abstract target(
-    options: WriteOptions,
-  ): ChunkedTarget<unknown, unknown>;
-  /** Server-side copy of this file to an already-resolved key in the same
-   * bucket. Providers without one stream the bytes through. */
-  protected abstract copy(key: string, opts?: ReadOptions): Promise<void>;
+  /** Describes the whole file, ignoring any slice; null when it is missing. */
+  protected abstract stat(opts?: ReadOptions): Promise<FileInfo | null>;
   /** Whether `other` is this same stored file, reached through any bucket or
    * folder. Compares config and paths only, never the stored files. */
   protected abstract same(other: this): boolean | Promise<boolean>;
   /** Deletes this file. Already gone is success, so removing twice is a no-op. */
   protected abstract delete(opts?: ReadOptions): Promise<void>;
+  /** A URL to read or write this file for some seconds, or null when the
+   * provider cannot sign one. */
+  protected abstract sign(
+    method: "GET" | "PUT",
+    seconds: number,
+  ): Promise<Read | Write>;
+
+  // ── What a provider can improve ─────────────────────────────────────────
+
+  /** The provider's chunked-upload mechanism; the base runs the machine. */
+  protected target(options: WriteOptions): ChunkedTarget<unknown, unknown> {
+    return wholeBody((data) => this.put(data, options));
+  }
+  /** Copies this file to an already-resolved key in the same bucket. */
+  protected async copy(key: string, opts?: ReadOptions): Promise<void> {
+    await this.at(key).write(this, opts);
+  }
   /** The provider's own public address, or null when it has none. */
-  protected abstract canonicalUrl(): Promise<string | null>;
-  abstract info(opts?: ReadOptions): Promise<FileInfo | null>;
-  abstract signedUrl(opts: {
-    expires: number | string;
-  }): Promise<string | null>;
-  abstract uploadUrl(opts: {
-    expires: number | string;
-  }): Promise<string | null>;
+  protected async canonicalUrl(): Promise<string | null> {
+    return null;
+  }
 
   // ── Derived ───────────────────────────────────────────────────────────────
 
@@ -168,8 +197,13 @@ export abstract class BaseFile<
     }
   }
 
-  async exists(opts?: ReadOptions): Promise<boolean> {
+  async info(opts?: ReadOptions): Promise<FileInfo | null> {
     throwIfAborted(opts?.signal);
+    const info = await this.stat(opts);
+    return info && { ...info, size: rangeSize(this.range, info.size) };
+  }
+
+  async exists(opts?: ReadOptions): Promise<boolean> {
     return (await this.info(opts)) !== null;
   }
 
@@ -372,10 +406,14 @@ export abstract class BaseFile<
     );
   }
 
-  /** Checks a request to sign a URL, even where nothing can be signed. */
-  protected expires(method: string, opts: { expires: number | string }) {
-    this.assertWhole(method);
-    return expiresIn(opts);
+  async signedUrl(opts: { expires: number | string }): Promise<Read> {
+    this.assertWhole("signedUrl");
+    return this.sign("GET", expiresIn(opts)) as Promise<Read>;
+  }
+
+  async uploadUrl(opts: { expires: number | string }): Promise<Write> {
+    this.assertWhole("uploadUrl");
+    return this.sign("PUT", expiresIn(opts)) as Promise<Write>;
   }
 
   async publicUrl(): Promise<string | null> {
@@ -386,18 +424,10 @@ export abstract class BaseFile<
   }
 }
 
-/** A chunked target for providers with nothing to chunk: one put() on close. */
-export function wholeBody(
-  put: (data: Uint8Array) => Promise<void>,
-): ChunkedTarget<never, never> {
-  return {
-    partSize: Infinity,
-    single: put,
-    start: async () => undefined as never,
-    part: async () => undefined as never,
-    finish: async () => {},
-    abort: async () => {},
-  };
+/** Some of a bucket's keys, and the cursor to ask for more. */
+export interface Page {
+  keys: string[];
+  next?: string;
 }
 
 export abstract class BaseBucket<
@@ -413,12 +443,13 @@ export abstract class BaseBucket<
 
   // ── What a provider implements ──────────────────────────────────────────
 
-  /** Yields the bucket's files a provider page at a time, already scoped to
-   * the folder and filter. */
-  protected abstract pages(
-    filter?: RegExp,
+  /** Lists a page of the keys that start with `prefix`. The first page has no
+   * `cursor`, and the last one returns no `next`. */
+  protected abstract page(
+    prefix: string,
+    cursor?: string,
     opts?: ReadOptions,
-  ): AsyncGenerator<F[]>;
+  ): Promise<Page>;
   /** A handle for an already-resolved key. */
   protected abstract make(key: string): F;
   abstract info(opts?: ReadOptions): Promise<BucketInfo>;
@@ -473,6 +504,20 @@ export abstract class BaseBucket<
       provider: this.ctx.provider,
       cause: err,
     });
+  }
+
+  private async *pages(
+    filter?: RegExp,
+    opts?: ReadOptions,
+  ): AsyncGenerator<F[]> {
+    const { query, test } = scope(this.ctx.prefix, filter);
+    let cursor: string | undefined;
+    do {
+      throwIfAborted(opts?.signal);
+      const { keys, next } = await this.page(query, cursor, opts);
+      yield keys.filter(test).map((key) => this.make(key));
+      cursor = next;
+    } while (cursor);
   }
 
   scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F> {

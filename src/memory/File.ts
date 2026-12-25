@@ -1,7 +1,5 @@
 import BucketError from "../lib/BucketError.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { rangeSize } from "../lib/range.ts";
-import { BaseFile, wholeBody, type FileContext } from "../lib/base.ts";
+import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 /** What the Map holds: the bytes plus everything write() was told about them. */
@@ -20,7 +18,7 @@ export interface MemoryContext extends FileContext {
   name: string;
 }
 
-export class MemoryFile extends BaseFile<MemoryContext> {
+export class MemoryFile extends BaseFile<MemoryContext, null> {
   #entry(): MemoryEntry {
     const entry = this.ctx.files.get(this.path);
     if (!entry) {
@@ -44,12 +42,11 @@ export class MemoryFile extends BaseFile<MemoryContext> {
     });
   }
 
-  async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+  protected async stat(): Promise<FileInfo | null> {
     const entry = this.ctx.files.get(this.path);
     if (!entry) return null;
     return {
-      size: rangeSize(this.range, entry.data.length),
+      size: entry.data.length,
       type: entry.type,
       modified: entry.modified,
       // Nothing is versioned here: remove() deletes.
@@ -68,11 +65,6 @@ export class MemoryFile extends BaseFile<MemoryContext> {
       modified: new Date(),
       ...this.meta(options),
     });
-  }
-
-  // Committed only on close, so a reader never sees a partial write.
-  protected target(options: WriteOptions) {
-    return wholeBody((data) => this.put(data, options));
   }
 
   protected async copy(key: string): Promise<void> {
@@ -95,19 +87,8 @@ export class MemoryFile extends BaseFile<MemoryContext> {
     this.ctx.files.delete(this.path);
   }
 
-  // Nothing serves these bytes, so there is no canonical URL to fall back on.
-  protected async canonicalUrl() {
-    return null;
-  }
-
   // Nothing to sign: there is no endpoint behind an in-memory bucket.
-  async signedUrl(opts: { expires: number | string }): Promise<null> {
-    this.expires("signedUrl", opts);
-    return null;
-  }
-
-  async uploadUrl(opts: { expires: number | string }): Promise<null> {
-    this.expires("uploadUrl", opts);
+  protected async sign() {
     return null;
   }
 }

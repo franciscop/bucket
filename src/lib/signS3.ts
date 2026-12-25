@@ -5,6 +5,7 @@ import {
   canonicalPath,
   canonicalQuery,
   canonicalRequest,
+  scopeOf,
   signature,
   signedHeaders,
 } from "./sigv4.ts";
@@ -42,7 +43,7 @@ export default async function signS3(
   url.search = query;
   const canonical = canonicalRequest(method, path, query, headers, payload);
   const sig = await signature(auth.secret, timestamp, auth.region, canonical);
-  const credential = `${auth.id}/${timestamp.slice(0, 8)}/${auth.region}/s3/aws4_request`;
+  const credential = `${auth.id}/${scopeOf(timestamp, auth.region)}`;
   return {
     ...req,
     url: url.toString(),

@@ -27,50 +27,6 @@ var BucketError = class extends Error {
   }
 };
 
-// src/lib/prefix.ts
-var invalid = (path2) => {
-  throw new BucketError(`Invalid path: "${path2}"`, { code: "INVALID_PATH" });
-};
-var resolvePath = (base, path2) => {
-  if (path2.includes("\\")) invalid(path2);
-  const out = !path2.startsWith("/") && base ? base.split("/") : [];
-  for (const segment of path2.split("/")) {
-    if (!segment || segment === ".") continue;
-    if (segment === "..") {
-      if (!out.length)
-        throw new BucketError(`Path escapes the bucket: "${path2}"`, {
-          code: "INVALID_PATH"
-        });
-      out.pop();
-    } else out.push(segment);
-  }
-  return out.join("/");
-};
-var fileKey = (prefix, name) => {
-  const key = resolvePath(prefix, name);
-  if (!key || prefix && !key.startsWith(prefix + "/")) invalid(name);
-  return key;
-};
-var folderKey = resolvePath;
-var destKey = (prefix, dest, name) => {
-  const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
-  if (!key) invalid(dest);
-  return key;
-};
-function scope(prefix, filter) {
-  const dir = prefix ? prefix + "/" : "";
-  return {
-    query: dir,
-    test: (key) => {
-      if (!key.startsWith(dir)) return false;
-      if (key.endsWith("/")) return false;
-      if (!filter) return true;
-      filter.lastIndex = 0;
-      return filter.test(key.slice(dir.length));
-    }
-  };
-}
-
 // src/lib/abort.ts
 function abortError(signal) {
   const reason = signal?.reason;
@@ -472,7 +428,7 @@ function publicUrlFrom(base, path2) {
 }
 
 // src/lib/filter.ts
-var invalid2 = (got, required) => {
+var invalid = (got, required) => {
   const describe = got === void 0 ? "no filter" : got === null ? "null" : typeof got === "string" ? `the string ${JSON.stringify(got)}` : `a ${typeof got}`;
   throw new BucketError(
     `${required ? "remove() needs" : "expected"} a RegExp filter, got ${describe}. Use .remove(/./) to empty it, .folder(path) to scope it, or a RegExp like .remove(/\\.tmp$/) to match by name.`,
@@ -481,11 +437,11 @@ var invalid2 = (got, required) => {
 };
 function assertFilter(filter) {
   if (filter === void 0 || filter instanceof RegExp) return;
-  invalid2(filter, false);
+  invalid(filter, false);
 }
 function requireFilter(filter) {
   if (filter instanceof RegExp) return;
-  invalid2(filter, true);
+  invalid(filter, true);
 }
 
 // src/lib/mimes.ts
@@ -631,6 +587,50 @@ function randomName(content, options) {
   return nanoid() + (/^\.[a-zA-Z0-9]{1,12}$/.test(ext) ? ext : "");
 }
 
+// src/lib/prefix.ts
+var invalid2 = (path2) => {
+  throw new BucketError(`Invalid path: "${path2}"`, { code: "INVALID_PATH" });
+};
+var resolvePath = (base, path2) => {
+  if (path2.includes("\\")) invalid2(path2);
+  const out = !path2.startsWith("/") && base ? base.split("/") : [];
+  for (const segment of path2.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (!out.length)
+        throw new BucketError(`Path escapes the bucket: "${path2}"`, {
+          code: "INVALID_PATH"
+        });
+      out.pop();
+    } else out.push(segment);
+  }
+  return out.join("/");
+};
+var fileKey = (prefix, name) => {
+  const key = resolvePath(prefix, name);
+  if (!key || prefix && !key.startsWith(prefix + "/")) invalid2(name);
+  return key;
+};
+var folderKey = resolvePath;
+var destKey = (prefix, dest, name) => {
+  const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
+  if (!key) invalid2(dest);
+  return key;
+};
+function scope(prefix, filter) {
+  const dir = prefix ? prefix + "/" : "";
+  return {
+    query: dir,
+    test: (key) => {
+      if (!key.startsWith(dir)) return false;
+      if (key.endsWith("/")) return false;
+      if (!filter) return true;
+      filter.lastIndex = 0;
+      return filter.test(key.slice(dir.length));
+    }
+  };
+}
+
 // src/lib/range.ts
 var offset = (n) => Math.max(0, Math.trunc(n) || 0);
 function composeRange(base, start, end) {
@@ -721,6 +721,20 @@ var expiresIn = (opts) => {
     code: "INVALID_CONFIG"
   });
 };
+function wholeBody(put) {
+  return {
+    partSize: Infinity,
+    single: put,
+    start: async () => {
+    },
+    part: async () => {
+    },
+    finish: async () => {
+    },
+    abort: async () => {
+    }
+  };
+}
 var BaseFile = class _BaseFile {
   name;
   path;
@@ -729,6 +743,19 @@ var BaseFile = class _BaseFile {
     this.name = this.path.split("/").pop() || this.path;
     hide(this, "ctx", ctx);
     hide(this, "range", null);
+  }
+  // ── What a provider can improve ─────────────────────────────────────────
+  /** The provider's chunked-upload mechanism; the base runs the machine. */
+  target(options) {
+    return wholeBody((data) => this.put(data, options));
+  }
+  /** Copies this file to an already-resolved key in the same bucket. */
+  async copy(key, opts) {
+    await this.at(key).write(this, opts);
+  }
+  /** The provider's own public address, or null when it has none. */
+  async canonicalUrl() {
+    return null;
   }
   // ── Derived ───────────────────────────────────────────────────────────────
   get provider() {
@@ -775,8 +802,12 @@ var BaseFile = class _BaseFile {
       throw err;
     }
   }
-  async exists(opts) {
+  async info(opts) {
     throwIfAborted(opts?.signal);
+    const info = await this.stat(opts);
+    return info && { ...info, size: rangeSize(this.range, info.size) };
+  }
+  async exists(opts) {
     return await this.info(opts) !== null;
   }
   async text(opts) {
@@ -928,28 +959,19 @@ var BaseFile = class _BaseFile {
       this.writable(options)
     );
   }
-  /** Checks a request to sign a URL, even where nothing can be signed. */
-  expires(method, opts) {
-    this.assertWhole(method);
-    return expiresIn(opts);
+  async signedUrl(opts) {
+    this.assertWhole("signedUrl");
+    return this.sign("GET", expiresIn(opts));
+  }
+  async uploadUrl(opts) {
+    this.assertWhole("uploadUrl");
+    return this.sign("PUT", expiresIn(opts));
   }
   async publicUrl() {
     this.assertWhole("publicUrl");
     return this.ctx.publicUrl ? publicUrlFrom(this.ctx.publicUrl, this.path) : this.canonicalUrl();
   }
 };
-function wholeBody(put) {
-  return {
-    partSize: Infinity,
-    single: put,
-    start: async () => void 0,
-    part: async () => void 0,
-    finish: async () => {
-    },
-    abort: async () => {
-    }
-  };
-}
 var BaseBucket = class {
   constructor(ctx) {
     hide(this, "ctx", ctx);
@@ -993,6 +1015,16 @@ var BaseBucket = class {
       provider: this.ctx.provider,
       cause: err
     });
+  }
+  async *pages(filter, opts) {
+    const { query, test } = scope(this.ctx.prefix, filter);
+    let cursor;
+    do {
+      throwIfAborted(opts?.signal);
+      const { keys, next } = await this.page(query, cursor, opts);
+      yield keys.filter(test).map((key) => this.make(key));
+      cursor = next;
+    } while (cursor);
   }
   scan(filter, opts) {
     assertFilter(filter);
@@ -1082,7 +1114,7 @@ function fsError(err, writing = false) {
   });
 }
 var writeError = (err) => fsError(err, true);
-var TMP_FILE = /(^|\/)\.bucket-[0-9A-Za-z]{21}\.tmp$/;
+var TMP_FILE = /^\.bucket-[0-9A-Za-z]{21}\.tmp$/;
 var FSFile = class _FSFile extends BaseFile {
   get storesMeta() {
     return false;
@@ -1105,6 +1137,10 @@ var FSFile = class _FSFile extends BaseFile {
     return new Response(new Uint8Array(await this.#read(opts?.signal)), {
       headers: type ? { "content-type": type } : {}
     });
+  }
+  async #assertFile(cause) {
+    const stat = await fsp.stat(this.#abs).catch(() => null);
+    if (stat?.isDirectory()) this.#isFolder(cause);
   }
   #isFolder(cause) {
     throw new BucketError(`${this.path} is a folder, not a file`, {
@@ -1137,8 +1173,7 @@ var FSFile = class _FSFile extends BaseFile {
       await fh.close();
     }
   }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
+  async stat() {
     let stat;
     try {
       stat = await fsp.stat(this.#abs);
@@ -1149,15 +1184,13 @@ var FSFile = class _FSFile extends BaseFile {
     }
     if (!stat.isFile()) return null;
     return {
-      size: rangeSize(this.range, stat.size),
+      size: stat.size,
       type: getContentType(this.path) ?? null,
       modified: new Date(stat.mtime),
       version: null,
       metadata: {}
     };
   }
-  // The filesystem has no metadata store, so every write option but the
-  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   async #mkdir() {
     const dir = path.dirname(this.#abs);
     await fsp.mkdir(dir, { recursive: true }).catch(writeError);
@@ -1179,6 +1212,8 @@ var FSFile = class _FSFile extends BaseFile {
       });
     }
   }
+  // The filesystem has no metadata store, so every write option but the
+  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   async put(data, options) {
     const tmp = this.#tmp();
     try {
@@ -1191,9 +1226,6 @@ var FSFile = class _FSFile extends BaseFile {
       return writeError(err);
     }
   }
-  target(options) {
-    return wholeBody((data) => this.put(data, options));
-  }
   // The OS-path guard runs on the raw destination, before the base resolves it.
   copyTo(dest, opts) {
     if (typeof dest === "string") assertNotOsPath(this.ctx.root, dest);
@@ -1205,8 +1237,7 @@ var FSFile = class _FSFile extends BaseFile {
     await dst.#mkdir();
     try {
       await fsp.copyFile(this.#abs, tmp).catch(async (err) => {
-        const stat = await fsp.stat(this.#abs).catch(() => null);
-        if (stat?.isDirectory()) this.#isFolder(err);
+        await this.#assertFile(err);
         return fsError(err);
       });
       await dst.#replaceWith(tmp);
@@ -1230,6 +1261,7 @@ var FSFile = class _FSFile extends BaseFile {
     } else if (!(dest instanceof _FSFile)) return super.moveTo(dest, opts);
     const dst = dest;
     dst.assertWhole("moveTo");
+    await this.#assertFile();
     await dst.#mkdir();
     try {
       await dst.#replaceWith(this.#abs);
@@ -1245,16 +1277,7 @@ var FSFile = class _FSFile extends BaseFile {
       if (err.code !== "ENOENT" && err.code !== "ENOTDIR") fsError(err);
     });
   }
-  // Nothing canonical: the library does not serve the files.
-  async canonicalUrl() {
-    return null;
-  }
-  async signedUrl(opts) {
-    this.expires("signedUrl", opts);
-    return null;
-  }
-  async uploadUrl(opts) {
-    this.expires("uploadUrl", opts);
+  async sign() {
     return null;
   }
   // Streams straight from disk instead of buffering the whole file.
@@ -1391,8 +1414,7 @@ var FileSystemBucket = class extends BaseBucket {
     };
   }
   // The filesystem has no pagination: readdir returns everything at once.
-  async *pages(filter) {
-    const s = scope(this.ctx.prefix, filter);
+  async page(prefix) {
     let raw;
     try {
       raw = await fsp.readdir(this.path, {
@@ -1401,14 +1423,15 @@ var FileSystemBucket = class extends BaseBucket {
       });
     } catch (err) {
       const { code } = err;
-      if (code === "ENOENT" || code === "ENOTDIR") return;
+      if (code === "ENOENT" || code === "ENOTDIR") return { keys: [] };
       return fsError(err);
     }
-    yield raw.filter((d) => d.isFile()).map((d) => {
+    const keys = raw.filter((d) => d.isFile() && !TMP_FILE.test(d.name)).map((d) => {
       const dir = d.parentPath ?? d.path;
-      const rel = path.relative(this.path, path.join(dir, d.name)).split(path.sep).join("/");
-      return this.ctx.prefix ? `${this.ctx.prefix}/${rel}` : rel;
-    }).filter((key) => !TMP_FILE.test(key) && s.test(key)).sort((a, b) => a.localeCompare(b)).map((key) => this.make(key));
+      const rel = path.relative(this.path, path.join(dir, d.name));
+      return prefix + rel.split(path.sep).join("/");
+    });
+    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
   }
 };
 function FileSystem(path2, config = {}) {
@@ -1557,7 +1580,7 @@ async function signS3(req, auth) {
   url.search = query;
   const canonical = canonicalRequest(method, path2, query, headers, payload);
   const sig = await signature(auth.secret, timestamp, auth.region, canonical);
-  const credential = `${auth.id}/${timestamp.slice(0, 8)}/${auth.region}/s3/aws4_request`;
+  const credential = `${auth.id}/${scopeOf(timestamp, auth.region)}`;
   return {
     ...req,
     url: url.toString(),
@@ -1681,6 +1704,13 @@ function request2(o, method, query, body, headers = {}) {
     what: "multipart"
   });
 }
+function assertDone(xml, provider, what) {
+  if (!extractTags(xml, "Error").length) return;
+  throw new BucketError(
+    `${provider} ${what} error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
+    { provider }
+  );
+}
 function multipartS3(o) {
   return {
     partSize: S3_PART_SIZE,
@@ -1716,12 +1746,7 @@ function multipartS3(o) {
         (etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`
       ).join("") + "</CompleteMultipartUpload>";
       const res = await request2(o, "POST", { uploadId }, body);
-      const xml = await res.text();
-      if (extractTags(xml, "Error").length)
-        throw new BucketError(
-          `${o.provider} multipart complete error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
-          { provider: o.provider }
-        );
+      assertDone(await res.text(), o.provider, "multipart complete");
     },
     async abort(uploadId) {
       await request2({ ...o, signal: void 0 }, "DELETE", { uploadId });
@@ -1816,23 +1841,22 @@ var S3LikeBucket = class extends BaseBucket {
       id: (await this.ctx.auth.get()).id
     };
   }
-  async *pages(filter, opts) {
-    let token;
-    const s = scope(this.ctx.prefix, filter);
-    do {
-      throwIfAborted(opts?.signal);
-      const url = new URL(makeUrl(this.ctx));
-      url.searchParams.set("list-type", "2");
-      if (s.query) url.searchParams.set("prefix", s.query);
-      if (token) url.searchParams.set("continuation-token", token);
-      const res = await this.ctx.http.get(url.toString(), {
-        signal: opts?.signal,
-        what: "list"
-      });
-      const xml = await res.text();
-      yield extractTags(xml, "Contents").map((item) => unescapeXml(getTag(item, "Key"))).filter((key) => s.test(key)).map((key) => this.make(key));
-      token = getTag(xml, "IsTruncated") === "true" ? getTag(xml, "NextContinuationToken") : void 0;
-    } while (token);
+  async page(prefix, cursor, opts) {
+    const url = new URL(makeUrl(this.ctx));
+    url.searchParams.set("list-type", "2");
+    if (prefix) url.searchParams.set("prefix", prefix);
+    if (cursor) url.searchParams.set("continuation-token", cursor);
+    const res = await this.ctx.http.get(url.toString(), {
+      signal: opts?.signal,
+      what: "list"
+    });
+    const xml = await res.text();
+    return {
+      keys: extractTags(xml, "Contents").map(
+        (item) => unescapeXml(getTag(item, "Key"))
+      ),
+      next: getTag(xml, "IsTruncated") === "true" ? getTag(xml, "NextContinuationToken") : void 0
+    };
   }
   async removeAll(files, opts) {
     const { provider, http } = this.ctx;
@@ -1864,8 +1888,7 @@ var S3LikeFile = class extends BaseFile {
       signal: opts?.signal
     });
   }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
+  async stat(opts) {
     const res = await this.ctx.http.head(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404],
@@ -1873,10 +1896,7 @@ var S3LikeFile = class extends BaseFile {
     });
     if (res.status === 404) return null;
     return {
-      size: rangeSize(
-        this.range,
-        parseInt(res.headers.get("content-length") ?? "0", 10)
-      ),
+      size: parseInt(res.headers.get("content-length") ?? "0", 10),
       type: res.headers.get("content-type"),
       modified: new Date(res.headers.get("last-modified") ?? Date.now()),
       version: res.headers.get("x-amz-version-id"),
@@ -1922,12 +1942,7 @@ var S3LikeFile = class extends BaseFile {
       signal: opts?.signal,
       what: "COPY"
     });
-    const xml = await res.text();
-    if (extractTags(xml, "Error").length)
-      throw new BucketError(
-        `${this.provider} COPY error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
-        { provider: this.provider }
-      );
+    assertDone(await res.text(), this.provider, "COPY");
   }
   same(other) {
     return this.path === other.path && bucketId(this.ctx) === bucketId(other.ctx);
@@ -1942,15 +1957,9 @@ var S3LikeFile = class extends BaseFile {
   async canonicalUrl() {
     return this.ctx.config.canonicalPublic ? publicUrlFrom(this.ctx.url, this.path) : null;
   }
-  async #presign(method, expires) {
+  async sign(method, seconds) {
     const auth = await this.ctx.auth.get();
-    return presignS3(makeUrl(this.ctx, this.path), method, auth, expires);
-  }
-  async signedUrl(opts) {
-    return this.#presign("GET", this.expires("signedUrl", opts));
-  }
-  async uploadUrl(opts) {
-    return this.#presign("PUT", this.expires("uploadUrl", opts));
+    return presignS3(this.#url(this.path), method, auth, seconds);
   }
 };
 
@@ -2209,8 +2218,7 @@ var GCSFile = class extends BaseFile {
       what: "GET"
     });
   }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
+  async stat(opts) {
     const res = await this.ctx.http.get(this.#apiUrl(), {
       signal: opts?.signal,
       ok: [404],
@@ -2219,7 +2227,7 @@ var GCSFile = class extends BaseFile {
     if (res.status === 404) return null;
     const meta = await res.json();
     return {
-      size: rangeSize(this.range, parseInt(meta.size, 10)),
+      size: parseInt(meta.size, 10),
       type: meta.contentType,
       modified: new Date(meta.updated),
       version: meta.generation ?? null,
@@ -2346,7 +2354,7 @@ Content-Type: ${type ?? "application/octet-stream"}\r
   async canonicalUrl() {
     return publicUrlFrom(`${this.ctx.url}/${this.ctx.bucket}`, this.path);
   }
-  async #presign(method, expires) {
+  async sign(method, seconds) {
     const { auth } = this.ctx;
     if (!auth) return null;
     return presignGCS({
@@ -2355,14 +2363,8 @@ Content-Type: ${type ?? "application/octet-stream"}\r
       path: this.path,
       auth,
       method,
-      expires
+      expires: seconds
     });
-  }
-  async signedUrl(opts) {
-    return this.#presign("GET", this.expires("signedUrl", opts));
-  }
-  async uploadUrl(opts) {
-    return this.#presign("PUT", this.expires("uploadUrl", opts));
   }
 };
 
@@ -2437,7 +2439,6 @@ function gcsContext(config) {
     publicUrl: config.publicUrl,
     bucket: config.bucket,
     auth,
-    anonymous: config.anonymous,
     url: config.url,
     http: new Http({
       provider: "GCS",
@@ -2469,21 +2470,19 @@ var GCSBucket = class extends BaseBucket {
       id: bucket
     };
   }
-  async *pages(filter, opts) {
-    let pageToken;
-    const s = scope(this.ctx.prefix, filter);
-    do {
-      const params = new URLSearchParams({ maxResults: "1000" });
-      if (s.query) params.set("prefix", s.query);
-      if (pageToken) params.set("pageToken", pageToken);
-      const res = await this.ctx.http.get(
-        `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o?${params}`,
-        { signal: opts?.signal, what: "list" }
-      );
-      const data = await res.json();
-      yield (data.items ?? []).filter((item) => s.test(item.name)).map((item) => this.make(item.name));
-      pageToken = data.nextPageToken;
-    } while (pageToken);
+  async page(prefix, cursor, opts) {
+    const params = new URLSearchParams({ maxResults: "1000" });
+    if (prefix) params.set("prefix", prefix);
+    if (cursor) params.set("pageToken", cursor);
+    const res = await this.ctx.http.get(
+      `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o?${params}`,
+      { signal: opts?.signal, what: "list" }
+    );
+    const data = await res.json();
+    return {
+      keys: (data.items ?? []).map((item) => item.name),
+      next: data.nextPageToken
+    };
   }
 };
 function GCS(bucket = ENV_BUCKET3 || "", config = {}) {
@@ -2494,7 +2493,6 @@ function GCS(bucket = ENV_BUCKET3 || "", config = {}) {
 
 // src/lib/signAzure.ts
 var plainDate = () => (/* @__PURE__ */ new Date()).toUTCString();
-var accountPathPrefix = (endpoint) => new URL(endpoint).pathname.replace(/\/$/, "");
 function canonicalHeaders(headers) {
   return Object.entries(headers).filter(([k]) => k.toLowerCase().startsWith("x-ms-")).sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase())).map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`).join("\n");
 }
@@ -2622,8 +2620,7 @@ var AzureFile = class extends BaseFile {
       what: "GET"
     });
   }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
+  async stat(opts) {
     const res = await this.ctx.http.head(this.#url(), {
       signal: opts?.signal,
       ok: [404],
@@ -2631,10 +2628,7 @@ var AzureFile = class extends BaseFile {
     });
     if (res.status === 404) return null;
     return {
-      size: rangeSize(
-        this.range,
-        parseInt(res.headers.get("content-length") ?? "0", 10)
-      ),
+      size: parseInt(res.headers.get("content-length") ?? "0", 10),
       type: res.headers.get("content-type"),
       modified: new Date(res.headers.get("last-modified") ?? Date.now()),
       version: res.headers.get("x-ms-version-id"),
@@ -2733,24 +2727,18 @@ var AzureFile = class extends BaseFile {
   async canonicalUrl() {
     return this.#blobUrl();
   }
-  async #presign(perm, expires) {
-    const auth = this.ctx.auth;
-    if (auth.type === "managed-identity") return null;
+  async sign(method, seconds) {
+    const { url, account, container, key } = this.ctx;
+    if (!key) return null;
     return presignAzure({
-      url: this.ctx.url,
-      account: this.ctx.account,
-      container: this.ctx.container,
+      url,
+      account,
+      container,
       path: this.path,
-      key: auth.key,
-      permission: perm,
-      expires
+      key,
+      permission: method === "GET" ? "r" : "w",
+      expires: seconds
     });
-  }
-  async signedUrl(opts) {
-    return this.#presign("r", this.expires("signedUrl", opts));
-  }
-  async uploadUrl(opts) {
-    return this.#presign("w", this.expires("uploadUrl", opts));
   }
 };
 
@@ -2863,7 +2851,6 @@ async function fetchIdentityToken() {
 function azureContext(config) {
   const { account, container, key, publicUrl } = config;
   const token = new TokenCache(fetchIdentityToken);
-  const auth = key ? { type: "shared-key", key } : { type: "managed-identity", getToken: () => token.get() };
   const host = config.url || `https://${account}.blob.core.windows.net`;
   return {
     provider: "AZURE",
@@ -2872,7 +2859,7 @@ function azureContext(config) {
     account,
     container,
     url: host,
-    auth,
+    key,
     http: new Http({
       provider: "AZURE",
       authorize: async (req) => {
@@ -2882,15 +2869,14 @@ function azureContext(config) {
           ...req.headers,
           ...req.body !== void 0 ? { "Content-Length": String(toBytes(req.body).byteLength) } : {}
         };
-        if (auth.type === "shared-key") {
-          const path2 = u.pathname.replace(accountPathPrefix(host), "");
+        if (key) {
           return {
             ...req,
             headers: await signAzure(
               req.method,
-              `${accountPathPrefix(host)}${path2}`,
+              u.pathname,
               headers,
-              { account, key: auth.key },
+              { account, key },
               Object.keys(params).length ? params : void 0
             )
           };
@@ -2923,25 +2909,22 @@ var AzureBucket = class extends BaseBucket {
       id: account
     };
   }
-  async *pages(filter, opts) {
-    let marker;
-    const s = scope(this.ctx.prefix, filter);
+  async page(prefix, cursor, opts) {
     const { container, url } = this.ctx;
-    do {
-      const params = {
-        restype: "container",
-        comp: "list",
-        ...s.query ? { prefix: s.query } : {},
-        ...marker ? { marker } : {}
-      };
-      const res = await this.ctx.http.get(
-        `${url}/${container}?${new URLSearchParams(params)}`,
-        { signal: opts?.signal, what: "list" }
-      );
-      const xml = await res.text();
-      yield extractTags(xml, "Blob").map((item) => unescapeXml(getTag(item, "Name"))).filter((name) => s.test(name)).map((name) => this.make(name));
-      marker = getTag(xml, "NextMarker") || void 0;
-    } while (marker);
+    const params = new URLSearchParams({ restype: "container", comp: "list" });
+    if (prefix) params.set("prefix", prefix);
+    if (cursor) params.set("marker", cursor);
+    const res = await this.ctx.http.get(`${url}/${container}?${params}`, {
+      signal: opts?.signal,
+      what: "list"
+    });
+    const xml = await res.text();
+    return {
+      keys: extractTags(xml, "Blob").map(
+        (item) => unescapeXml(getTag(item, "Name"))
+      ),
+      next: getTag(xml, "NextMarker")
+    };
   }
 };
 function Azure(container = ENV_CONTAINER || "", config = {}) {
@@ -3126,8 +3109,7 @@ var B2File = class extends BaseFile {
       what: "GET"
     });
   }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
+  async stat(opts) {
     const res = await this.ctx.http.head(await this.#downloadUrl(), {
       signal: opts?.signal,
       ok: [404],
@@ -3143,10 +3125,7 @@ var B2File = class extends BaseFile {
     );
     for (const key in metadata) metadata[key] = decode2(metadata[key]);
     return {
-      size: rangeSize(
-        this.range,
-        Number(res.headers.get("content-length") ?? 0)
-      ),
+      size: Number(res.headers.get("content-length") ?? 0),
       type: res.headers.get("content-type"),
       modified: ts ? new Date(Number(ts)) : /* @__PURE__ */ new Date(),
       version: res.headers.get("x-bz-file-id"),
@@ -3234,10 +3213,6 @@ var B2File = class extends BaseFile {
       }
     };
   }
-  // B2 has no server-side copy: stream the bytes through.
-  async copy(key, opts) {
-    await this.at(key).write(this, opts);
-  }
   // The name can be omitted, so compare the ids. The session is cached.
   async same(other) {
     if (this.path !== other.path) return false;
@@ -3265,21 +3240,16 @@ var B2File = class extends BaseFile {
     const auth = await this.ctx.session.get();
     return publicUrlFrom(`${auth.base}file/${auth.bucketName}`, this.path);
   }
-  async signedUrl(opts) {
-    const expires = this.expires("signedUrl", opts);
+  async sign(method, seconds) {
+    if (method === "PUT") return null;
     const auth = await this.ctx.session.get();
     const res = await this.#api("b2_get_download_authorization", {
       bucketId: auth.bucketId,
       fileNamePrefix: this.path,
-      validDurationInSeconds: expires
+      validDurationInSeconds: seconds
     });
     const { authorizationToken } = await res.json();
     return `${await this.#downloadUrl()}?Authorization=${encodeURIComponent(authorizationToken)}`;
-  }
-  // B2 uploads need auth headers, so a standalone upload URL cannot exist.
-  async uploadUrl(opts) {
-    this.expires("uploadUrl", opts);
-    return null;
   }
 };
 
@@ -3330,23 +3300,17 @@ var BackBlazeInstance = class extends BaseBucket {
       id: auth.bucketId
     };
   }
-  async *pages(filter, opts) {
+  async page(prefix, cursor, opts) {
     const auth = await this.ctx.session.get();
-    let nextFileName;
-    const s = scope(this.ctx.prefix, filter);
-    do {
-      let url = auth.apiBase + "b2_list_file_names?bucketId=" + encodeURIComponent(auth.bucketId);
-      if (s.query) url += "&prefix=" + encodeURIComponent(s.query);
-      if (nextFileName)
-        url += "&startFileName=" + encodeURIComponent(nextFileName);
-      const res = await this.ctx.http.get(url, {
-        signal: opts?.signal,
-        what: "list"
-      });
-      const data = await res.json();
-      yield data.files.filter((f) => s.test(f.fileName)).map((f) => this.make(f.fileName));
-      nextFileName = data.nextFileName;
-    } while (nextFileName);
+    let url = auth.apiBase + "b2_list_file_names?bucketId=" + encodeURIComponent(auth.bucketId);
+    if (prefix) url += "&prefix=" + encodeURIComponent(prefix);
+    if (cursor) url += "&startFileName=" + encodeURIComponent(cursor);
+    const res = await this.ctx.http.get(url, {
+      signal: opts?.signal,
+      what: "list"
+    });
+    const data = await res.json();
+    return { keys: data.files.map((f) => f.fileName), next: data.nextFileName };
   }
   // Only the S3-compatible API deletes in batches. It also hides the files, but
   // it refuses master keys, so whatever it leaves is hidden one by one.
@@ -3405,12 +3369,11 @@ var MemoryFile = class extends BaseFile {
       headers: entry.type ? { "content-type": entry.type } : {}
     });
   }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
+  async stat() {
     const entry = this.ctx.files.get(this.path);
     if (!entry) return null;
     return {
-      size: rangeSize(this.range, entry.data.length),
+      size: entry.data.length,
       type: entry.type,
       modified: entry.modified,
       // Nothing is versioned here: remove() deletes.
@@ -3429,10 +3392,6 @@ var MemoryFile = class extends BaseFile {
       ...this.meta(options)
     });
   }
-  // Committed only on close, so a reader never sees a partial write.
-  target(options) {
-    return wholeBody((data) => this.put(data, options));
-  }
   async copy(key) {
     const entry = this.#entry();
     this.ctx.files.set(key, {
@@ -3448,17 +3407,8 @@ var MemoryFile = class extends BaseFile {
   async delete() {
     this.ctx.files.delete(this.path);
   }
-  // Nothing serves these bytes, so there is no canonical URL to fall back on.
-  async canonicalUrl() {
-    return null;
-  }
   // Nothing to sign: there is no endpoint behind an in-memory bucket.
-  async signedUrl(opts) {
-    this.expires("signedUrl", opts);
-    return null;
-  }
-  async uploadUrl(opts) {
-    this.expires("uploadUrl", opts);
+  async sign() {
     return null;
   }
 };
@@ -3480,9 +3430,9 @@ var MemoryBucket = class extends BaseBucket {
       id: this.ctx.name
     };
   }
-  async *pages(filter) {
-    const s = scope(this.ctx.prefix, filter);
-    yield [...this.ctx.files.keys()].filter((key) => s.test(key)).sort((a, b) => a.localeCompare(b)).map((key) => this.make(key));
+  async page() {
+    const keys = [...this.ctx.files.keys()];
+    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
   }
 };
 function Memory(name = "memory", config = {}) {

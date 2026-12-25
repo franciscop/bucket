@@ -1,5 +1,4 @@
 import { invalidConfig, publicOrigin } from "../lib/config.ts";
-import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
@@ -35,12 +34,9 @@ class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
     };
   }
 
-  protected async *pages(filter?: RegExp) {
-    const s = scope(this.ctx.prefix, filter);
-    yield [...this.ctx.files.keys()]
-      .filter((key) => s.test(key))
-      .sort((a, b) => a.localeCompare(b))
-      .map((key) => this.make(key));
+  protected async page() {
+    const keys = [...this.ctx.files.keys()];
+    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
   }
 }
 

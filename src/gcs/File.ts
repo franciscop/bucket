@@ -1,12 +1,12 @@
-import { presignGCS } from "../lib/signGCS.ts";
+import { presignGCS, type GCSAuth } from "../lib/signGCS.ts";
 import { concat, toBytes } from "../lib/bytes.ts";
 import BucketError from "../lib/BucketError.ts";
 import { address } from "../lib/config.ts";
 import { publicUrlFrom } from "../lib/publicUrl.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import type { ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
 import { metaExtras } from "../lib/meta.ts";
-import { rangeHeader, rangeSize } from "../lib/range.ts";
+import { rangeHeader } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
@@ -23,13 +23,11 @@ export interface GCSObjectMeta {
   metadata?: Record<string, string>;
 }
 
-export type GCSAuth = { clientEmail: string; privateKey: string } | null;
-
 export interface GCSContext extends FileContext {
   bucket: string;
-  auth: GCSAuth;
+  /** Null under the metadata server, which gives no key to sign with. */
+  auth: GCSAuth | null;
   url: string;
-  anonymous: boolean;
   http: Http;
 }
 
@@ -51,8 +49,7 @@ export class GCSFile extends BaseFile<GCSContext> {
     });
   }
 
-  async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
     const res = await this.ctx.http.get(this.#apiUrl(), {
       signal: opts?.signal,
       ok: [404],
@@ -61,7 +58,7 @@ export class GCSFile extends BaseFile<GCSContext> {
     if (res.status === 404) return null;
     const meta = (await res.json()) as GCSObjectMeta;
     return {
-      size: rangeSize(this.range, parseInt(meta.size, 10)),
+      size: parseInt(meta.size, 10),
       type: meta.contentType,
       modified: new Date(meta.updated),
       version: meta.generation ?? null,
@@ -201,7 +198,7 @@ export class GCSFile extends BaseFile<GCSContext> {
     return publicUrlFrom(`${this.ctx.url}/${this.ctx.bucket}`, this.path);
   }
 
-  async #presign(method: "GET" | "PUT", expires: number) {
+  protected async sign(method: "GET" | "PUT", seconds: number) {
     const { auth } = this.ctx;
     if (!auth) return null;
     return presignGCS({
@@ -210,15 +207,7 @@ export class GCSFile extends BaseFile<GCSContext> {
       path: this.path,
       auth,
       method,
-      expires,
+      expires: seconds,
     });
-  }
-
-  async signedUrl(opts: { expires: number | string }) {
-    return this.#presign("GET", this.expires("signedUrl", opts));
-  }
-
-  async uploadUrl(opts: { expires: number | string }) {
-    return this.#presign("PUT", this.expires("uploadUrl", opts));
   }
 }

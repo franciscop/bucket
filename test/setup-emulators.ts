@@ -6,7 +6,7 @@
 //   bun --env-file=.env.emulators test/setup-emulators.ts
 
 import signS3 from "../src/lib/signS3.ts";
-import { signAzure, accountPathPrefix } from "../src/lib/signAzure.ts";
+import { signAzure } from "../src/lib/signAzure.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -76,7 +76,7 @@ if (process.env.AZURE_URL) {
   const key = process.env.AZURE_KEY || "";
   const container = process.env.AZURE_CONTAINER || "";
   await waitFor(endpoint, "Azurite");
-  const path = `${accountPathPrefix(endpoint)}/${container}`;
+  const path = `${new URL(endpoint).pathname.replace(/\/$/, "")}/${container}`;
   const headers = await signAzure(
     "PUT",
     path,

@@ -41,6 +41,15 @@ function request(
   });
 }
 
+/** S3 can answer 200 with an <Error> body, so only the body tells. */
+export function assertDone(xml: string, provider: string, what: string): void {
+  if (!extractTags(xml, "Error").length) return;
+  throw new BucketError(
+    `${provider} ${what} error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
+    { provider },
+  );
+}
+
 export default function multipartS3(
   o: S3MultipartOptions,
 ): ChunkedTarget<string, string> {
@@ -87,14 +96,7 @@ export default function multipartS3(
           .join("") +
         "</CompleteMultipartUpload>";
       const res = await request(o, "POST", { uploadId }, body);
-      // S3 can answer 200 with an <Error> body while assembling, so success
-      // is determined by the body, not the status.
-      const xml = await res.text();
-      if (extractTags(xml, "Error").length)
-        throw new BucketError(
-          `${o.provider} multipart complete error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
-          { provider: o.provider },
-        );
+      assertDone(await res.text(), o.provider, "multipart complete");
     },
 
     async abort(uploadId) {

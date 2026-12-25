@@ -9,8 +9,8 @@ import {
   type ReadOptions,
 } from "../lib/abort.ts";
 import { chunkBytes } from "../lib/bytes.ts";
-import { isEmptyRange, rangeSize } from "../lib/range.ts";
-import { BaseFile, wholeBody, type FileContext } from "../lib/base.ts";
+import { isEmptyRange } from "../lib/range.ts";
+import { BaseFile, type FileContext } from "../lib/base.ts";
 import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
 import type { BucketFile, FileInfo, WriteOptions } from "../lib/types.ts";
@@ -40,13 +40,13 @@ export function fsError(err: unknown, writing = false): never {
 const writeError = (err: unknown): never => fsError(err, true);
 
 /** Files being written, which listings skip. */
-export const TMP_FILE = /(^|\/)\.bucket-[0-9A-Za-z]{21}\.tmp$/;
+export const TMP_FILE = /^\.bucket-[0-9A-Za-z]{21}\.tmp$/;
 
 export interface FSContext extends FileContext {
   root: string;
 }
 
-export class FSFile extends BaseFile<FSContext> {
+export class FSFile extends BaseFile<FSContext, null> {
   protected get storesMeta(): boolean {
     return false;
   }
@@ -71,6 +71,11 @@ export class FSFile extends BaseFile<FSContext> {
     return new Response(new Uint8Array(await this.#read(opts?.signal)), {
       headers: type ? { "content-type": type } : {},
     });
+  }
+
+  async #assertFile(cause?: unknown): Promise<void> {
+    const stat = await node.fsp.stat(this.#abs).catch(() => null);
+    if (stat?.isDirectory()) this.#isFolder(cause);
   }
 
   #isFolder(cause?: unknown): never {
@@ -106,8 +111,7 @@ export class FSFile extends BaseFile<FSContext> {
     }
   }
 
-  async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+  protected async stat(): Promise<FileInfo | null> {
     let stat: import("node:fs").Stats;
     try {
       stat = await node.fsp.stat(this.#abs);
@@ -119,7 +123,7 @@ export class FSFile extends BaseFile<FSContext> {
     }
     if (!stat.isFile()) return null;
     return {
-      size: rangeSize(this.range, stat.size),
+      size: stat.size,
       type: getContentType(this.path) ?? null,
       modified: new Date(stat.mtime),
       version: null,
@@ -127,8 +131,6 @@ export class FSFile extends BaseFile<FSContext> {
     };
   }
 
-  // The filesystem has no metadata store, so every write option but the
-  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   async #mkdir(): Promise<void> {
     const dir = node.path.dirname(this.#abs);
     await node.fsp.mkdir(dir, { recursive: true }).catch(writeError);
@@ -152,6 +154,8 @@ export class FSFile extends BaseFile<FSContext> {
     }
   }
 
+  // The filesystem has no metadata store, so every write option but the
+  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const tmp = this.#tmp();
     try {
@@ -162,10 +166,6 @@ export class FSFile extends BaseFile<FSContext> {
       await node.fsp.unlink(tmp).catch(() => {});
       return writeError(err);
     }
-  }
-
-  protected target(options: WriteOptions) {
-    return wholeBody((data) => this.put(data, options));
   }
 
   // The OS-path guard runs on the raw destination, before the base resolves it.
@@ -181,8 +181,7 @@ export class FSFile extends BaseFile<FSContext> {
     try {
       await node.fsp.copyFile(this.#abs, tmp).catch(async (err) => {
         // Each system has a different error for copying a folder.
-        const stat = await node.fsp.stat(this.#abs).catch(() => null);
-        if (stat?.isDirectory()) this.#isFolder(err);
+        await this.#assertFile(err);
         return fsError(err);
       });
       await dst.#replaceWith(tmp);
@@ -210,6 +209,8 @@ export class FSFile extends BaseFile<FSContext> {
     } else if (!(dest instanceof FSFile)) return super.moveTo(dest, opts);
     const dst = dest as FSFile;
     dst.assertWhole("moveTo");
+    // A rename would take the folder with everything in it.
+    await this.#assertFile();
     await dst.#mkdir();
     try {
       await dst.#replaceWith(this.#abs);
@@ -228,18 +229,7 @@ export class FSFile extends BaseFile<FSContext> {
     });
   }
 
-  // Nothing canonical: the library does not serve the files.
-  protected async canonicalUrl() {
-    return null;
-  }
-
-  async signedUrl(opts: { expires: number | string }): Promise<null> {
-    this.expires("signedUrl", opts);
-    return null;
-  }
-
-  async uploadUrl(opts: { expires: number | string }): Promise<null> {
-    this.expires("uploadUrl", opts);
+  protected async sign() {
     return null;
   }
 
