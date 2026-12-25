@@ -741,7 +741,7 @@ describe("B2 large-file (chunked) upload", () => {
       if (u === "https://part.example/upload") {
         parts++;
         if (parts === 2)
-          return Promise.resolve(makeResponse("part failed", 500));
+          return Promise.resolve(makeResponse("part failed", 400));
         return Promise.resolve(makeResponse("{}"));
       }
       if (u.includes("b2_cancel_large_file")) {

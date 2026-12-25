@@ -4,8 +4,13 @@ import { unescapeXml, extractTags, getTag } from "../lib/xml.ts";
 import BucketError from "../lib/BucketError.ts";
 import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { Http } from "../lib/http.ts";
-import { invalidConfig, origin } from "../lib/config.ts";
+import { Http, request } from "../lib/http.ts";
+import {
+  assertName,
+  invalidConfig,
+  origin,
+  publicOrigin,
+} from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
@@ -78,13 +83,26 @@ function parseConnectionString(cs: string) {
   };
 }
 
+const isBase64 = (text: string): boolean =>
+  /^[A-Za-z0-9+/]+={0,2}$/.test(text) &&
+  text.replace(/=+$/, "").length % 4 !== 1;
+
 function resolveConfig(container: string, config: AzureConfig): AzureResolved {
+  assertName(
+    "Azure container name",
+    container,
+    "pass it first or set AZURE_CONTAINER",
+  );
   // These only work together: all from the config, or all from the environment.
   const passed = [config.account, config.key, config.connectionString].some(
     (value) => value !== undefined,
   );
   const cs = passed ? config.connectionString : ENV_CONNECTION_STRING;
   const parsed = cs ? parseConnectionString(cs) : null;
+  if (parsed && !(parsed.account && parsed.key))
+    invalidConfig(
+      "Azure connection string needs an AccountName and an AccountKey",
+    );
   // A connection string carries its own account; an explicit one must match.
   if (parsed && config.account && config.account !== parsed.account)
     invalidConfig(
@@ -99,9 +117,19 @@ function resolveConfig(container: string, config: AzureConfig): AzureResolved {
       'Azure needs an "account" when passing a "key". ' +
         "Pass neither to read both from the environment.",
     );
+  if (config.key === "")
+    invalidConfig(
+      'Azure "key" is empty. Leave it out to use Managed Identity.',
+    );
   const url = origin(
+    "Azure url",
     parsed ? config.url || parsed.url : (config.url ?? ENV_URL),
   );
+  if (account) assertName("Azure account", account);
+  else if (key || !url)
+    invalidConfig('Azure needs an "account", as an option or in AZURE_ACCOUNT');
+  if (key && !isBase64(key))
+    invalidConfig("Azure key must be the base64 text that Azure gives you");
   // A custom url embeds the account, so make sure it agrees with the account.
   if (url && account) {
     const derived = accountFromUrl(url);
@@ -115,12 +143,17 @@ function resolveConfig(container: string, config: AzureConfig): AzureResolved {
     container,
     key,
     url,
-    publicUrl: origin(config.publicUrl ?? ENV_PUBLIC_URL),
+    publicUrl: publicOrigin(
+      "Azure publicUrl",
+      config.publicUrl ?? ENV_PUBLIC_URL,
+    ),
   };
 }
 
 async function fetchIdentityToken(): Promise<[string, number]> {
-  const res = await fetch(
+  const res = await request(
+    "AZURE",
+    "identity token",
     "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/",
     { headers: { Metadata: "true" } },
   );
@@ -215,7 +248,7 @@ class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
 
   protected async *pages(filter?: RegExp, opts?: ReadOptions) {
     let marker: string | undefined;
-    const s = scope(this.PREFIX, filter);
+    const s = scope(this.ctx.prefix, filter);
     const { container, url } = this.ctx;
     do {
       const params: Record<string, string> = {

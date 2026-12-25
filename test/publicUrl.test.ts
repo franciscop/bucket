@@ -39,7 +39,7 @@ const withPublic = (publicUrl: string) => ({
     publicUrl,
   }),
   GCS: GCS("my-bucket", { anonymous: true, publicUrl }),
-  Azure: Azure("my-container", { account: "acct", key: "k", publicUrl }),
+  Azure: Azure("my-container", { account: "acct", key: "eA==", publicUrl }),
   FS: FileSystem(tempDir(), { publicUrl }),
 });
 
@@ -83,7 +83,11 @@ describe("publicUrl falls back to the provider's canonical URL", () => {
     ).toBe("https://storage.googleapis.com/my-bucket/a.txt");
 
     expect(
-      await Azure("my-container", { account: "acct", key: "k", publicUrl: "" })
+      await Azure("my-container", {
+        account: "acct",
+        key: "eA==",
+        publicUrl: "",
+      })
         .file("a.txt")
         .publicUrl(),
     ).toBe("https://acct.blob.core.windows.net/my-container/a.txt");
@@ -162,7 +166,7 @@ describe("publicUrl falls back to an env var", () => {
     AWS_PUBLIC_URL: `S3("my-bucket", { id: "x", secret: "y" })`,
     R2_PUBLIC_URL: `R2("my-bucket", { id: "x", secret: "y", account: "a", url: "" })`,
     GCS_PUBLIC_URL: `GCS("my-bucket", { anonymous: true })`,
-    AZURE_PUBLIC_URL: `Azure("my-container", { account: "a", key: "k" })`,
+    AZURE_PUBLIC_URL: `Azure("my-container", { account: "a", key: "eA==" })`,
     FS_PUBLIC_URL: `FileSystem(".")`,
   };
   const dir = {

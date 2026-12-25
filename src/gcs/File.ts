@@ -27,7 +27,7 @@ export type GCSAuth = { clientEmail: string; privateKey: string } | null;
 
 export interface GCSContext extends FileContext {
   bucket: string;
-  auth: Promise<GCSAuth>;
+  auth: GCSAuth;
   url: string;
   anonymous: boolean;
   http: Http;
@@ -202,7 +202,7 @@ export class GCSFile extends BaseFile<GCSContext> {
   }
 
   async #presign(method: "GET" | "PUT", expires: number) {
-    const auth = await this.ctx.auth;
+    const { auth } = this.ctx;
     if (!auth) return null;
     return presignGCS({
       url: this.ctx.url,

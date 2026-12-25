@@ -8,7 +8,7 @@ import { sha256base64 } from "./webcrypto.ts";
 import { scope } from "./prefix.ts";
 import BucketError, { type FailedFile } from "./BucketError.ts";
 import { address } from "./config.ts";
-import { throwIfAborted, withAbort, type ReadOptions } from "./abort.ts";
+import { throwIfAborted, type ReadOptions } from "./abort.ts";
 import { Http } from "./http.ts";
 import { presignS3 } from "./presignS3.ts";
 import multipartS3 from "./multipartS3.ts";
@@ -106,7 +106,7 @@ export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
 
   protected async *pages(filter?: RegExp, opts?: ReadOptions) {
     let token: string | undefined;
-    const s = scope(this.PREFIX, filter);
+    const s = scope(this.ctx.prefix, filter);
     do {
       throwIfAborted(opts?.signal);
       const url = new URL(makeUrl(this.ctx));
@@ -256,7 +256,7 @@ export class S3LikeFile extends BaseFile<S3Context> {
       what: "COPY",
     });
     // S3 can answer 200 with an <Error> body, and a move deletes the source next.
-    const xml = await withAbort(opts?.signal, () => res.text());
+    const xml = await res.text();
     if (extractTags(xml, "Error").length)
       throw new BucketError(
         `${this.provider} COPY error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,

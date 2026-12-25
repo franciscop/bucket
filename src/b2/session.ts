@@ -5,6 +5,7 @@
 import { toBytes } from "../lib/bytes.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
 import BucketError from "../lib/BucketError.ts";
+import { request } from "../lib/http.ts";
 
 const API_VERSION_URL = "/b2api/v2/";
 
@@ -42,8 +43,8 @@ const authError = (message: string, status?: number): never => {
 // The credentials never change, so once B2 rejects them they stay rejected.
 const isRejected = (e: unknown) => e instanceof BucketError && e.status === 401;
 
-// Plain fetch: these two calls are what produce the token every other
-// request is authorized with, so they cannot go through Http themselves.
+// These two calls produce the token that Http authorizes every other request
+// with, so they cannot go through it themselves.
 async function authorize(
   id: string,
   secret: string,
@@ -51,7 +52,9 @@ async function authorize(
   knownBucketId = "",
 ): Promise<B2Auth> {
   const derived = toBase64(toBytes(id + ":" + secret));
-  const res = await fetch(
+  const res = await request(
+    "BACKBLAZE",
+    "authorize",
     "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
     { headers: { Authorization: "Basic " + derived } },
   );
@@ -97,7 +100,9 @@ async function authorize(
     encodeURIComponent(data.accountId) +
     "&bucketName=" +
     encodeURIComponent(name);
-  const listRes = await fetch(url, { headers: { Authorization: auth.token } });
+  const listRes = await request("BACKBLAZE", "list buckets", url, {
+    headers: { Authorization: auth.token },
+  });
   if (!listRes.ok)
     authError(
       `B2 cannot resolve the bucket "${name}": list buckets failed with ${listRes.status}`,

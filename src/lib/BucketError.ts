@@ -7,6 +7,7 @@
 // built with an unusable config, and content write() cannot read.
 // ABORTED comes from a caller-supplied AbortSignal; lib/abort.ts builds it and
 // retags `name` with the signal's own reason, so the standard idiom works too.
+// NETWORK is a connection that failed, before the response or while reading it.
 
 import type { BucketFile } from "./types.ts";
 
@@ -20,6 +21,7 @@ export type BucketErrorCode =
   | "INVALID_CONFIG"
   | "INVALID_CONTENT"
   | "ABORTED"
+  | "NETWORK"
   | "UNKNOWN";
 
 /** A file that `bucket.remove()` could not remove, and why. */

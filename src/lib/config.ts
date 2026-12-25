@@ -12,8 +12,28 @@ export const address = (url: string): string => {
   return host + pathname.replace(/\/+$/, "");
 };
 
+/** Checks a value that becomes part of a URL, like the name of a bucket. */
+export const assertName = (what: string, value: string, hint = ""): void => {
+  if (typeof value !== "string" || !value)
+    invalidConfig(`${what} is missing${hint && `: ${hint}`}`);
+  if (/[\s/\\?#]/.test(value))
+    invalidConfig(`${what} "${value}" cannot have spaces, slashes, "?" or "#"`);
+};
+
 /** A URL as an origin to append paths to: no trailing slash, "" when unset. */
-export const origin = (url?: string): string => (url ?? "").replace(/\/+$/, "");
+export const origin = (what: string, url: string = ""): string => {
+  if (!url) return "";
+  // Not in the message, since a query can hold a token.
+  if (!/^https?:\/\/[^\s?#]+$/.test(url) || !URL.canParse(url))
+    invalidConfig(
+      `${what} must be a full URL like "https://example.com", without "?" or "#"`,
+    );
+  return url.replace(/\/+$/, "");
+};
+
+/** Like origin(), but it can also be a path within the current site. */
+export const publicOrigin = (what: string, url: string = ""): string =>
+  /^\/[^\s?#]*$/.test(url) ? url.replace(/\/+$/, "") : origin(what, url);
 
 export interface Keys {
   id?: string;
@@ -21,8 +41,14 @@ export interface Keys {
   sessionToken?: string;
 }
 
-/** Keys only work together, so they all come from the options or all from env. */
-export const resolveKeys = (name: string, own: Keys, fromEnv: Keys) => {
+/** Keys only work together, so they all come from the options or all from env.
+ * Without any it throws, unless they are `optional`. */
+export const resolveKeys = (
+  name: string,
+  own: Keys,
+  fromEnv: Keys,
+  optional = false,
+) => {
   const passed = [own.id, own.secret, own.sessionToken].some(
     (key) => key !== undefined,
   );
@@ -32,5 +58,17 @@ export const resolveKeys = (name: string, own: Keys, fromEnv: Keys) => {
       `${name} needs both "id" and "secret" when passing any of its keys. ` +
         "Pass none of them to read them all from the environment.",
     );
+  if (!passed && !!id !== !!secret)
+    invalidConfig(
+      `${name} has only one of its id and secret in the environment`,
+    );
+  if (!id && !optional)
+    invalidConfig(
+      `${name} needs an "id" and "secret", as options or in the environment`,
+    );
+  // They are sent as headers, and often read from files with a line break.
+  for (const [key, value] of Object.entries({ id, secret, sessionToken }))
+    if (value && !/^[\x21-\x7e]+$/.test(value))
+      invalidConfig(`${name} "${key}" has spaces or invalid characters`);
   return { id, secret, sessionToken };
 };

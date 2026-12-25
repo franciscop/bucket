@@ -82,11 +82,13 @@ export interface BucketFile {
   /** Downloads and returns the file content as a `Uint8Array` */
   bytes(opts?: ReadOptions): Promise<Uint8Array>;
 
-  /** Writes content to the file, replacing any existing content.
+  /** Writes content to the file, replacing any existing content. Another file
+   * also brings its type, cache headers and metadata, unless `options` sets them.
    * Resolves to this same file. */
   write(content: WriteContent, options?: WriteOptions): Promise<BucketFile>;
 
   /** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
+   * The copy keeps the type, cache headers and metadata.
    * Resolves to the destination file. */
   copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
   /** Moves this file (copy + delete) to a path or a file in any bucket. Throws on a slice.

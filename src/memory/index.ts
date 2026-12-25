@@ -1,4 +1,4 @@
-import { invalidConfig, origin } from "../lib/config.ts";
+import { invalidConfig, publicOrigin } from "../lib/config.ts";
 import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/base.ts";
@@ -24,8 +24,8 @@ class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
     throwIfAborted(opts?.signal);
-    const scoped = this.PREFIX
-      ? `${this.ctx.name}/${this.PREFIX}`
+    const scoped = this.ctx.prefix
+      ? `${this.ctx.name}/${this.ctx.prefix}`
       : this.ctx.name;
     return {
       type: this.type,
@@ -36,7 +36,7 @@ class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
   }
 
   protected async *pages(filter?: RegExp) {
-    const s = scope(this.PREFIX, filter);
+    const s = scope(this.ctx.prefix, filter);
     yield [...this.ctx.files.keys()]
       .filter((key) => s.test(key))
       .sort((a, b) => a.localeCompare(b))
@@ -67,11 +67,15 @@ export default function Memory(
   name = "memory",
   config: MemoryConfig = {},
 ): MemoryBucket {
-  if (!name) invalidConfig("Memory needs a bucket name.");
+  if (typeof name !== "string" || !name)
+    invalidConfig("Memory needs a bucket name.");
   const ctx: MemoryContext = {
     provider: "MEMORY",
     prefix: "",
-    publicUrl: origin(config.publicUrl ?? ENV_PUBLIC_URL),
+    publicUrl: publicOrigin(
+      "Memory publicUrl",
+      config.publicUrl ?? ENV_PUBLIC_URL,
+    ),
     // A folder shares this Map; a second Memory() call gets its own, which is
     // what makes instances isolated.
     files: new Map(),

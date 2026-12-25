@@ -1,7 +1,7 @@
 import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
-import { origin, resolveKeys } from "../lib/config.ts";
+import { assertName, publicOrigin, resolveKeys } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
 import { B2Session } from "./session.ts";
@@ -63,7 +63,7 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
   protected async *pages(filter?: RegExp, opts?: ReadOptions) {
     const auth = await this.ctx.session.get();
     let nextFileName: string | undefined;
-    const s = scope(this.PREFIX, filter);
+    const s = scope(this.ctx.prefix, filter);
     do {
       let url =
         auth.apiBase +
@@ -106,12 +106,14 @@ export default function BackBlaze(
   name: string = ENV_NAME || "",
   { id, secret, publicUrl = ENV_PUBLIC_URL || "" }: B2Config = {},
 ): BackBlazeInstance {
+  // A key restricted to one bucket already knows its name.
+  if (name !== "") assertName("B2 bucket name", name);
   const keys = resolveKeys(
     "B2",
     { id, secret },
     { id: ENV_ID, secret: ENV_KEY },
   );
   const session = new B2Session(keys.id, keys.secret, name);
-  const ctx = b2Context(session, origin(publicUrl));
+  const ctx = b2Context(session, publicOrigin("B2 publicUrl", publicUrl));
   return new BackBlazeInstance(ctx);
 }

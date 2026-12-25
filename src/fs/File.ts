@@ -2,7 +2,12 @@ import { getContentType } from "../lib/contentType.ts";
 import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
 import nanoid from "../lib/nanoid.ts";
 import { destKey } from "../lib/prefix.ts";
-import { throwIfAborted, withAbort, type ReadOptions } from "../lib/abort.ts";
+import {
+  abortError,
+  throwIfAborted,
+  withAbort,
+  type ReadOptions,
+} from "../lib/abort.ts";
 import { chunkBytes } from "../lib/bytes.ts";
 import { isEmptyRange, rangeSize } from "../lib/range.ts";
 import { BaseFile, wholeBody, type FileContext } from "../lib/base.ts";
@@ -42,6 +47,10 @@ export interface FSContext extends FileContext {
 }
 
 export class FSFile extends BaseFile<FSContext> {
+  protected get storesMeta(): boolean {
+    return false;
+  }
+
   // The OS location is private; derive it externally with join(root, file.path).
   get #abs(): string {
     return node.path.join(this.ctx.root, this.path);
@@ -210,10 +219,16 @@ export class FSFile extends BaseFile<FSContext> {
   nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream {
     if (this.range && isEmptyRange(this.range))
       return node.stream!.Readable.from([]);
-    return node.stream!.Readable.from(this.#chunks(), {
+    const readable = node.stream!.Readable.from(this.#chunks(), {
       objectMode: false,
-      signal: opts?.signal,
     });
+    // Node's own `signal` option would fail with its raw AbortError.
+    const signal = opts?.signal;
+    const abort = () => readable.destroy(abortError(signal));
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    readable.once("close", () => signal?.removeEventListener("abort", abort));
+    return readable;
   }
 
   async *#chunks(): AsyncGenerator<Buffer> {

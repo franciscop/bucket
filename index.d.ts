@@ -65,10 +65,12 @@ export interface BucketFile {
 	blob(opts?: ReadOptions): Promise<Blob>;
 	/** Downloads and returns the file content as a `Uint8Array` */
 	bytes(opts?: ReadOptions): Promise<Uint8Array>;
-	/** Writes content to the file, replacing any existing content.
+	/** Writes content to the file, replacing any existing content. Another file
+	 * also brings its type, cache headers and metadata, unless `options` sets them.
 	 * Resolves to this same file. */
 	write(content: WriteContent, options?: WriteOptions): Promise<BucketFile>;
 	/** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
+	 * The copy keeps the type, cache headers and metadata.
 	 * Resolves to the destination file. */
 	copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
 	/** Moves this file (copy + delete) to a path or a file in any bucket. Throws on a slice.
@@ -160,7 +162,7 @@ interface S3Auth {
 	region: string;
 	sessionToken?: string;
 }
-export type BucketErrorCode = "NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "UNKNOWN";
+export type BucketErrorCode = "NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN";
 interface FailedFile {
 	file: BucketFile;
 	error: BucketError;
@@ -266,6 +268,8 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	protected get provider(): string;
 	/** A fresh handle for another key in the same bucket scope. */
 	protected at(path: string): this;
+	/** Whether it stores a type, cache headers and metadata with each file. */
+	protected get storesMeta(): boolean;
 	/** Throws a BucketError unless the response is ok or in `also`. */
 	protected check(res: Response, what: string, ...also: number[]): Response;
 	/** The write options, resolved into the shape every provider maps from. */
@@ -281,6 +285,8 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	blob(opts?: ReadOptions): Promise<Blob>;
 	bytes(opts?: ReadOptions): Promise<Uint8Array>;
 	write(content: WriteContent, options?: WriteOptions): Promise<this>;
+	/** The options to write a copy of `file`, which keeps what they leave out. */
+	private inherit;
 	private dispatch;
 	copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
 	remove(opts?: ReadOptions): Promise<this>;
@@ -307,7 +313,6 @@ declare abstract class BaseBucket<Ctx extends FileContext, F extends BaseFile<Ct
 	/** A handle for an already-resolved key. */
 	protected abstract make(key: string): F;
 	abstract info(opts?: ReadOptions): Promise<BucketInfo>;
-	get PREFIX(): string;
 	/** Throws a BucketError unless the response is ok or in `also`. */
 	protected check(res: Response, what: string, ...also: number[]): Response;
 	file(name: string): F;
@@ -329,6 +334,7 @@ interface FSContext extends FileContext {
 }
 declare class FSFile extends BaseFile<FSContext> {
 	#private;
+	protected get storesMeta(): boolean;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
 	info(opts?: ReadOptions): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
@@ -565,7 +571,7 @@ type GCSAuth = {
 } | null;
 interface GCSContext extends FileContext {
 	bucket: string;
-	auth: Promise<GCSAuth>;
+	auth: GCSAuth;
 	url: string;
 	anonymous: boolean;
 	http: Http;

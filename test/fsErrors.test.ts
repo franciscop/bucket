@@ -45,7 +45,7 @@ describe("FileSystem errors", () => {
       expect(readdirSync(root).sort()).toEqual(["a.txt", "folder"]);
     });
 
-  it("keeps the AbortError of a stream aborted midway", async () => {
+  it("is ABORTED when a stream is aborted midway", async () => {
     const file = await bucket.file("big.bin").write(new Uint8Array(1 << 20));
     const controller = new AbortController();
     const stream = file.nodeReadable({ signal: controller.signal });
@@ -53,6 +53,7 @@ describe("FileSystem errors", () => {
       for await (const _ of stream) controller.abort();
     });
     await file.remove();
+    expect(err.code).toBe("ABORTED");
     expect(err.name).toBe("AbortError");
   });
 

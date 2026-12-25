@@ -1,9 +1,15 @@
 import { sha1hex } from "../lib/webcrypto.ts";
+import type BucketError from "../lib/BucketError.ts";
 import { encodeKey } from "../lib/encodeKey.ts";
 import metaFromHeaders, { metaExtras } from "../lib/meta.ts";
 import { publicUrlFrom } from "../lib/publicUrl.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import type { Http, SendOptions } from "../lib/http.ts";
+import {
+  backoff,
+  isTransient,
+  type Http,
+  type SendOptions,
+} from "../lib/http.ts";
 import { rangeHeader, rangeSize } from "../lib/range.ts";
 import { metaHeaders } from "../lib/writeMeta.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
@@ -20,6 +26,8 @@ export interface B2Context extends FileContext {
   session: B2Session;
   http: Http;
 }
+
+const UPLOAD_ATTEMPTS = 5;
 
 export class B2File extends BaseFile<B2Context> {
   // The download-by-name URL, only known once the account has authorized.
@@ -52,27 +60,40 @@ export class B2File extends BaseFile<B2Context> {
     return (await res.json()) as B2UploadAuth;
   }
 
-  // The upload URL's token replaces the account token, so the request goes
-  // out as-is: a 401 there means a stale upload URL, not an expired account.
+  // Uploads to the URL that `query` asks for, returning the SHA-1. The URL
+  // points to one server, which may be busy, so each attempt needs a new one.
   async #upload(
-    auth: B2UploadAuth,
+    query: string,
     data: Uint8Array,
     headers: Record<string, string>,
     signal?: AbortSignal,
-  ): Promise<void> {
-    const res = await this.ctx.http.post(auth.uploadUrl, {
-      auth: false,
-      body: data,
-      headers: {
-        Authorization: auth.authorizationToken,
-        "X-Bz-Content-Sha1": await sha1hex(data),
-        "Content-Length": String(data.length),
-        ...headers,
-      },
-      signal,
-      what: "upload",
-    });
-    await res.json();
+  ): Promise<string> {
+    const sha1 = await sha1hex(data);
+    for (let attempt = 1; ; attempt++) {
+      const auth = await this.#uploadAuth(query, signal);
+      try {
+        const res = await this.ctx.http.post(auth.uploadUrl, {
+          // The URL's own token replaces the account's.
+          auth: false,
+          body: data,
+          headers: {
+            Authorization: auth.authorizationToken,
+            "X-Bz-Content-Sha1": sha1,
+            "Content-Length": String(data.length),
+            ...headers,
+          },
+          signal,
+          what: "upload",
+        });
+        await res.json();
+        return sha1;
+      } catch (err) {
+        const timedOut = (err as BucketError).status === 408;
+        if (attempt >= UPLOAD_ATTEMPTS || !(timedOut || isTransient(err)))
+          throw err;
+      }
+      await backoff(attempt, signal);
+    }
   }
 
   protected async fetch(opts?: ReadOptions): Promise<Response> {
@@ -130,10 +151,6 @@ export class B2File extends BaseFile<B2Context> {
 
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const auth = await this.ctx.session.get();
-    const upload = await this.#uploadAuth(
-      "b2_get_upload_url?bucketId=" + auth.bucketId,
-      options.signal,
-    );
     const headers: Record<string, string> = {
       // B2 requires the name percent-encoded; raw, "?" and non-ASCII break.
       "X-Bz-File-Name": encodeKey(this.path),
@@ -141,7 +158,12 @@ export class B2File extends BaseFile<B2Context> {
     };
     for (const [k, v] of Object.entries(this.#fileInfo(options)))
       headers[`X-Bz-Info-${k}`] = v;
-    await this.#upload(upload, data, headers, options.signal);
+    await this.#upload(
+      "b2_get_upload_url?bucketId=" + auth.bucketId,
+      data,
+      headers,
+      options.signal,
+    );
   }
 
   // B2 large-file upload: b2_start_large_file → b2_upload_part × n →
@@ -173,20 +195,13 @@ export class B2File extends BaseFile<B2Context> {
         );
         return (await res.json()) as { fileId: string };
       },
-      part: async (ctx, n, data) => {
-        const upload = await this.#uploadAuth(
+      part: (ctx, n, data) =>
+        this.#upload(
           "b2_get_upload_part_url?fileId=" + ctx.fileId,
-          options.signal,
-        );
-        const sha1 = await sha1hex(data);
-        await this.#upload(
-          upload,
           data,
           { "X-Bz-Part-Number": String(n) },
           options.signal,
-        );
-        return sha1;
-      },
+        ),
       finish: async (ctx, parts) => {
         const res = await this.#api(
           "b2_finish_large_file",

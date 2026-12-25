@@ -70,7 +70,12 @@ describe("copyTo() on a remote slice", () => {
               authorizationToken: "u",
             }),
           );
-        if ((init?.method ?? "GET") === "GET") {
+        const method = init?.method ?? "GET";
+        // The metadata, which GCS has at its own URL.
+        if (method === "HEAD") return makeResponse("");
+        if (name === "GCS" && method === "GET" && !url.includes("alt=media"))
+          return makeResponse("{}");
+        if (method === "GET") {
           const headers = new Headers(init?.headers);
           ranges.push(headers.get("range") ?? headers.get("x-ms-range"));
           return makeResponse("234", 206);

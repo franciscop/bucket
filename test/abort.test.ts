@@ -318,7 +318,7 @@ describe("every provider honours a signal", () => {
     S3: S3("b", { id: "x", secret: "y" }),
     R2: R2("b", { id: "x", secret: "y", account: "a", url: "" }),
     GCS: GCS("b", { anonymous: true }),
-    Azure: Azure("c", { account: "a", key: "k" }),
+    Azure: Azure("c", { account: "a", key: "eA==" }),
     FS: freshBucket(),
   });
 

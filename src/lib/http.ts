@@ -3,7 +3,7 @@
 // `authorize` (SigV4, Azure SharedKey, a bearer token, a B2 session), so the
 // abort handling, the retry policy and the error shape are written once.
 import BucketError from "./BucketError.ts";
-import { withAbort } from "./abort.ts";
+import { rethrow, throwIfAborted } from "./abort.ts";
 
 export interface HttpRequest {
   method: string;
@@ -39,7 +39,71 @@ const RETRIABLE = new Set([429, 500, 502, 503, 504]);
 // chunked upload sends one Uint8Array per part), so re-sending is always safe.
 const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE"]);
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Whether the same request may work a moment later. */
+export const isTransient = (err: unknown): boolean =>
+  err instanceof BucketError &&
+  (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
+
+/** Waits before another attempt, or until aborted. Exponential with jitter, so
+ * clients throttled together do not all come back at once. */
+export const backoff = (attempt: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
+      resolve();
+    };
+    const ms = 2 ** attempt * 100 * (0.5 + Math.random());
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done);
+    if (signal?.aborted) done();
+  });
+
+/** Rethrows a failed connection as ABORTED or NETWORK. */
+export function connectionError(
+  err: unknown,
+  provider: string,
+  what: string,
+  signal?: AbortSignal,
+): never {
+  if (err instanceof BucketError) throw err;
+  try {
+    rethrow(err, signal);
+  } catch (error) {
+    if (error instanceof BucketError) throw error;
+  }
+  const reason = err instanceof Error ? err.message : String(err);
+  throw new BucketError(`${provider} ${what} error: ${reason}`, {
+    provider,
+    code: "NETWORK",
+    cause: err,
+  });
+}
+
+/** A fetch() that fails with a BucketError, also while its body is read. */
+export async function request(
+  provider: string,
+  what: string,
+  url: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const signal = init.signal ?? undefined;
+  const fail = (err: unknown) => connectionError(err, provider, what, signal);
+  throwIfAborted(signal);
+  const res = await fetch(url, init).catch(fail);
+  for (const method of ["text", "json", "arrayBuffer", "blob"] as const) {
+    const read = res[method].bind(res) as () => Promise<unknown>;
+    Object.defineProperty(res, method, {
+      value: () =>
+        read().catch((err) => {
+          // The body arrived whole, but it is not JSON.
+          if (err instanceof SyntaxError) throw err;
+          return fail(err);
+        }),
+    });
+  }
+  return res;
+}
 
 /** Throws unless the response is 2xx or explicitly allowed. */
 export function checkStatus(
@@ -106,11 +170,7 @@ export class Http {
     let refreshed = false;
 
     for (;;) {
-      if (attempt) {
-        // Exponential backoff with jitter, so a fleet of clients retrying the
-        // same throttled bucket does not come back in lockstep.
-        await sleep(2 ** attempt * 100 * (0.5 + Math.random()));
-      }
+      if (attempt) await backoff(attempt, options.signal);
       // Re-authorize on every attempt: a signature carries a timestamp, and a
       // token may have been refreshed since the last try.
       const plain: HttpRequest = {
@@ -124,14 +184,12 @@ export class Http {
       // that throwing on a 403 can never look like a network failure to retry.
       let res: Response;
       try {
-        res = await withAbort(options.signal, () =>
-          fetch(req.url, {
-            method: req.method,
-            headers: req.headers,
-            body: req.body as BodyInit | undefined,
-            signal: options.signal,
-          }),
-        );
+        res = await request(provider, options.what ?? method, req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: req.body as BodyInit | undefined,
+          signal: options.signal,
+        });
       } catch (err) {
         // An abort is the caller's decision, never something to retry.
         if (err instanceof BucketError && err.code === "ABORTED") throw err;

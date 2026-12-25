@@ -1,7 +1,7 @@
 import BucketError from "../lib/BucketError.ts";
 import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { origin } from "../lib/config.ts";
+import { invalidConfig, publicOrigin } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
 import assertNotOsPath from "./osPathGuard.ts";
@@ -23,7 +23,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
 
   // OS directory of the current scope (the root plus the folder prefix).
   get path(): string {
-    return node.path.join(this.ctx.root, this.PREFIX);
+    return node.path.join(this.ctx.root, this.ctx.prefix);
   }
 
   protected make(key: string): FSFile {
@@ -52,7 +52,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
 
   // The filesystem has no pagination: readdir returns everything at once.
   protected async *pages(filter?: RegExp) {
-    const s = scope(this.PREFIX, filter);
+    const s = scope(this.ctx.prefix, filter);
     let raw: import("node:fs").Dirent[];
     try {
       raw = await node.fsp.readdir(this.path, {
@@ -75,7 +75,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
           .path!.relative(this.path, node.path.join(dir, d.name))
           .split(node.path.sep)
           .join("/");
-        return this.PREFIX ? `${this.PREFIX}/${rel}` : rel;
+        return this.ctx.prefix ? `${this.ctx.prefix}/${rel}` : rel;
       })
       .filter((key) => !TMP_FILE.test(key) && s.test(key))
       .sort((a, b) => a.localeCompare(b))
@@ -109,10 +109,15 @@ export default function FileSystem(
       "FileSystem needs Node, which this runtime does not provide",
       { code: "INVALID_CONFIG" },
     );
+  if (typeof path !== "string" || !path)
+    invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
   const ctx: FSContext = {
     provider: "FILESYSTEM",
     prefix: "",
-    publicUrl: origin(config.publicUrl ?? ENV_PUBLIC_URL),
+    publicUrl: publicOrigin(
+      "FileSystem publicUrl",
+      config.publicUrl ?? ENV_PUBLIC_URL,
+    ),
     root: node.path.resolve(path),
   };
   return new FileSystemBucket(ctx);

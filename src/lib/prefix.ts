@@ -1,5 +1,5 @@
 // Folder support: a folder is a bucket scoped to a key prefix. `bucket.folder()`
-// returns a copy of the bucket with its PREFIX set; these helpers resolve every
+// returns a copy of the bucket with its prefix set; these helpers resolve every
 // user-supplied path against that prefix and validate it. Paths share one
 // syntax on every provider, including the filesystem: "/" separates segments,
 // "." and ".." are applied, and a leading "/" anchors at the bucket root.

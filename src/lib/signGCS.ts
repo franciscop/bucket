@@ -7,6 +7,7 @@ import {
 } from "./webcrypto.ts";
 import BucketError from "./BucketError.ts";
 import { encodeKey } from "./encodeKey.ts";
+import { request } from "./http.ts";
 import { basicDate, canonicalRequest } from "./sigv4.ts";
 
 export interface GCSAuth {
@@ -34,14 +35,19 @@ export async function getAccessToken(auth: GCSAuth): Promise<string> {
   const signature = toBase64Url(await rsaSha256(key, `${header}.${payload}`));
   const jwt = `${header}.${payload}.${signature}`;
 
-  const res = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion: jwt,
-    }),
-  });
+  const res = await request(
+    "GCS",
+    "token",
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion: jwt,
+      }),
+    },
+  );
   if (!res.ok)
     throw new BucketError("GCS token exchange failed: " + res.status, {
       provider: "GCS",
@@ -54,7 +60,9 @@ export async function getAccessToken(auth: GCSAuth): Promise<string> {
 
 // Get a short-lived access token from the GCP metadata server (Cloud Run, GKE, etc.)
 export async function getMetadataToken(): Promise<string> {
-  const res = await fetch(
+  const res = await request(
+    "GCS",
+    "metadata token",
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
     { headers: { "Metadata-Flavor": "Google" } },
   );

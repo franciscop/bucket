@@ -16,7 +16,7 @@ import chunkedWritable, {
   writeChunked,
   type ChunkedTarget,
 } from "./chunkedWritable.ts";
-import { checkStatus } from "./http.ts";
+import { checkStatus, connectionError } from "./http.ts";
 import parse from "./parse.ts";
 import promiseToReadable from "./promiseToReadable.ts";
 import { publicUrlFrom } from "./publicUrl.ts";
@@ -122,6 +122,11 @@ export abstract class BaseFile<
     return new Self(path, this.ctx);
   }
 
+  /** Whether it stores a type, cache headers and metadata with each file. */
+  protected get storesMeta(): boolean {
+    return true;
+  }
+
   /** Throws a BucketError unless the response is ok or in `also`. */
   protected check(res: Response, what: string, ...also: number[]): Response {
     return checkStatus(res, this.provider, what, ...also);
@@ -196,6 +201,25 @@ export abstract class BaseFile<
     return this;
   }
 
+  /** The options to write a copy of `file`, which keeps what they leave out. */
+  private async inherit(
+    file: BucketFile,
+    options: WriteOptions,
+  ): Promise<WriteOptions> {
+    if (!this.storesMeta) return options;
+    if (file instanceof BaseFile && !file.storesMeta) return options;
+    const info = await file.info({ signal: options.signal });
+    // A missing file fails when it is read.
+    if (!info) return options;
+    return {
+      ...options,
+      type: options.type ?? info.type ?? undefined,
+      cacheControl: options.cacheControl ?? info.cacheControl,
+      disposition: options.disposition ?? info.disposition,
+      metadata: options.metadata ?? info.metadata,
+    };
+  }
+
   private async dispatch(
     content: WriteContent,
     options: WriteOptions,
@@ -222,11 +246,11 @@ export abstract class BaseFile<
       await body.pipeTo(this.writable({ ...options, type }), { signal });
     }
     // A BucketFile from this or any other provider: stream it across
-    else if (typeof (content as BucketFile)?.info === "function")
-      await (content as BucketFile)
-        .stream()
-        .pipeTo(this.writable(options), { signal });
-    else if (typeof (content as ReadableStream)?.pipeTo === "function")
+    else if (typeof (content as BucketFile)?.info === "function") {
+      const file = content as BucketFile;
+      const writable = this.writable(await this.inherit(file, options));
+      await file.stream().pipeTo(writable, { signal });
+    } else if (typeof (content as ReadableStream)?.pipeTo === "function")
       await (content as ReadableStream).pipeTo(this.writable(options), {
         signal,
       });
@@ -311,7 +335,10 @@ export abstract class BaseFile<
   }
 
   stream(opts?: ReadOptions): ReadableStream {
-    return promiseToReadable(async () => (await this.get(opts)).body!);
+    return promiseToReadable(
+      async () => (await this.get(opts)).body!,
+      (err) => connectionError(err, this.provider, "GET", opts?.signal),
+    );
   }
 
   // The node* methods are the one place a missing Node runtime is an error.
@@ -395,10 +422,6 @@ export abstract class BaseBucket<
 
   // ── Derived ───────────────────────────────────────────────────────────────
 
-  get PREFIX(): string {
-    return this.ctx.prefix;
-  }
-
   /** Throws a BucketError unless the response is ok or in `also`. */
   protected check(res: Response, what: string, ...also: number[]): Response {
     return checkStatus(res, this.ctx.provider, what, ...also);
@@ -407,14 +430,14 @@ export abstract class BaseBucket<
   file(name: string): F {
     if (!name)
       throw new BucketError("file() needs a name", { code: "INVALID_PATH" });
-    return this.make(fileKey(this.PREFIX, name));
+    return this.make(fileKey(this.ctx.prefix, name));
   }
 
   folder(path: string): this {
     const Self = this.constructor as new (ctx: Ctx) => this;
     // Same context, new prefix: an auth or token cache inside it is shared
     // with the folder rather than resolved again.
-    return new Self({ ...this.ctx, prefix: folderKey(this.PREFIX, path) });
+    return new Self({ ...this.ctx, prefix: folderKey(this.ctx.prefix, path) });
   }
 
   /** Deletes the listed files, returning the ones that could not be.

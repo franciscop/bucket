@@ -1,4 +1,10 @@
-import { invalidConfig, origin, resolveKeys } from "../lib/config.ts";
+import {
+  assertName,
+  invalidConfig,
+  origin,
+  publicOrigin,
+  resolveKeys,
+} from "../lib/config.ts";
 import { S3LikeBucket, s3Context, type S3LikeConfig } from "../lib/s3like.ts";
 import { env } from "../lib/env.ts";
 
@@ -70,11 +76,10 @@ export default function CloudflareR2(
     publicUrl = ENV_PUBLIC_URL || "",
   }: R2Config = {},
 ): S3LikeBucket {
-  if (!name)
-    invalidConfig(
-      "R2 needs a bucket name, as the first argument or R2_BUCKET.",
-    );
-  const custom = origin(url);
+  assertName("R2 bucket name", name, "pass it first or set R2_BUCKET");
+  assertName("R2 region", region);
+  if (account) assertName("R2 account", account);
+  const custom = origin("R2 url", url);
   if (account && custom && custom !== endpointFor(account))
     invalidConfig(
       `R2 account "${account}" implies the endpoint ${endpointFor(account)}, ` +
@@ -95,7 +100,7 @@ export default function CloudflareR2(
     name,
     region,
     endpoint: custom || endpointFor(account),
-    publicUrl: origin(publicUrl),
+    publicUrl: publicOrigin("R2 publicUrl", publicUrl),
     auth: { ...keys, region },
     canonicalPublic: false,
   };

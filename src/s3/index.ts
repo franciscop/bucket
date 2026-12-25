@@ -1,5 +1,11 @@
 import BucketError from "../lib/BucketError.ts";
-import { invalidConfig, origin, resolveKeys } from "../lib/config.ts";
+import { request } from "../lib/http.ts";
+import {
+  assertName,
+  origin,
+  publicOrigin,
+  resolveKeys,
+} from "../lib/config.ts";
 import { S3LikeBucket, s3Context, type S3LikeConfig } from "../lib/s3like.ts";
 import type { S3Auth } from "../lib/types.ts";
 import { env } from "../lib/env.ts";
@@ -57,6 +63,9 @@ async function fetchInstanceCredentials(region: string) {
     return toCache((await res.json()) as InstanceCredResponse);
   };
 
+  const get = (url: string, init?: RequestInit) =>
+    request("S3", "credentials", url, init);
+
   // Lambda / ECS: full URI (newer format)
   const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
   if (fullUri) {
@@ -64,24 +73,24 @@ async function fetchInstanceCredentials(region: string) {
     const headers: Record<string, string> = token
       ? { Authorization: token }
       : {};
-    return json(await fetch(fullUri, { headers }), "container");
+    return json(await get(fullUri, { headers }), "container");
   }
   // Lambda / ECS: relative URI (older format)
   const relUri = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI;
   if (relUri)
-    return json(await fetch(`http://169.254.170.2${relUri}`), "container");
+    return json(await get(`http://169.254.170.2${relUri}`), "container");
 
   // EC2: IMDSv2, get a session token first, then role creds
   const imds = "http://169.254.169.254/latest";
   let headers: Record<string, string> = {};
   try {
-    const r = await fetch(`${imds}/api/token`, {
+    const r = await get(`${imds}/api/token`, {
       method: "PUT",
       headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" },
     });
     if (r.ok) headers = { "X-aws-ec2-metadata-token": await r.text() };
   } catch {}
-  const roleRes = await fetch(`${imds}/meta-data/iam/security-credentials/`, {
+  const roleRes = await get(`${imds}/meta-data/iam/security-credentials/`, {
     headers,
   });
   if (!roleRes.ok)
@@ -91,7 +100,7 @@ async function fetchInstanceCredentials(region: string) {
     );
   const role = (await roleRes.text()).trim().split("\n")[0];
   return json(
-    await fetch(`${imds}/meta-data/iam/security-credentials/${role}`, {
+    await get(`${imds}/meta-data/iam/security-credentials/${role}`, {
       headers,
     }),
     "EC2 instance",
@@ -128,21 +137,20 @@ export default function S3(
     publicUrl = ENV_PUBLIC_URL || "",
   }: S3Config = {},
 ): S3LikeBucket {
-  if (!bucket)
-    invalidConfig(
-      "S3 needs a bucket name, as the first argument or AWS_BUCKET.",
-    );
+  assertName("S3 bucket name", bucket, "pass it first or set AWS_BUCKET");
+  assertName("S3 region", region);
   const keys = resolveKeys(
     "S3",
     { id, secret, sessionToken },
     { id: ENV_ID, secret: ENV_KEY, sessionToken: ENV_SESSION_TOKEN },
+    true,
   );
   const config: S3LikeConfig = {
     type: "S3",
     name: bucket,
     region,
-    endpoint: origin(url ?? ENV_ENDPOINT),
-    publicUrl: origin(publicUrl),
+    endpoint: origin("S3 url", url ?? ENV_ENDPOINT),
+    publicUrl: publicOrigin("S3 publicUrl", publicUrl),
     auth: keys.id && keys.secret ? { ...keys, region } : null,
     resolveAuth: fetchInstanceCredentials,
     canonicalPublic: true,

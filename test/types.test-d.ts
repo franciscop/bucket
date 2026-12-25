@@ -49,3 +49,7 @@ void file.text();
 void file.stream();
 void file.nodeReadable();
 void bucket.list();
+
+// ── Internals ───────────────────────────────────────────────────────────────
+// @ts-expect-error The folder prefix is not public
+void Memory().PREFIX;

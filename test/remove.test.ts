@@ -175,7 +175,8 @@ for (const [name, make] of Object.entries(batched)) {
       });
       const err = await caught(() => make().remove(/./));
       expect(err).toBeInstanceOf(BucketError);
-      expect(err.message).toContain("fetch failed");
+      expect(err.code).toBe("NETWORK");
+      expect(err.cause.message).toContain("fetch failed");
       expect(err.failed[0].error).toBeInstanceOf(BucketError);
       expect(err.failed.length).toBe(2);
     });

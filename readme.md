@@ -102,6 +102,8 @@ S3("my-bucket", { id, secret }); // your keys, region from the environment
 S3("my-bucket", { id }); // throws INVALID_CONFIG, the secret is missing
 ```
 
+Creating a bucket sends no requests, but it does check the options. A missing name, incomplete keys or a malformed URL throw a `BucketError` with code `"INVALID_CONFIG"` straight away. Keys that are well formed but wrong only fail on the first request.
+
 ```js
 import { S3 } from "bucket";
 
@@ -640,6 +642,14 @@ await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 
 The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
 
+The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, [write the file](#filewritebody-options) into the new one instead:
+
+```js
+await otherBucket.file("photo.jpg").write(file, { metadata: {} });
+```
+
+Some providers are stricter than others about metadata: Azure does not allow dashes in its keys, and only GCS and Memory accept text that is not ASCII. A copy that the destination cannot store throws instead of losing the metadata.
+
 ```js
 const doc = bucket.folder("drafts").file("doc.md");
 const copy = await doc.copyTo("copy.md"); // drafts/copy.md
@@ -1066,7 +1076,7 @@ Credentials are resolved automatically, in order:
 | credentials   | `GOOGLE_APPLICATION_CREDENTIALS` |
 | `publicUrl`   | `GCS_PUBLIC_URL`                 |
 
-Signing uses the private key directly, so `signedUrl()` and `uploadUrl()` return `null` under the metadata server. The user credentials written by `gcloud auth application-default login` carry no private key either and cannot sign at all, so point `GOOGLE_APPLICATION_CREDENTIALS` at a service-account JSON file when you need signed URLs.
+Signing uses the private key directly, so `signedUrl()` and `uploadUrl()` return `null` under the metadata server. The user credentials written by `gcloud auth application-default login` are not supported, since they have no private key: `GOOGLE_APPLICATION_CREDENTIALS` has to point to a service-account JSON file.
 
 Pass `{ url, anonymous }` (or set `GCS_URL` / `GCS_ANONYMOUS`) to point at an emulator such as fake-gcs-server:
 
@@ -1558,12 +1568,15 @@ Everything else is Web standards: request signing uses **WebCrypto** (`crypto.su
 
 Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-readable `message` it carries structured fields you can branch on:
 
-- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
+- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
 - `provider`: which backend produced it (e.g. `"S3"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
+- `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Network errors and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS and Backblaze, removals on Backblaze, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3 and R2.
+Failed connections and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, removals on Backblaze, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3, R2 and Backblaze.
+
+Uploads to Backblaze are the exception: it expects them to be repeated, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. A connection that fails while you are reading a file is not retried.
 
 ```js
 import { BucketError } from "bucket";
