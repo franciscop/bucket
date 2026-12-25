@@ -1,5 +1,5 @@
 import BucketError from "../lib/BucketError.ts";
-import { invalidConfig, origin } from "../lib/config.ts";
+import { invalidConfig, origin, resolveKeys } from "../lib/config.ts";
 import { S3LikeBucket, s3Context, type S3LikeConfig } from "../lib/s3like.ts";
 import type { S3Auth } from "../lib/types.ts";
 import { env } from "../lib/env.ts";
@@ -109,8 +109,9 @@ async function fetchInstanceCredentials(region: string) {
  * @param config.url - Endpoint without the bucket, which gets appended (falls back to `AWS_ENDPOINT_URL`)
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AWS_PUBLIC_URL`)
  *
- * When `id` and `secret` are not provided, credentials are resolved automatically
- * from the environment: ECS/Lambda container credentials or EC2 instance metadata.
+ * `id`, `secret` and `sessionToken` come all from the config or all from the
+ * environment. With neither, they are resolved from the ECS/Lambda container
+ * credentials or the EC2 instance metadata.
  *
  * @example
  * const bucket = S3("my-bucket", { id: "keyId", secret: "secretKey", region: "us-west-2" });
@@ -119,25 +120,30 @@ async function fetchInstanceCredentials(region: string) {
 export default function S3(
   bucket: string = ENV_BUCKET || "",
   {
-    id = ENV_ID || "",
-    secret = ENV_KEY || "",
+    id,
+    secret,
+    sessionToken,
     region = ENV_REGION || "us-east-1",
     url,
     publicUrl = ENV_PUBLIC_URL || "",
-    sessionToken = ENV_SESSION_TOKEN,
   }: S3Config = {},
 ): S3LikeBucket {
   if (!bucket)
     invalidConfig(
       "S3 needs a bucket name, as the first argument or AWS_BUCKET.",
     );
+  const keys = resolveKeys(
+    "S3",
+    { id, secret, sessionToken },
+    { id: ENV_ID, secret: ENV_KEY, sessionToken: ENV_SESSION_TOKEN },
+  );
   const config: S3LikeConfig = {
     type: "S3",
     name: bucket,
     region,
     endpoint: origin(url ?? ENV_ENDPOINT),
     publicUrl: origin(publicUrl),
-    auth: id && secret ? { id, secret, region, sessionToken } : null,
+    auth: keys.id && keys.secret ? { ...keys, region } : null,
     resolveAuth: fetchInstanceCredentials,
     canonicalPublic: true,
   };

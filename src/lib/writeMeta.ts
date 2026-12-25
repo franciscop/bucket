@@ -18,7 +18,7 @@ export interface WriteMeta {
 export function writeMeta(
   path: string,
   options: WriteOptions = {},
-  content?: Blob,
+  content?: Blob | Response,
 ): WriteMeta {
   return {
     type: resolveContentType(path, content, options) ?? null,

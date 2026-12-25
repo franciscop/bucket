@@ -1,5 +1,6 @@
 import { presignAzure } from "../lib/signAzure.ts";
 import BucketError from "../lib/BucketError.ts";
+import { address } from "../lib/config.ts";
 import { encodeKey } from "../lib/encodeKey.ts";
 import { toBytes } from "../lib/bytes.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
@@ -158,6 +159,14 @@ export class AzureFile extends BaseFile<AzureContext> {
       throw new BucketError(`Azure copy failed: ${status}`, {
         provider: this.provider,
       });
+  }
+
+  protected same(other: this): boolean {
+    return (
+      this.path === other.path &&
+      this.ctx.container === other.ctx.container &&
+      address(this.ctx.url) === address(other.ctx.url)
+    );
   }
 
   protected async delete(opts?: ReadOptions): Promise<void> {

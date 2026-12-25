@@ -1,0 +1,86 @@
+import { S3, R2, GCS, Azure, B2 } from "../src/index.ts";
+import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+
+const keys = { id: "x", secret: "y" };
+const files = {
+  S3: () => S3("b", keys).file("a.txt"),
+  R2: () => R2("b", { ...keys, account: "a", url: "" }).file("a.txt"),
+  GCS: () => GCS("b", { anonymous: true }).file("a.txt"),
+  Azure: () => Azure("c", { account: "a", key: "eA==", url: "" }).file("a.txt"),
+  B2: () => B2("b", keys).file("a.txt"),
+};
+
+const B2_AUTH = {
+  accountId: "a",
+  authorizationToken: "t",
+  apiUrl: "https://api.example",
+  downloadUrl: "https://dl.example",
+  allowed: { bucketId: "id", bucketName: "b" },
+};
+
+const answer = (status: number) =>
+  mockFetch(async (url) =>
+    url.includes("b2_authorize_account")
+      ? makeResponse(JSON.stringify(B2_AUTH))
+      : makeResponse("<Error><Code>Failed</Code></Error>", status),
+  );
+
+for (const [name, file] of Object.entries(files)) {
+  describe(`${name} slice() with no bytes to read`, () => {
+    restoreFetch();
+
+    it("reads as empty", async () => {
+      answer(416);
+      const slice = file().slice(100, 110);
+      expect(await slice.text()).toBe("");
+      expect(await slice.bytes()).toEqual(new Uint8Array(0));
+      expect(await new Response(slice.stream()).text()).toBe("");
+    });
+
+    it("still throws for other errors", async () => {
+      answer(404);
+      const missing = await caught(() => file().slice(0, 10).text());
+      expect(missing?.code).toBe("NOT_FOUND");
+      answer(403);
+      const forbidden = await caught(() => file().slice(0, 10).text());
+      expect(forbidden?.code).toBe("FORBIDDEN");
+    });
+
+    it("still throws a 416 for the whole file", async () => {
+      answer(416);
+      expect((await caught(() => file().text()))?.status).toBe(416);
+    });
+  });
+}
+
+describe("copyTo() on a remote slice", () => {
+  restoreFetch();
+
+  for (const [name, file] of Object.entries(files)) {
+    it(`reads and writes only the slice on ${name}`, async () => {
+      const ranges: (string | null)[] = [];
+      const bodies: string[] = [];
+      mockFetch(async (url, init) => {
+        if (url.includes("b2_authorize_account"))
+          return makeResponse(JSON.stringify(B2_AUTH));
+        if (url.includes("b2_get_upload_url"))
+          return makeResponse(
+            JSON.stringify({
+              uploadUrl: "https://up.example",
+              authorizationToken: "u",
+            }),
+          );
+        if ((init?.method ?? "GET") === "GET") {
+          const headers = new Headers(init?.headers);
+          ranges.push(headers.get("range") ?? headers.get("x-ms-range"));
+          return makeResponse("234", 206);
+        }
+        bodies.push(await new Response(init?.body).text());
+        return makeResponse("{}");
+      });
+      await file().slice(2, 5).copyTo("part.txt");
+      expect(ranges).toEqual(["bytes=2-4"]);
+      expect(bodies).toEqual(["234"]);
+    });
+  }
+});

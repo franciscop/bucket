@@ -11,6 +11,14 @@ import {
 } from "./utils.ts";
 import buckets from "./buckets.ts";
 
+const streamOf = (...chunks: unknown[]) =>
+  new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+
 const FIXTURE_DIR = "./test/bucket/";
 // Exercises S3 path encoding of RFC-3986 sub-delimiters. Windows forbids "*"
 // in file names, so the fixture is stored plainly and the key drops it there.
@@ -342,6 +350,25 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await bucket.file(name).slice(3, 3).text()).toBe("");
       });
 
+      it("yields empty from a start at or past the end", async () => {
+        expect(await bucket.file(name).slice(10).text()).toBe("");
+        expect(await bucket.file(name).slice(100, 110).text()).toBe("");
+      });
+
+      it("yields empty from an empty file", async () => {
+        const empty = testFile("txt");
+        await bucket.file(empty).write("");
+        expect(await bucket.file(empty).slice(0, 10).text()).toBe("");
+        await bucket.file(empty).remove();
+      });
+
+      it("still throws for a missing file", async () => {
+        const missing = bucket.file(testFile("txt")).slice(0, 10);
+        await expect(missing.text()).rejects.toMatchObject({
+          code: "NOT_FOUND",
+        });
+      });
+
       it("reports the clamped slice length as info().size", async () => {
         expect((await bucket.file(name).slice(0, 4).info())!.size).toBe(4);
         expect((await bucket.file(name).slice(6, 100).info())!.size).toBe(4);
@@ -352,6 +379,49 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const info = await bucket.file(name).slice(0, 4).info();
         expect(info).not.toBeNull();
         expect(info!.type).toContain("text");
+      });
+
+      it("copies only the slice, to a path or to a file", async () => {
+        const slice = bucket.file(name).slice(2, 5);
+        const path = "/" + testFile("txt");
+        expect(await (await slice.copyTo(path)).text()).toBe("234");
+        const file = bucket.file(testFile("txt"));
+        expect(await (await slice.copyTo(file)).text()).toBe("234");
+        expect(await bucket.file(name).text()).toBe(CONTENT);
+      });
+
+      it("cannot be moved or renamed, keeping the file", async () => {
+        const slice = bucket.file(name).slice(2, 5);
+        const dest = bucket.file(testFile("txt"));
+        for (const move of [
+          () => slice.moveTo("/" + dest.path),
+          () => slice.moveTo(dest),
+          () => slice.moveTo(bucket.file(name)),
+          () => slice.rename("renamed.txt"),
+          () => bucket.file(name).moveTo(dest.slice(0, 2)),
+          () => bucket.file(name).slice(0).moveTo(dest),
+        ])
+          await expect(move()).rejects.toMatchObject({
+            code: "INVALID_CONTENT",
+          });
+        expect(await bucket.file(name).text()).toBe(CONTENT);
+        expect(await dest.exists()).toBe(false);
+      });
+
+      it("cannot be written or removed, keeping the file", async () => {
+        const slice = bucket.file(name).slice(2, 5);
+        for (const change of [
+          async () => slice.write("x"),
+          async () => slice.writable(),
+          async () => slice.nodeWritable(),
+          async () => slice.remove(),
+          async () => slice.unlink(),
+          async () => bucket.file(name).copyTo(slice),
+        ])
+          await expect(change()).rejects.toMatchObject({
+            code: "INVALID_CONTENT",
+          });
+        expect(await bucket.file(name).text()).toBe(CONTENT);
       });
 
       it("composes: slice of a slice", async () => {
@@ -377,6 +447,67 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
     // ── Writing (self-contained, runs for every bucket) ───────────────────────
 
     describe("Writing data", () => {
+      it("writes an ArrayBuffer and the other binary types", async () => {
+        const { buffer } = new Uint8Array([97, 98, 99, 100]);
+        for (const [body, text] of [
+          [buffer, "abcd"],
+          [new DataView(buffer, 1, 2), "bc"],
+          [new Uint16Array(buffer), "abcd"],
+        ] as const) {
+          const file = await bucket.file(testFile()).write(body);
+          expect(await file.text()).toBe(text);
+        }
+      });
+
+      it("writes the body of a Response", async () => {
+        const file = await bucket.file(testFile()).write(new Response("hello"));
+        expect(await file.text()).toBe("hello");
+        await file.write(new Response(null));
+        expect(await file.text()).toBe("");
+      });
+
+      it("rejects a Response that was already read, keeping the file", async () => {
+        const file = await bucket.file(testFile()).write("before");
+        const res = new Response("hello");
+        await res.text();
+        await expect(file.write(res)).rejects.toMatchObject({
+          code: "INVALID_CONTENT",
+        });
+        expect(await file.text()).toBe("before");
+      });
+
+      it("writes streams of strings and of any binary type", async () => {
+        const { Readable } = await import("node:stream");
+        const file = bucket.file(testFile());
+        await file.write(Readable.from(["ab", "cd €"]));
+        expect(await file.text()).toBe("abcd €");
+        await file.write(streamOf("ab", new Uint8Array([99, 100]).buffer));
+        expect(await file.text()).toBe("abcd");
+        const writer = file.writable().getWriter();
+        await writer.write("hi");
+        await writer.close();
+        expect(await file.text()).toBe("hi");
+      });
+
+      it("rejects anything else in a stream, keeping the file", async () => {
+        const file = await bucket.file(testFile()).write("before");
+        for (const chunk of [1, { a: 1 }, null])
+          await expect(file.write(streamOf("ab", chunk))).rejects.toMatchObject(
+            {
+              code: "INVALID_CONTENT",
+            },
+          );
+        expect(await file.text()).toBe("before");
+      });
+
+      it("rejects anything else as the content", async () => {
+        const file = bucket.file(testFile());
+        for (const content of [1, { a: 1 }, new Date(), null, undefined])
+          await expect(file.write(content as never)).rejects.toMatchObject({
+            code: "INVALID_CONTENT",
+          });
+      });
+
       it("creates a file that did not exist", async () => {
         const file = bucket.file(testFile());
         expect(await file.exists()).toBe(false);

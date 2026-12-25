@@ -2,6 +2,7 @@ import { getContentType } from "../lib/contentType.ts";
 import BucketError from "../lib/BucketError.ts";
 import { destKey } from "../lib/prefix.ts";
 import { throwIfAborted, withAbort, type ReadOptions } from "../lib/abort.ts";
+import { chunkBytes } from "../lib/bytes.ts";
 import { isEmptyRange, rangeSize } from "../lib/range.ts";
 import { BaseFile, wholeBody, type FileContext } from "../lib/base.ts";
 import assertNotOsPath from "./osPathGuard.ts";
@@ -34,6 +35,11 @@ export class FSFile extends BaseFile<FSContext> {
   // The OS location is private; derive it externally with join(root, file.path).
   get #abs(): string {
     return node.path.join(this.ctx.root, this.path);
+  }
+
+  // A sibling to write into before renaming; listings skip this suffix.
+  #tmp(): string {
+    return `${this.#abs}.tmp-${Math.random().toString(36).slice(2)}`;
   }
 
   // Wraps the bytes as a Response so the shared readers work unchanged; the
@@ -96,10 +102,17 @@ export class FSFile extends BaseFile<FSContext> {
   }
 
   // The filesystem has no metadata store, so every write option but the
-  // bytes is dropped; node.fsp.writeFile with a signal removes a partial file itself.
+  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    await node.fsp.mkdir(node.path.dirname(this.#abs), { recursive: true });
-    await node.fsp.writeFile(this.#abs, data, { signal: options.signal });
+    const tmp = this.#tmp();
+    await node.fsp.mkdir(node.path.dirname(tmp), { recursive: true });
+    try {
+      await node.fsp.writeFile(tmp, data, { signal: options.signal });
+      await node.fsp.rename(tmp, this.#abs);
+    } catch (err) {
+      await node.fsp.unlink(tmp).catch(() => {});
+      throw err;
+    }
   }
 
   protected target(options: WriteOptions) {
@@ -118,17 +131,33 @@ export class FSFile extends BaseFile<FSContext> {
     await node.fsp.copyFile(this.#abs, dst.#abs).catch(fsError);
   }
 
-  // A single atomic rename rather than copy + unlink.
+  protected same(other: this): boolean {
+    return this.#abs === other.#abs;
+  }
+
+  // A single atomic rename rather than copy + unlink. It also keeps the file
+  // when both paths lead to it (letter case, a symlinked folder).
   async moveTo(
     dest: string | BucketFile,
     opts?: ReadOptions,
   ): Promise<BucketFile> {
+    this.assertWhole("moveTo");
     throwIfAborted(opts?.signal);
-    if (typeof dest !== "string") return super.moveTo(dest, opts);
-    assertNotOsPath(this.ctx.root, dest);
-    const dst = this.at(destKey(this.ctx.prefix, dest, this.name));
+    if (typeof dest === "string") {
+      assertNotOsPath(this.ctx.root, dest);
+      dest = this.at(destKey(this.ctx.prefix, dest, this.name));
+    } else if (!(dest instanceof FSFile)) return super.moveTo(dest, opts);
+    const dst = dest as FSFile;
+    dst.assertWhole("moveTo");
     await node.fsp.mkdir(node.path.dirname(dst.#abs), { recursive: true });
-    await node.fsp.rename(this.#abs, dst.#abs).catch(fsError);
+    try {
+      await node.fsp.rename(this.#abs, dst.#abs);
+    } catch (err) {
+      // Another disk: nothing to rename, so copy and delete
+      if ((err as NodeJS.ErrnoException).code === "EXDEV")
+        return super.moveTo(dst, opts);
+      return fsError(err);
+    }
     return dst;
   }
 
@@ -172,11 +201,12 @@ export class FSFile extends BaseFile<FSContext> {
   }
 
   writable(_options?: WriteOptions): WritableStream {
+    this.assertWhole("writable");
     // Stream into a temp sibling and rename on close: readers never observe
     // a half-written file, and a failed or aborted write leaves the previous
     // content (or absence) untouched.
     const finalPath = this.#abs;
-    const tmpPath = `${finalPath}.tmp-${Math.random().toString(36).slice(2)}`;
+    const tmpPath = this.#tmp();
     let writer: import("node:fs").WriteStream | null = null;
     let failed: Error | null = null;
 
@@ -209,7 +239,13 @@ export class FSFile extends BaseFile<FSContext> {
       },
       async write(chunk) {
         if (failed) return rethrow(failed);
-        if (!writer!.write(chunk) && !writer!.destroyed) {
+        let data: Uint8Array;
+        try {
+          data = chunkBytes(chunk);
+        } catch (err) {
+          return rethrow(err);
+        }
+        if (!writer!.write(data) && !writer!.destroyed) {
           // "close" too: after an error, "drain" never comes.
           await new Promise<void>((resolve) => {
             const done = () => {

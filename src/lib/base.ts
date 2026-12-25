@@ -9,8 +9,8 @@
 // provider needs. folder() copies the context with a new prefix, so anything
 // held by reference in there, notably an auth or token cache, is shared with
 // every folder rather than re-resolved or hand-copied.
-import { toBytes } from "./bytes.ts";
-import BucketError from "./BucketError.ts";
+import { asBytes } from "./bytes.ts";
+import BucketError, { type FailedFile } from "./BucketError.ts";
 import { stream } from "./node.ts";
 import chunkedWritable, {
   writeChunked,
@@ -46,8 +46,14 @@ export interface FileContext {
 }
 
 /** Seconds from an `expires` option, defaulting to an hour. */
-export const expiresIn = (opts: { expires: number | string }): number =>
-  parse(opts.expires) ?? 3600;
+export const expiresIn = (opts: { expires: number | string }): number => {
+  const seconds = parse(opts.expires ?? 3600);
+  // The providers only take whole seconds.
+  if (seconds !== null && seconds > 0) return Math.ceil(seconds);
+  throw new BucketError(`Invalid expires: ${JSON.stringify(opts.expires)}`, {
+    code: "INVALID_CONFIG",
+  });
+};
 
 export abstract class BaseFile<
   Ctx extends FileContext = FileContext,
@@ -80,6 +86,9 @@ export abstract class BaseFile<
   /** Server-side copy of this file to an already-resolved key in the same
    * bucket. Providers without one stream the bytes through. */
   protected abstract copy(key: string, opts?: ReadOptions): Promise<void>;
+  /** Whether `other` is this same stored file, reached through any bucket or
+   * folder. Compares config and paths only, never the stored files. */
+  protected abstract same(other: this): boolean | Promise<boolean>;
   /** Deletes this file. Already gone is success, so removing twice is a no-op. */
   protected abstract delete(opts?: ReadOptions): Promise<void>;
   /** The provider's own public address, or null when it has none. */
@@ -110,7 +119,7 @@ export abstract class BaseFile<
   }
 
   /** The write options, resolved into the shape every provider maps from. */
-  protected meta(options: WriteOptions, content?: Blob): WriteMeta {
+  protected meta(options: WriteOptions, content?: Blob | Response): WriteMeta {
     return writeMeta(this.path, options, content);
   }
 
@@ -120,11 +129,26 @@ export abstract class BaseFile<
     return f;
   }
 
+  /** A slice is read-only: changing it would change its whole file. */
+  protected assertWhole(method: string): void {
+    if (this.range)
+      throw new BucketError(`${method}() needs a whole file, not a slice`, {
+        code: "INVALID_CONTENT",
+      });
+  }
+
   protected async get(opts?: ReadOptions): Promise<Response> {
     throwIfAborted(opts?.signal);
     if (this.range && isEmptyRange(this.range))
       return new Response(new Uint8Array(0));
-    return this.fetch(opts);
+    try {
+      return await this.fetch(opts);
+    } catch (err) {
+      // The file exists, but the slice starts at or past its end.
+      if (this.range && err instanceof BucketError && err.status === 416)
+        return new Response(new Uint8Array(0));
+      throw err;
+    }
   }
 
   async exists(opts?: ReadOptions): Promise<boolean> {
@@ -156,6 +180,7 @@ export abstract class BaseFile<
     content: WriteContent,
     options: WriteOptions = {},
   ): Promise<this> {
+    this.assertWhole("write");
     // One wrapper for every provider: whatever a put() rejects with mid-flight
     // after the signal fired comes out as our ABORTED error.
     await withAbort(options.signal, () => this.dispatch(content, options));
@@ -166,8 +191,8 @@ export abstract class BaseFile<
     content: WriteContent,
     options: WriteOptions,
   ): Promise<void> {
-    if (typeof content === "string" || content instanceof Uint8Array)
-      await writeChunked(this.target(options), toBytes(content));
+    const bytes = asBytes(content);
+    if (bytes) await writeChunked(this.target(options), bytes);
     else if (content instanceof Blob)
       await writeChunked(
         this.target({
@@ -176,16 +201,26 @@ export abstract class BaseFile<
         }),
         new Uint8Array(await content.arrayBuffer()),
       );
+    else if (content instanceof Response) {
+      // A body that was already read would be stored as an empty file.
+      if (content.bodyUsed || content.body?.locked)
+        throw new BucketError("The Response to write was already read", {
+          code: "INVALID_CONTENT",
+        });
+      const type = this.meta(options, content).type ?? undefined;
+      const body = content.body ?? new Blob([]).stream();
+      await body.pipeTo(this.writable({ ...options, type }));
+    }
     // A BucketFile from this or any other provider: stream it across
-    else if (typeof (content as BucketFile).info === "function")
+    else if (typeof (content as BucketFile)?.info === "function")
       await (content as BucketFile).stream().pipeTo(this.writable(options));
-    else if (typeof (content as ReadableStream).pipeTo === "function")
+    else if (typeof (content as ReadableStream)?.pipeTo === "function")
       await (content as ReadableStream).pipeTo(this.writable(options));
     else if (stream && content instanceof stream.Readable)
       await stream.Readable.toWeb(content).pipeTo(this.writable(options));
     else
       throw new BucketError(
-        "write() needs a string, Buffer, Blob, stream, or a file from any bucket",
+        "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
         { code: "INVALID_CONTENT" },
       );
   }
@@ -198,11 +233,14 @@ export abstract class BaseFile<
     // A file in this or any other bucket: stream the bytes across
     if (typeof dest !== "string") return dest.write(this, opts);
     const key = destKey(this.ctx.prefix, dest, this.name);
+    // A server-side copy would take the whole file.
+    if (this.range) return this.at(key).write(this, opts);
     await this.copy(key, opts);
     return this.at(key);
   }
 
   async remove(opts?: ReadOptions): Promise<this> {
+    this.assertWhole("remove");
     throwIfAborted(opts?.signal);
     await this.delete(opts);
     return this;
@@ -212,6 +250,8 @@ export abstract class BaseFile<
     dest: string | BucketFile,
     opts?: ReadOptions,
   ): Promise<BucketFile> {
+    this.assertWhole("moveTo");
+    if (dest instanceof BaseFile) dest.assertWhole("moveTo");
     // Onto itself: copy-then-remove would delete the only copy.
     if (
       typeof dest === "string" &&
@@ -220,12 +260,21 @@ export abstract class BaseFile<
       throwIfAborted(opts?.signal);
       return this;
     }
+    if (
+      dest instanceof BaseFile &&
+      dest.constructor === this.constructor &&
+      (await this.same(dest as this))
+    ) {
+      throwIfAborted(opts?.signal);
+      return dest;
+    }
     const moved = await this.copyTo(dest, opts);
     await this.remove(opts);
     return moved;
   }
 
   async rename(name: string, opts?: ReadOptions): Promise<BucketFile> {
+    this.assertWhole("rename");
     if (!name || name === "." || name === "..")
       throw new BucketError(`rename() needs a file name, got "${name}"`, {
         code: "INVALID_PATH",
@@ -267,6 +316,7 @@ export abstract class BaseFile<
   }
 
   writable(options: WriteOptions = {}): WritableStream {
+    this.assertWhole("writable");
     return chunkedWritable(this.target(options));
   }
 
@@ -344,11 +394,33 @@ export abstract class BaseBucket<
     return new Self({ ...this.ctx, prefix: folderKey(this.PREFIX, path) });
   }
 
-  /** Deletes the listed files, returning the ones confirmed gone. Overridden
-   * where the provider has a batch delete. */
-  protected async removeAll(files: F[], opts?: ReadOptions): Promise<F[]> {
-    await Promise.all(files.map((f) => f.remove(opts)));
-    return files;
+  /** Deletes the listed files, returning the ones that could not be.
+   * Overridden where the provider has a batch delete. */
+  protected async removeAll(
+    files: F[],
+    opts?: ReadOptions,
+  ): Promise<FailedFile[]> {
+    const failed: FailedFile[] = [];
+    await Promise.all(
+      files.map(async (file) => {
+        try {
+          await file.remove(opts);
+        } catch (err) {
+          throwIfAborted(opts?.signal);
+          failed.push({ file, error: this.failure(err) });
+        }
+      }),
+    );
+    return failed;
+  }
+
+  protected failure(err: unknown): BucketError {
+    if (err instanceof BucketError) return err;
+    const message = err instanceof Error ? err.message : String(err);
+    return new BucketError(message, {
+      provider: this.ctx.provider,
+      cause: err,
+    });
   }
 
   scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F> {
@@ -384,7 +456,36 @@ export abstract class BaseBucket<
     requireFilter(filter);
     throwIfAborted(opts?.signal);
     const files = await this.list(filter, opts);
-    return files.length ? this.removeAll(files, opts) : [];
+    if (!files.length) return [];
+    const errors = new Map<BucketFile, BucketError>();
+    for (const { file, error } of await this.removeAll(files, opts))
+      errors.set(file, error);
+    if (!errors.size) return files;
+
+    // Rebuilt from the listing, since the deletes finish in any order.
+    const failed = files
+      .filter((file) => errors.has(file))
+      .map((file) => ({ file, error: errors.get(file)! }));
+    const names = failed
+      .slice(0, 5)
+      .map(({ file, error }) => {
+        const reason = error.code === "UNKNOWN" ? error.message : error.code;
+        return `${file.path} (${reason})`;
+      })
+      .join(", ");
+    const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
+    const [{ error: first }] = failed;
+    throw new BucketError(
+      `${this.ctx.provider} could not remove ${failed.length} of ${files.length} files: ${names}${more}`,
+      {
+        provider: this.ctx.provider,
+        code: first.code,
+        status: first.status,
+        cause: first,
+        removed: files.filter((file) => !errors.has(file)),
+        failed,
+      },
+    );
   }
 
   async create(content: WriteContent, options?: WriteOptions): Promise<F> {

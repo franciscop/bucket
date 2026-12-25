@@ -270,3 +270,28 @@ describe("writeChunked (buffered bodies)", () => {
     expect(t.events).toEqual(["start", "abort"]);
   });
 });
+
+describe("chunkedWritable chunk types", () => {
+  it("counts the bytes of a string, not its characters", async () => {
+    const t = makeTarget();
+    const writer = chunkedWritable(t.target).getWriter();
+    await writer.write("€".repeat(40)); // 120 bytes, over one part
+    await writer.close();
+    expect(t.events).toEqual([
+      "start",
+      "part:1:100",
+      "part:2:20:last",
+      "finish:etag-1,etag-2",
+    ]);
+  });
+
+  it("aborts an open session on a chunk that is not bytes", async () => {
+    const t = makeTarget();
+    const writer = chunkedWritable(t.target).getWriter();
+    await writer.write(pattern(150));
+    await expect(writer.write({ a: 1 } as never)).rejects.toMatchObject({
+      code: "INVALID_CONTENT",
+    });
+    expect(t.events).toEqual(["start", "part:1:100", "abort"]);
+  });
+});

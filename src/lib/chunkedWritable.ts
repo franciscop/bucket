@@ -12,7 +12,7 @@
 // machine cleans up inline on part/finish failure; the sink abort() covers
 // the other direction (an erroring source or an explicit writer.abort()).
 
-import { concat } from "./bytes.ts";
+import { chunkBytes, concat } from "./bytes.ts";
 
 export interface ChunkedTarget<Ctx, Part> {
   /** Bytes to accumulate before escalating to a chunked upload. A function
@@ -117,10 +117,17 @@ class Chunker<Ctx, Part> {
 
 export default function chunkedWritable<Ctx, Part>(
   target: ChunkedTarget<Ctx, Part>,
-): WritableStream<Uint8Array> {
+): WritableStream {
   const chunker = new Chunker(target);
-  return new WritableStream<Uint8Array>({
-    write: (chunk) => chunker.write(chunk),
+  return new WritableStream({
+    async write(chunk) {
+      try {
+        await chunker.write(chunkBytes(chunk));
+      } catch (err) {
+        await chunker.abort();
+        throw err;
+      }
+    },
     close: () => chunker.close(),
     abort: () => chunker.abort(),
   });

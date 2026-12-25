@@ -25,7 +25,7 @@ await bucket.file("avatar.png").write(form.get("avatar"));
 
 // A fetch() download, streamed without buffering
 const res = await fetch("https://example.com/report.pdf");
-await bucket.file("report.pdf").write(res.body);
+await bucket.file("report.pdf").write(res);
 
 // A file from another provider
 await bucket.file("logo.png").write(local.file("logo.png"));
@@ -91,7 +91,16 @@ S3("my-bucket-name", { id, secret, region });
 S3(); // bucket name and credentials from env vars
 ```
 
-The first argument is always the bucket name; the second is a config object with credentials. All fields fall back to environment variables, so in most setups you can omit them entirely. See [Services](#services) for the env var names and options of each provider.
+The first argument is always the bucket name; the second is a config object with credentials. Every option falls back to an environment variable, so in most setups you can omit them entirely. See [Services](#services) for the env var names and options of each provider.
+
+The keys are read as a group: pass them all, or pass none and they all come from the environment. The other options, like `region` or `url`, fall back one by one:
+
+```js
+S3("my-bucket"); // everything from the environment
+S3("my-bucket", { region: "eu-west-1" }); // keys from the environment
+S3("my-bucket", { id, secret }); // your keys, region from the environment
+S3("my-bucket", { id }); // throws INVALID_CONFIG, the secret is missing
+```
 
 ```js
 import { S3 } from "bucket";
@@ -250,7 +259,21 @@ const deleted = await bucket.folder("cache").remove(/./); // everything under ca
 console.log(`removed ${deleted.length} files`);
 ```
 
-On S3 and R2 the deletion is batched into as few requests as possible.
+When it resolves, every file it matched is gone, including any that someone else deleted in the meantime. If some cannot be removed, for example because of their permissions, it still tries the rest and then throws a `BucketError` with both lists:
+
+```js
+try {
+  await bucket.folder("cache").remove(/./);
+} catch (err) {
+  err.message; // "S3 could not remove 2 of 40 files: cache/a.txt (FORBIDDEN), ..."
+  err.removed; // the files that are gone: BucketFile[]
+  err.failed; // the ones that are not: { file, error }[]
+}
+```
+
+Only errors from this step carry them. If listing the files fails, or you abort, neither is set. It is safe to call it again with the same filter, which finds only the files that are left.
+
+On S3 and R2 the deletion is batched into as few requests as possible, and if one of those requests fails the next ones are not sent.
 
 Removing is about the path, not the bytes. Afterwards the path stops resolving
 everywhere: `.exists()` is `false`, reads throw `NOT_FOUND`, `.info()` is
@@ -522,10 +545,16 @@ bucket.file("big.csv").slice(0, 1024); // first 1 KiB
 bucket.file("big.csv").slice(1024); // from 1 KiB to EOF
 ```
 
-It works like [`Blob.slice()`](https://developer.mozilla.org/docs/Web/API/Blob/slice): `end` is exclusive and defaults to the end of the file. It returns a `BucketFile`, so every read method (`.text()`, `.bytes()`, `.arrayBuffer()`, `.blob()`, `.stream()`, `.nodeReadable()`) reads only that range. Remote providers translate it to an HTTP `Range` request; the filesystem reads only those bytes. Ranges are clamped to the file size and compose (`file.slice(0, 100).slice(10, 20)`).
+It works like [`Blob.slice()`](https://developer.mozilla.org/docs/Web/API/Blob/slice): `end` is exclusive and defaults to the end of the file. It returns a `BucketFile`, so every read method (`.text()`, `.bytes()`, `.arrayBuffer()`, `.blob()`, `.stream()`, `.nodeReadable()`) reads only that range. Remote providers translate it to an HTTP `Range` request; the filesystem reads only those bytes. Ranges are clamped to the file size, so a slice that starts at or past the end reads as empty. They also compose (`file.slice(0, 100).slice(10, 20)`).
 
 ```js
 const head = await bucket.file("big.csv").slice(0, 1024).bytes();
+```
+
+Methods that change the file (`.write()`, `.writable()`, `.nodeWritable()`, `.moveTo()`, `.rename()` and `.remove()`) throw a `BucketError` with code `"INVALID_CONTENT"` on a slice. To save a slice as a new file, use `.copyTo()`:
+
+```js
+await bucket.file("big.csv").slice(0, 1024).copyTo("preview.csv");
 ```
 
 `info().size` on a slice reports the **clamped slice length** (the bytes this view yields), while every other field (`type`, `modified`, `version`, `metadata`) still describes the underlying file:
@@ -557,11 +586,14 @@ Writes content to the file, replacing anything already there:
 
 ```js
 await file.write("hello world"); // string
-await file.write(new Uint8Array([1, 2, 3])); // Uint8Array or Buffer
-await file.write(blob); // Blob
+await file.write(new Uint8Array([1, 2, 3])); // Buffer, ArrayBuffer, any binary type
+await file.write(blob); // Blob or File
+await file.write(await fetch(url)); // the body of a Response, streamed
 await file.write(stream); // web ReadableStream or Node.js Readable
 await file.write(bucket.file("original.txt")); // another BucketFile (copies it)
 ```
+
+Streams can contain bytes or strings, which are stored as UTF-8. Anything else, whether in a stream or as the content itself, throws a `BucketError` with code `"INVALID_CONTENT"`. Call `JSON.stringify()` on objects first.
 
 Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent):
 
@@ -811,6 +843,8 @@ await file.signedUrl({ expires: 3600 }); // seconds
 await file.signedUrl({ expires: "15min" }); // or a duration string
 ```
 
+An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`.
+
 The URL is cryptographically signed with your credentials and grants anyone holding it read access until it expires, so a private object can be shared without opening the bucket. Returns `null` when the credentials cannot sign: on GCS without a [service-account private key](#google-cloud-storage), on Azure when authenticating with managed identity instead of an account key, and always on the filesystem and in-memory providers, which have nothing to sign for.
 
 ```js
@@ -844,6 +878,16 @@ const url = await bucket.file(`uploads/${crypto.randomUUID()}.jpg`).uploadUrl({
 await fetch(url, { method: "PUT", body: fileInput.files[0] });
 ```
 
+Azure also requires a header saying which kind of blob to create:
+
+```js
+await fetch(url, {
+  method: "PUT",
+  headers: { "x-ms-blob-type": "BlockBlob" },
+  body: fileInput.files[0],
+});
+```
+
 #### Related methods
 
 - [`.signedUrl(opts)`](#filesignedurlopts): the same for downloads.
@@ -875,7 +919,7 @@ Paths are bucket-relative, exactly like the remote providers: a leading `/` mean
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
-Streaming writes go to a temporary `.tmp-` sibling and are renamed into place on completion, so a file is never observable half-written; `list()` skips these temp entries.
+Writes go to a temporary `.tmp-` sibling and are renamed into place on completion, so a file is never observable half-written; `list()` skips these temp entries.
 
 ### Memory
 
@@ -954,7 +998,7 @@ Environment variable fallbacks:
 | `url`          | `AWS_ENDPOINT_URL`      |
 | `publicUrl`    | `AWS_PUBLIC_URL`        |
 
-`sessionToken` is the third part of a temporary STS credential. You rarely set it by hand: leave `id` and `secret` unset and the credentials are resolved for you, from the environment variables on Lambda, from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2.
+`sessionToken` is the third part of a temporary STS credential. If you pass temporary keys by hand, pass it with them, since `AWS_SESSION_TOKEN` is only read together with the other two variables. You rarely need to: leave all three unset and the credentials are resolved for you, from the environment variables on Lambda, from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2.
 
 The `url` option is the endpoint **without** the bucket, which lets you point at any S3-compatible service:
 
@@ -1066,6 +1110,8 @@ const bucket = Azure("my-container", { account: "my-account" });
 | `connectionString` | `AZURE_CONNECTION_STRING` |
 | `publicUrl`        | `AZURE_PUBLIC_URL`        |
 
+`account`, `key` and `connectionString` are read as a group: if you pass any of them, none are read from the environment. An `account` alone therefore always means Managed Identity, even with `AZURE_KEY` set.
+
 The `url` option points at the Azurite emulator or a custom/sovereign cloud, e.g. `http://127.0.0.1:10000/devstoreaccount1`.
 
 ### More?
@@ -1158,12 +1204,10 @@ Since the length is not known up front the request is sent chunked, with no `Con
 ### Store fetch() file
 
 ```js
-// Buffered
+// Streamed, without holding it all in memory
 const res = await fetch("https://example.com/image.png");
-await bucket.file("image.png").write(await res.blob());
-
-// Or streamed, without holding it all in memory
-await res.body.pipeTo(bucket.file("image.png").writable());
+if (!res.ok) throw new Error(`Download failed: ${res.status}`);
+await bucket.file("image.png").write(res);
 
 // Straight from an inbound upload in a server handler
 async fetch(req) {
@@ -1514,11 +1558,12 @@ Everything else is Web standards: request signing uses **WebCrypto** (`crypto.su
 
 Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-readable `message` it carries structured fields you can branch on:
 
-- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "ABORTED" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
+- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it (e.g. `"S3"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request.
+- `provider`: which backend produced it (e.g. `"S3"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you tried to change a slice.
+- `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-There is no automatic retry.
+Network errors and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS and Backblaze, removals on Backblaze, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3 and R2.
 
 ```js
 import { BucketError } from "bucket";

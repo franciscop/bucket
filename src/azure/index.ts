@@ -79,7 +79,11 @@ function parseConnectionString(cs: string) {
 }
 
 function resolveConfig(container: string, config: AzureConfig): AzureResolved {
-  const cs = config.connectionString ?? ENV_CONNECTION_STRING;
+  // These only work together: all from the config, or all from the environment.
+  const passed = [config.account, config.key, config.connectionString].some(
+    (value) => value !== undefined,
+  );
+  const cs = passed ? config.connectionString : ENV_CONNECTION_STRING;
   const parsed = cs ? parseConnectionString(cs) : null;
   // A connection string carries its own account; an explicit one must match.
   if (parsed && config.account && config.account !== parsed.account)
@@ -88,8 +92,13 @@ function resolveConfig(container: string, config: AzureConfig): AzureResolved {
     );
   const account = parsed
     ? parsed.account
-    : (config.account ?? ENV_ACCOUNT ?? "");
-  const key = parsed ? parsed.key : (config.key ?? ENV_KEY ?? "");
+    : ((passed ? config.account : ENV_ACCOUNT) ?? "");
+  const key = parsed ? parsed.key : ((passed ? config.key : ENV_KEY) ?? "");
+  if (passed && !parsed && !account)
+    invalidConfig(
+      'Azure needs an "account" when passing a "key". ' +
+        "Pass neither to read both from the environment.",
+    );
   const url = origin(
     parsed ? config.url || parsed.url : (config.url ?? ENV_URL),
   );
@@ -242,6 +251,9 @@ class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
  * @param config.connectionString - Full Azure connection string (falls back to
  *   `AZURE_CONNECTION_STRING`). Its account, key, and BlobEndpoint are used.
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AZURE_PUBLIC_URL`)
+ *
+ * `account`, `key` and `connectionString` come all from the config or all from
+ * the environment, so an `account` alone always means Managed Identity.
  *
  * @example
  * const bucket = Azure("mycontainer", { account: "myaccount", key: "base64key==" });

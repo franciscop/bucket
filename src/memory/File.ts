@@ -87,6 +87,10 @@ export class MemoryFile extends BaseFile<MemoryContext> {
     });
   }
 
+  protected same(other: this): boolean {
+    return this.path === other.path && this.ctx.files === other.ctx.files;
+  }
+
   protected async delete(): Promise<void> {
     this.ctx.files.delete(this.path);
   }

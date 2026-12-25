@@ -211,6 +211,16 @@ export class B2File extends BaseFile<B2Context> {
     await this.at(key).write(this, opts);
   }
 
+  // The name can be omitted, so compare the ids. The session is cached.
+  protected async same(other: this): Promise<boolean> {
+    if (this.path !== other.path) return false;
+    const [a, b] = await Promise.all([
+      this.ctx.session.get(),
+      other.ctx.session.get(),
+    ]);
+    return a.bucketId === b.bucketId;
+  }
+
   protected async delete(opts?: ReadOptions): Promise<void> {
     const auth = await this.ctx.session.get();
     // Hide, never delete: B2 is always versioned, and deleting the newest

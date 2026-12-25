@@ -6,7 +6,9 @@ import { encodeKey } from "./encodeKey.ts";
 import { escapeXml, unescapeXml, extractTags, getTag } from "./xml.ts";
 import { sha256base64 } from "./webcrypto.ts";
 import { scope } from "./prefix.ts";
-import { throwIfAborted, type ReadOptions } from "./abort.ts";
+import BucketError, { type FailedFile } from "./BucketError.ts";
+import { address } from "./config.ts";
+import { throwIfAborted, withAbort, type ReadOptions } from "./abort.ts";
 import { Http } from "./http.ts";
 import { presignS3 } from "./presignS3.ts";
 import multipartS3 from "./multipartS3.ts";
@@ -70,6 +72,13 @@ export function s3Context(config: S3LikeConfig, prefix = ""): S3Context {
   };
 }
 
+// AWS bucket names are unique across its regions and endpoints, except that
+// GovCloud has its own namespace. Anywhere else the endpoint is part of it.
+const bucketId = ({ url, config }: S3Context): string => {
+  if (!new URL(url).host.endsWith(".amazonaws.com")) return address(url);
+  return `${config.region.startsWith("us-gov-") ? "aws-gov" : "aws"}/${config.name}`;
+};
+
 const makeUrl = (ctx: S3Context, path = ""): string =>
   path ? `${ctx.url}/${encodeKey(path.replace(/^\//, ""))}` : ctx.url;
 
@@ -120,32 +129,54 @@ export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
     } while (token);
   }
 
-  // DeleteObjects: up to 1000 keys per request, returning the confirmed ones.
+  // DeleteObjects: up to 1000 keys per request, each with its own outcome.
   protected async removeAll(files: S3LikeFile[], opts?: ReadOptions) {
-    const deleted: S3LikeFile[] = [];
+    const failed: FailedFile[] = [];
     for (let i = 0; i < files.length; i += 1000) {
       const batch = files.slice(i, i + 1000);
-      const body =
-        "<Delete>" +
-        batch
-          .map((f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`)
-          .join("") +
-        "</Delete>";
-      const url = new URL(makeUrl(this.ctx));
-      url.searchParams.set("delete", "");
-      const res = await this.ctx.http.post(url.toString(), {
-        body,
-        // Required body integrity header; S3/R2/MinIO 400 without it.
-        headers: { "x-amz-checksum-sha256": await sha256base64(body) },
-        signal: opts?.signal,
-        what: "delete",
-      });
-      const keys = extractTags(await res.text(), "Deleted").map((d) =>
-        unescapeXml(getTag(d, "Key")),
+      let xml: string;
+      try {
+        xml = await this.#removeBatch(batch, opts);
+      } catch (err) {
+        throwIfAborted(opts?.signal);
+        // The next batches would likely fail too, so none of them is tried.
+        const error = this.failure(err);
+        return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
+      }
+      const key = (tag: string) => unescapeXml(getTag(tag, "Key"));
+      const deleted = new Set(extractTags(xml, "Deleted").map(key));
+      const errors = new Map(
+        extractTags(xml, "Error").map((tag) => [key(tag), getTag(tag, "Code")]),
       );
-      deleted.push(...batch.filter((f) => keys.includes(f.path)));
+      for (const file of batch) {
+        const code = errors.get(file.path);
+        if (deleted.has(file.path) || code === "NoSuchKey") continue;
+        const { provider } = this.ctx;
+        const error = new BucketError(code || "not confirmed as removed", {
+          provider,
+          code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN",
+        });
+        failed.push({ file, error });
+      }
     }
-    return deleted;
+    return failed;
+  }
+
+  async #removeBatch(batch: S3LikeFile[], opts?: ReadOptions): Promise<string> {
+    const keys = batch.map(
+      (f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`,
+    );
+    const body = `<Delete>${keys.join("")}</Delete>`;
+    const url = new URL(makeUrl(this.ctx));
+    url.searchParams.set("delete", "");
+    const res = await this.ctx.http.post(url.toString(), {
+      body,
+      // Required body integrity header; S3/R2/MinIO 400 without it.
+      headers: { "x-amz-checksum-sha256": await sha256base64(body) },
+      signal: opts?.signal,
+      what: "delete",
+    });
+    return res.text();
   }
 }
 
@@ -217,13 +248,26 @@ export class S3LikeFile extends BaseFile<S3Context> {
   }
 
   protected async copy(key: string, opts?: ReadOptions): Promise<void> {
-    await this.ctx.http.put(this.#url(key), {
+    const res = await this.ctx.http.put(this.#url(key), {
       headers: {
         "x-amz-copy-source": `/${this.ctx.config.name}/${encodeKey(this.path)}`,
       },
       signal: opts?.signal,
       what: "COPY",
     });
+    // S3 can answer 200 with an <Error> body, and a move deletes the source next.
+    const xml = await withAbort(opts?.signal, () => res.text());
+    if (extractTags(xml, "Error").length)
+      throw new BucketError(
+        `${this.provider} COPY error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
+        { provider: this.provider },
+      );
+  }
+
+  protected same(other: this): boolean {
+    return (
+      this.path === other.path && bucketId(this.ctx) === bucketId(other.ctx)
+    );
   }
 
   protected async delete(opts?: ReadOptions): Promise<void> {

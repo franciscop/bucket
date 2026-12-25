@@ -1,6 +1,7 @@
 import { presignGCS } from "../lib/signGCS.ts";
 import { concat, toBytes } from "../lib/bytes.ts";
 import BucketError from "../lib/BucketError.ts";
+import { address } from "../lib/config.ts";
 import { publicUrlFrom } from "../lib/publicUrl.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
@@ -175,6 +176,14 @@ export class GCSFile extends BaseFile<GCSContext> {
     await this.ctx.http.post(
       `${this.#apiUrl()}/copyTo/b/${this.ctx.bucket}/o/${encodeURIComponent(key)}`,
       { signal: opts?.signal, what: "COPY" },
+    );
+  }
+
+  protected same(other: this): boolean {
+    return (
+      this.path === other.path &&
+      this.ctx.bucket === other.ctx.bucket &&
+      address(this.ctx.url) === address(other.ctx.url)
     );
   }
 

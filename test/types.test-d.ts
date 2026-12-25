@@ -26,6 +26,10 @@ void file.nodeWritable({ signal });
 
 // ── Mutators ────────────────────────────────────────────────────────────────
 void file.write("x", { signal });
+void file.write(new Uint8Array(1));
+void file.write(new ArrayBuffer(1));
+void file.write(new DataView(new ArrayBuffer(1)));
+void file.write(new Response("x"));
 void file.copyTo("b.txt", { signal });
 void file.moveTo("c.txt", { signal });
 void file.rename("d.txt", { signal });

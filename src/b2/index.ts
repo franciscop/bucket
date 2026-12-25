@@ -1,7 +1,7 @@
 import { scope } from "../lib/prefix.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
-import { origin } from "../lib/config.ts";
+import { origin, resolveKeys } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
 import { B2Session } from "./session.ts";
@@ -96,19 +96,22 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
  * @param opts.secret - Application Key (falls back to `B2_APPLICATION_KEY`)
  * @param opts.publicUrl - Public origin for `file.publicUrl()` (falls back to `B2_PUBLIC_URL`)
  *
+ * `id` and `secret` come both from the options or both from the environment.
+ *
  * @example
  * const bucket = BackBlaze("my-bucket", { id: "keyId", secret: "appKey" });
  * await bucket.file("hello.txt").write("hello");
  */
 export default function BackBlaze(
   name: string = ENV_NAME || "",
-  {
-    id = ENV_ID || "",
-    secret = ENV_KEY || "",
-    publicUrl = ENV_PUBLIC_URL || "",
-  }: B2Config = {},
+  { id, secret, publicUrl = ENV_PUBLIC_URL || "" }: B2Config = {},
 ): BackBlazeInstance {
-  const session = new B2Session(id, secret, name);
+  const keys = resolveKeys(
+    "B2",
+    { id, secret },
+    { id: ENV_ID, secret: ENV_KEY },
+  );
+  const session = new B2Session(keys.id, keys.secret, name);
   const ctx = b2Context(session, origin(publicUrl));
   return new BackBlazeInstance(ctx);
 }

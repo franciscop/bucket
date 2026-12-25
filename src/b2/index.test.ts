@@ -9,8 +9,7 @@ import {
 } from "../../test/helpers.ts";
 
 // All tests use mocked fetch, no real credentials needed.
-// The B2 constructor fires an auth request immediately, so we mock fetch
-// before constructing the bucket and use withAuthMock() to intercept it.
+// B2 logs in on the first use of a bucket; withAuthMock() answers that request.
 
 const AUTH_RESPONSE = {
   accountId: "test-account",
@@ -344,6 +343,73 @@ describe("B2 bucket resolution at auth", () => {
     expect(await bucket.file("a.txt").publicUrl()).toBe(
       "https://f001.backblazeb2.com/file/test-bucket/a.txt",
     );
+  });
+
+  it("sends nothing until the bucket is used", () => {
+    let calls = 0;
+    mockFetch(() => {
+      calls++;
+      return Promise.resolve(makeResponse("{}"));
+    });
+    BackBlaze("test-bucket", CREDS);
+    expect(calls).toBe(0);
+  });
+
+  it("logs in once for concurrent first uses", async () => {
+    let auths = 0;
+    mockFetch(() => {
+      auths++;
+      return Promise.resolve(makeResponse(JSON.stringify(AUTH_RESPONSE)));
+    });
+    const bucket = BackBlaze("test-bucket", CREDS);
+    await Promise.all([bucket.info(), bucket.folder("a").info()]);
+    expect(auths).toBe(1);
+  });
+
+  it("logs in again after a network failure", async () => {
+    mockFetch(() => Promise.reject(new TypeError("fetch failed")));
+    const bucket = BackBlaze("test-bucket", CREDS);
+    await expect(bucket.info()).rejects.toThrow("fetch failed");
+    withAuth(AUTH_RESPONSE);
+    expect((await bucket.info()).name).toBe("test-bucket");
+  });
+
+  it("logs in again after a server error", async () => {
+    mockFetch(() => Promise.resolve(makeResponse("busy", 503)));
+    const bucket = BackBlaze("test-bucket", CREDS);
+    await expect(bucket.info()).rejects.toThrow(/B2 authorize error: 503/);
+    withAuth(AUTH_RESPONSE);
+    expect((await bucket.info()).name).toBe("test-bucket");
+  });
+
+  it("does not send rejected credentials again", async () => {
+    let auths = 0;
+    mockFetch(() => {
+      auths++;
+      return Promise.resolve(makeResponse("nope", 401));
+    });
+    const bucket = BackBlaze("test-bucket", CREDS);
+    for (const b of [bucket, bucket, bucket.folder("a")])
+      await expect(b.info()).rejects.toThrow(/B2 authorize error: 401/);
+    expect(auths).toBe(1);
+  });
+
+  it("does not send credentials again once a refresh rejects them", async () => {
+    let auths = 0;
+    mockFetch((url) => {
+      if (!(url as string).includes("b2_authorize_account"))
+        return Promise.resolve(makeResponse("expired", 401));
+      auths++;
+      return Promise.resolve(
+        auths === 1
+          ? makeResponse(JSON.stringify(AUTH_RESPONSE))
+          : makeResponse("nope", 401),
+      );
+    });
+    const bucket = BackBlaze("test-bucket", CREDS);
+    await expect(bucket.list()).rejects.toThrow(/401/);
+    await expect(bucket.list()).rejects.toThrow(/401/);
+    expect(auths).toBe(2);
   });
 
   it("surfaces a failed authorization instead of a later confusing error", async () => {

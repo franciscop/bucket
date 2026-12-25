@@ -47,7 +47,7 @@ export function getExtension(type: string): string {
 }
 
 // Content-type for a write: explicit option first, then the destination path's
-// extension, then the type a Blob/File input carries. Undefined if none apply.
+// extension, then the type a Blob, File or Response carries, if any.
 export function resolveContentType(
   path: string,
   content: unknown,
@@ -56,7 +56,10 @@ export function resolveContentType(
   return (
     (options?.type ? toMime(options.type) : undefined) ??
     getContentType(path) ??
-    (content instanceof Blob && content.type ? content.type : undefined)
+    (content instanceof Blob && content.type ? content.type : undefined) ??
+    (content instanceof Response
+      ? (content.headers.get("content-type") ?? undefined)
+      : undefined)
   );
 }
 

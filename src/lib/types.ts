@@ -34,8 +34,10 @@ export interface BucketInfo {
 /** Accepted input types for `file.write()` */
 export type WriteContent =
   | string
-  | Uint8Array
+  | ArrayBuffer
+  | ArrayBufferView
   | Blob
+  | Response
   | BucketFile
   | ReadableStream
   | NodeJS.ReadableStream;
@@ -84,18 +86,19 @@ export interface BucketFile {
    * Resolves to this same file. */
   write(content: WriteContent, options?: WriteOptions): Promise<BucketFile>;
 
-  /** Copies this file to a path (same bucket) or a file in any bucket.
+  /** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
    * Resolves to the destination file. */
   copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
-  /** Moves this file (copy + delete) to a path or a file in any bucket.
+  /** Moves this file (copy + delete) to a path or a file in any bucket. Throws on a slice.
    * Resolves to the destination file. */
   moveTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
   /**
    * Renames the file within its current directory, resolving to the renamed
-   * file. Throws if `name` contains a `/`, use `moveTo()` to change directories.
+   * file. Throws if `name` contains a `/`, use `moveTo()` to change directories,
+   * and on a slice.
    */
   rename(name: string, opts?: ReadOptions): Promise<BucketFile>;
-  /** Deletes the file, resolving to it. Aliases: `unlink()`, `delete()` */
+  /** Deletes the file, resolving to it. Alias: `unlink()` */
   remove(opts?: ReadOptions): Promise<BucketFile>;
   /** Alias of `remove()` (Bun `S3File.unlink()`) */
   unlink(opts?: ReadOptions): Promise<BucketFile>;
@@ -105,6 +108,7 @@ export interface BucketFile {
    * `end` is exclusive and defaults to the end of the file. Every read method
    * (`text`, `bytes`, `arrayBuffer`, `blob`, `stream`, ...) honours the range,
    * and `info().size` reports the clamped slice length. Ranges compose.
+   * Methods that change the file throw on a slice.
    */
   slice(start: number, end?: number): BucketFile;
 
@@ -149,6 +153,9 @@ export interface Bucket {
    * The filter is required and must be a `RegExp`: use `.remove(/./)` to empty
    * the bucket, or `.folder(path)` to scope it first. Anything else throws a
    * `BucketError` with code `"INVALID_FILTER"`.
+   *
+   * Files already gone count as removed. If any other cannot be removed, it
+   * still tries the rest and then throws, with `err.removed` and `err.failed`.
    */
   remove(filter: RegExp, opts?: ReadOptions): Promise<BucketFile[]>;
   /** Returns the number of files matching the optional filter */

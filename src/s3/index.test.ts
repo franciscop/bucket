@@ -2,7 +2,8 @@
 // any shared API test is under test/index.test.ts at the root
 
 import S3 from "./index.ts";
-import { makeResponse, mockFetch } from "../../test/helpers.ts";
+import BucketError from "../lib/BucketError.ts";
+import { caught, makeResponse, mockFetch } from "../../test/helpers.ts";
 
 // All tests use mocked fetch, no real credentials needed.
 
@@ -501,6 +502,24 @@ describe("S3 file().moveTo()", () => {
     await bucket.file("src.txt").moveTo("dst.txt");
     expect(methods).toContain("PUT");
     expect(methods).toContain("DELETE");
+  });
+
+  it("keeps the original when the copy fails inside a 200", async () => {
+    const bucket = S3(TEST_BUCKET, TEST_CONFIG);
+    const methods: string[] = [];
+    mockFetch((_, init) => {
+      methods.push(init?.method ?? "GET");
+      return Promise.resolve(
+        makeResponse(
+          "<Error><Code>InternalError</Code><Message>Try again</Message></Error>",
+        ),
+      );
+    });
+    const err = await caught(() => bucket.file("src.txt").moveTo("dst.txt"));
+    expect(err).toBeInstanceOf(BucketError);
+    expect(err.provider).toBe("S3");
+    expect(err.message).toBe("S3 COPY error: Try again");
+    expect(methods).toEqual(["PUT"]);
   });
 });
 

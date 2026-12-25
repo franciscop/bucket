@@ -90,6 +90,26 @@ describe("FileSystem bucket-relative paths", () => {
     await file.remove();
   });
 
+  it("failed whole-body writes are atomic too", async () => {
+    const file = bucket.file("atomic-put.txt");
+    await file.write("original");
+    const spy = spyOn(fs.promises, "writeFile").mockImplementation((async (
+      path: string,
+    ) => {
+      fs.writeFileSync(path, "part");
+      throw new Error("disk full");
+    }) as unknown as typeof fs.promises.writeFile);
+    try {
+      await expect(file.write("replacement")).rejects.toThrow("disk full");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await file.text()).toBe("original");
+    const leftovers = fs.readdirSync(ROOT).filter((e) => e.includes(".tmp-"));
+    expect(leftovers).toEqual([]);
+    await file.remove();
+  });
+
   it("readers never observe a half-written file during a streaming write", async () => {
     const file = bucket.file("atomic-visible.txt");
     await file.write("before");

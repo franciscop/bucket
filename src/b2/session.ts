@@ -39,6 +39,9 @@ const authError = (message: string, status?: number): never => {
   throw new BucketError(message, { provider: "BACKBLAZE", status });
 };
 
+// The credentials never change, so once B2 rejects them they stay rejected.
+const isRejected = (e: unknown) => e instanceof BucketError && e.status === 401;
+
 // Plain fetch: these two calls are what produce the token every other
 // request is authorized with, so they cannot go through Http themselves.
 async function authorize(
@@ -115,30 +118,35 @@ export class B2Session {
   #id: string;
   #secret: string;
   #name: string;
-  #auth: Promise<B2Auth>;
-  // The token currently in use; "" while a refresh is in flight.
+  // Null until first used, and again after a login that is worth retrying.
+  #auth: Promise<B2Auth> | null = null;
+  // The token currently in use; "" while a login is in flight.
   #token = "";
 
   constructor(id: string, secret: string, name: string) {
     this.#id = id;
     this.#secret = secret;
     this.#name = name;
-    this.#auth = this.#adopt(authorize(id, secret, name));
   }
 
   #adopt(auth: Promise<B2Auth>): Promise<B2Auth> {
+    this.#auth = auth;
     // The rejection resurfaces wherever the auth is awaited.
     auth.then(
       (a) => {
         this.#token = a.token;
       },
-      () => {},
+      (e) => {
+        if (!isRejected(e)) this.#auth = null;
+      },
     );
     return auth;
   }
 
   get(): Promise<B2Auth> {
-    return this.#auth;
+    return (
+      this.#auth ?? this.#adopt(authorize(this.#id, this.#secret, this.#name))
+    );
   }
 
   /** Re-authorizes because `token` was rejected as expired. Only the first
@@ -147,15 +155,17 @@ export class B2Session {
   async refresh(token: string): Promise<void> {
     if (token && token === this.#token) {
       this.#token = "";
-      const stale = this.#auth;
-      this.#auth = this.#adopt(
-        stale
+      this.#adopt(
+        this.get()
           .then((a) =>
             authorize(this.#id, this.#secret, a.bucketName, a.bucketId),
           )
-          .catch(() => authorize(this.#id, this.#secret, this.#name)),
+          .catch((e) => {
+            if (isRejected(e)) throw e;
+            return authorize(this.#id, this.#secret, this.#name);
+          }),
       );
     }
-    await this.#auth;
+    await this.get();
   }
 }

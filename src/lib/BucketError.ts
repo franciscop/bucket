@@ -8,6 +8,8 @@
 // ABORTED comes from a caller-supplied AbortSignal; lib/abort.ts builds it and
 // retags `name` with the signal's own reason, so the standard idiom works too.
 
+import type { BucketFile } from "./types.ts";
+
 export type BucketErrorCode =
   | "NOT_FOUND"
   | "FORBIDDEN"
@@ -20,6 +22,12 @@ export type BucketErrorCode =
   | "ABORTED"
   | "UNKNOWN";
 
+/** A file that `bucket.remove()` could not remove, and why. */
+export interface FailedFile {
+  file: BucketFile;
+  error: BucketError;
+}
+
 export interface BucketErrorOptions {
   /** Provider that produced the error, e.g. "S3", "GCS", "FILESYSTEM".
    * Absent for errors raised before reaching a provider (the INVALID_* codes
@@ -31,6 +39,10 @@ export interface BucketErrorOptions {
   code?: BucketErrorCode;
   /** The underlying error or response that caused this */
   cause?: unknown;
+  /** Files that a failed `bucket.remove()` did remove */
+  removed?: BucketFile[];
+  /** Files that a failed `bucket.remove()` could not remove */
+  failed?: FailedFile[];
 }
 
 const CODE_BY_STATUS: Record<number, BucketErrorCode> = {
@@ -44,6 +56,10 @@ export default class BucketError extends Error {
   readonly provider?: string;
   readonly status?: number;
   readonly code: BucketErrorCode;
+  /** Only on a failed `bucket.remove()`: the files that were removed. */
+  declare readonly removed?: BucketFile[];
+  /** Only on a failed `bucket.remove()`: the files that were not, and why. */
+  declare readonly failed?: FailedFile[];
 
   constructor(message: string, options: BucketErrorOptions) {
     super(
@@ -58,5 +74,12 @@ export default class BucketError extends Error {
       (options.status === undefined
         ? "UNKNOWN"
         : (CODE_BY_STATUS[options.status] ?? "UNKNOWN"));
+    // Hidden from loggers and JSON: a file holds its bucket's credentials.
+    for (const key of ["removed", "failed"] as const)
+      if (options[key])
+        Object.defineProperty(this, key, {
+          value: options[key],
+          enumerable: false,
+        });
   }
 }

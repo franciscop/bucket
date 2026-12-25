@@ -1,4 +1,4 @@
-import { invalidConfig, origin } from "../lib/config.ts";
+import { invalidConfig, origin, resolveKeys } from "../lib/config.ts";
 import { S3LikeBucket, s3Context, type S3LikeConfig } from "../lib/s3like.ts";
 import { env } from "../lib/env.ts";
 
@@ -47,6 +47,9 @@ const endpointFor = (account: string) =>
  * @param config.url - Endpoint without the bucket, for custom endpoints (falls back to `R2_URL`)
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `R2_PUBLIC_URL`)
  *
+ * `id`, `secret` and `sessionToken` come all from the config or all from the
+ * environment.
+ *
  * @example
  * const bucket = CloudflareR2("my-bucket", {
  *   id: "keyId",
@@ -58,10 +61,10 @@ const endpointFor = (account: string) =>
 export default function CloudflareR2(
   name: string = ENV_BUCKET || "",
   {
-    id = ENV_ID || "",
-    secret = ENV_KEY || "",
+    id,
+    secret,
+    sessionToken,
     region = ENV_REGION || "auto",
-    sessionToken = ENV_SESSION_TOKEN,
     account = ENV_ACCOUNT || "",
     url = ENV_URL || "",
     publicUrl = ENV_PUBLIC_URL || "",
@@ -82,13 +85,18 @@ export default function CloudflareR2(
       "R2 needs an account id (or R2_ACCOUNT_ID) to build its endpoint, " +
         "or a url for a custom endpoint.",
     );
+  const keys = resolveKeys(
+    "R2",
+    { id, secret, sessionToken },
+    { id: ENV_ID, secret: ENV_KEY, sessionToken: ENV_SESSION_TOKEN },
+  );
   const config: S3LikeConfig = {
     type: "R2",
     name,
     region,
     endpoint: custom || endpointFor(account),
     publicUrl: origin(publicUrl),
-    auth: { id, secret, region, sessionToken },
+    auth: { ...keys, region },
     canonicalPublic: false,
   };
   const ctx = s3Context(config);
