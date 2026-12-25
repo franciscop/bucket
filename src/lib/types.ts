@@ -108,7 +108,7 @@ export interface BucketFile {
    * `end` is exclusive and defaults to the end of the file. Every read method
    * (`text`, `bytes`, `arrayBuffer`, `blob`, `stream`, ...) honours the range,
    * and `info().size` reports the clamped slice length. Ranges compose.
-   * Methods that change the file throw on a slice.
+   * Methods that change the file or give a URL to it throw on a slice.
    */
   slice(start: number, end?: number): BucketFile;
 

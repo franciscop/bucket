@@ -17,7 +17,7 @@ import { publicUrlFrom } from "./publicUrl.ts";
 import { rangeHeader, rangeSize } from "./range.ts";
 import { metaHeaders } from "./writeMeta.ts";
 import { TokenCache } from "./TokenCache.ts";
-import { BaseBucket, BaseFile, expiresIn, type FileContext } from "./base.ts";
+import { BaseBucket, BaseFile, type FileContext } from "./base.ts";
 import type { BucketInfo, FileInfo, S3Auth, WriteOptions } from "./types.ts";
 
 export interface S3LikeConfig {
@@ -285,21 +285,16 @@ export class S3LikeFile extends BaseFile<S3Context> {
       : null;
   }
 
-  async #presign(method: "GET" | "PUT", opts: { expires: number | string }) {
+  async #presign(method: "GET" | "PUT", expires: number) {
     const auth = await this.ctx.auth.get();
-    return presignS3(
-      makeUrl(this.ctx, this.path),
-      method,
-      auth,
-      expiresIn(opts),
-    );
+    return presignS3(makeUrl(this.ctx, this.path), method, auth, expires);
   }
 
-  signedUrl(opts: { expires: number | string }) {
-    return this.#presign("GET", opts);
+  async signedUrl(opts: { expires: number | string }) {
+    return this.#presign("GET", this.expires("signedUrl", opts));
   }
 
-  uploadUrl(opts: { expires: number | string }) {
-    return this.#presign("PUT", opts);
+  async uploadUrl(opts: { expires: number | string }) {
+    return this.#presign("PUT", this.expires("uploadUrl", opts));
   }
 }

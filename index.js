@@ -140,10 +140,10 @@ function chunkBytes(chunk) {
 }
 function concat(chunks) {
   const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
-  let offset = 0;
+  let offset2 = 0;
   for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
+    out.set(c, offset2);
+    offset2 += c.byteLength;
   }
   return out;
 }
@@ -232,18 +232,25 @@ var Chunker = class {
     }
   }
 };
-function chunkedWritable(target) {
+function chunkedWritable(target, signal) {
   const chunker = new Chunker(target);
+  const guard = async (work) => {
+    try {
+      await work();
+    } catch (err) {
+      await chunker.abort();
+      throw err;
+    }
+  };
   return new WritableStream({
-    async write(chunk) {
-      try {
-        await chunker.write(chunkBytes(chunk));
-      } catch (err) {
-        await chunker.abort();
-        throw err;
-      }
-    },
-    close: () => chunker.close(),
+    write: (chunk) => guard(() => {
+      throwIfAborted(signal);
+      return chunker.write(chunkBytes(chunk));
+    }),
+    close: () => guard(() => {
+      throwIfAborted(signal);
+      return chunker.close();
+    }),
     abort: () => chunker.abort()
   });
 }
@@ -548,18 +555,19 @@ function randomName(content, options) {
 }
 
 // src/lib/range.ts
+var offset = (n) => Math.max(0, Math.trunc(n) || 0);
 function composeRange(base, start, end) {
   const baseStart = base?.start ?? 0;
   const baseEnd = base?.end;
-  const s = baseStart + Math.max(0, start);
+  const s = baseStart + offset(start);
   let e;
-  if (end === void 0) {
+  if (end === void 0 || end === Infinity) {
     e = baseEnd;
   } else {
-    e = baseStart + Math.max(0, end);
+    e = baseStart + offset(end);
     if (baseEnd !== void 0) e = Math.min(e, baseEnd);
   }
-  if (e !== void 0 && e < s) e = s;
+  if (s === Infinity || e !== void 0 && e < s) e = s;
   return e === void 0 ? { start: s } : { start: s, end: e };
 }
 function isEmptyRange(range) {
@@ -622,22 +630,27 @@ function metaHeaders(meta, names) {
 }
 
 // src/lib/base.ts
+var hide = (target, key, value) => {
+  Object.defineProperty(target, key, { value, writable: true });
+};
 var expiresIn = (opts) => {
-  const seconds = parse(opts.expires ?? 3600);
-  if (seconds !== null && seconds > 0) return Math.ceil(seconds);
-  throw new BucketError(`Invalid expires: ${JSON.stringify(opts.expires)}`, {
+  const expires = opts?.expires ?? 3600;
+  const seconds = parse(expires);
+  if (seconds !== null && seconds > 0 && seconds < Infinity)
+    return Math.ceil(seconds);
+  const got = typeof expires === "string" ? `"${expires}"` : expires;
+  throw new BucketError(`Invalid expires: ${got}`, {
     code: "INVALID_CONFIG"
   });
 };
 var BaseFile = class _BaseFile {
   name;
   path;
-  ctx;
-  range = null;
   constructor(path2, ctx) {
     this.path = path2.startsWith("/") ? path2.slice(1) : path2;
     this.name = this.path.split("/").pop() || this.path;
-    this.ctx = ctx;
+    hide(this, "ctx", ctx);
+    hide(this, "range", null);
   }
   // ── Derived ───────────────────────────────────────────────────────────────
   get provider() {
@@ -661,7 +674,7 @@ var BaseFile = class _BaseFile {
     f.range = composeRange(this.range, start, end);
     return f;
   }
-  /** A slice is read-only: changing it would change its whole file. */
+  /** A slice can only be read: anything else would reach its whole file. */
   assertWhole(method) {
     if (this.range)
       throw new BucketError(`${method}() needs a whole file, not a slice`, {
@@ -705,6 +718,7 @@ var BaseFile = class _BaseFile {
     return this;
   }
   async dispatch(content, options) {
+    const { signal } = options;
     const bytes = asBytes(content);
     if (bytes) await writeChunked(this.target(options), bytes);
     else if (content instanceof Blob)
@@ -722,13 +736,17 @@ var BaseFile = class _BaseFile {
         });
       const type = this.meta(options, content).type ?? void 0;
       const body = content.body ?? new Blob([]).stream();
-      await body.pipeTo(this.writable({ ...options, type }));
+      await body.pipeTo(this.writable({ ...options, type }), { signal });
     } else if (typeof content?.info === "function")
-      await content.stream().pipeTo(this.writable(options));
+      await content.stream().pipeTo(this.writable(options), { signal });
     else if (typeof content?.pipeTo === "function")
-      await content.pipeTo(this.writable(options));
+      await content.pipeTo(this.writable(options), {
+        signal
+      });
     else if (stream && content instanceof stream.Readable)
-      await stream.Readable.toWeb(content).pipeTo(this.writable(options));
+      await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
+        signal
+      });
     else
       throw new BucketError(
         "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
@@ -802,14 +820,20 @@ var BaseFile = class _BaseFile {
   }
   writable(options = {}) {
     this.assertWhole("writable");
-    return chunkedWritable(this.target(options));
+    return chunkedWritable(this.target(options), options.signal);
   }
   nodeWritable(options) {
     return this.#node().Writable.fromWeb(
       this.writable(options)
     );
   }
+  /** Checks a request to sign a URL, even where nothing can be signed. */
+  expires(method, opts) {
+    this.assertWhole(method);
+    return expiresIn(opts);
+  }
   async publicUrl() {
+    this.assertWhole("publicUrl");
     return this.ctx.publicUrl ? publicUrlFrom(this.ctx.publicUrl, this.path) : this.canonicalUrl();
   }
 };
@@ -826,9 +850,8 @@ function wholeBody(put) {
   };
 }
 var BaseBucket = class {
-  ctx;
   constructor(ctx) {
-    this.ctx = ctx;
+    hide(this, "ctx", ctx);
   }
   // ── Derived ───────────────────────────────────────────────────────────────
   get PREFIX() {
@@ -942,23 +965,35 @@ function assertNotOsPath(root, path2) {
 }
 
 // src/fs/File.ts
-function fsError(err) {
+var CODES = {
+  ENOENT: "NOT_FOUND",
+  EACCES: "FORBIDDEN",
+  EPERM: "FORBIDDEN"
+};
+var MISPLACED = ["EISDIR", "ENOTDIR", "EEXIST", "ENOTEMPTY"];
+function fsError(err, writing = false) {
   if (err instanceof BucketError) throw err;
-  const code = err.code;
+  const code = err.code ?? "";
+  const misplaced = writing ? "CONFLICT" : "NOT_FOUND";
   throw new BucketError(err.message, {
     provider: "FILESYSTEM",
-    code: code === "ENOENT" || code === "EISDIR" ? "NOT_FOUND" : code === "EACCES" || code === "EPERM" ? "FORBIDDEN" : "UNKNOWN",
+    code: MISPLACED.includes(code) ? misplaced : CODES[code] ?? "UNKNOWN",
     cause: err
   });
 }
+var writeError = (err) => fsError(err, true);
+var TMP_FILE = /(^|\/)\.bucket-[0-9A-Za-z]{21}\.tmp$/;
 var FSFile = class _FSFile extends BaseFile {
   // The OS location is private; derive it externally with join(root, file.path).
   get #abs() {
     return path.join(this.ctx.root, this.path);
   }
-  // A sibling to write into before renaming; listings skip this suffix.
+  // Next to the file, since a rename is only atomic within one disk.
   #tmp() {
-    return `${this.#abs}.tmp-${Math.random().toString(36).slice(2)}`;
+    return path.join(
+      path.dirname(this.#abs),
+      `.bucket-${nanoid()}.tmp`
+    );
   }
   // Wraps the bytes as a Response so the shared readers work unchanged; the
   // content type comes from the extension, as there is no metadata store.
@@ -1017,16 +1052,20 @@ var FSFile = class _FSFile extends BaseFile {
   }
   // The filesystem has no metadata store, so every write option but the
   // bytes is dropped. Renamed into place, so a failed write keeps the old file.
+  async #mkdir() {
+    const dir = path.dirname(this.#abs);
+    await fsp.mkdir(dir, { recursive: true }).catch(writeError);
+  }
   async put(data, options) {
     const tmp = this.#tmp();
-    await fsp.mkdir(path.dirname(tmp), { recursive: true });
     try {
+      await this.#mkdir();
       await fsp.writeFile(tmp, data, { signal: options.signal });
       await fsp.rename(tmp, this.#abs);
     } catch (err) {
       await fsp.unlink(tmp).catch(() => {
       });
-      throw err;
+      return writeError(err);
     }
   }
   target(options) {
@@ -1039,7 +1078,7 @@ var FSFile = class _FSFile extends BaseFile {
   }
   async copy(key) {
     const dst = this.at(key);
-    await fsp.mkdir(path.dirname(dst.#abs), { recursive: true });
+    await dst.#mkdir();
     await fsp.copyFile(this.#abs, dst.#abs).catch(fsError);
   }
   same(other) {
@@ -1056,29 +1095,31 @@ var FSFile = class _FSFile extends BaseFile {
     } else if (!(dest instanceof _FSFile)) return super.moveTo(dest, opts);
     const dst = dest;
     dst.assertWhole("moveTo");
-    await fsp.mkdir(path.dirname(dst.#abs), { recursive: true });
+    await dst.#mkdir();
     try {
       await fsp.rename(this.#abs, dst.#abs);
     } catch (err) {
       if (err.code === "EXDEV")
         return super.moveTo(dst, opts);
-      return fsError(err);
+      return writeError(err);
     }
     return dst;
   }
   async delete() {
     await fsp.unlink(this.#abs).catch((err) => {
-      if (err.code !== "ENOENT") fsError(err);
+      if (err.code !== "ENOENT" && err.code !== "ENOTDIR") fsError(err);
     });
   }
   // Nothing canonical: the library does not serve the files.
   async canonicalUrl() {
     return null;
   }
-  async signedUrl(_opts) {
+  async signedUrl(opts) {
+    this.expires("signedUrl", opts);
     return null;
   }
-  async uploadUrl(_opts) {
+  async uploadUrl(opts) {
+    this.expires("uploadUrl", opts);
     return null;
   }
   // Streams straight from disk instead of buffering the whole file.
@@ -1088,17 +1129,27 @@ var FSFile = class _FSFile extends BaseFile {
     );
   }
   nodeReadable(opts) {
-    const signal = opts?.signal;
-    if (!this.range) return fs.createReadStream(this.#abs, { signal });
-    if (isEmptyRange(this.range)) return stream.Readable.from([]);
-    const { start, end } = this.range;
-    return fs.createReadStream(this.#abs, {
-      start,
-      signal,
-      ...end !== void 0 ? { end: end - 1 } : {}
+    if (this.range && isEmptyRange(this.range))
+      return stream.Readable.from([]);
+    return stream.Readable.from(this.#chunks(), {
+      objectMode: false,
+      signal: opts?.signal
     });
   }
-  writable(_options) {
+  async *#chunks() {
+    const { start = 0, end } = this.range ?? {};
+    const source = fs.createReadStream(this.#abs, {
+      start,
+      ...end !== void 0 ? { end: end - 1 } : {}
+    });
+    try {
+      for await (const chunk of source) yield chunk;
+    } catch (err) {
+      if (source.errored === err) fsError(err);
+      throw err;
+    }
+  }
+  writable(options) {
     this.assertWhole("writable");
     const finalPath = this.#abs;
     const tmpPath = this.#tmp();
@@ -1110,14 +1161,13 @@ var FSFile = class _FSFile extends BaseFile {
       });
     };
     const rethrow2 = async (err) => {
+      const cause = failed ?? err;
       await discard();
-      throw failed ?? err;
+      return writeError(cause);
     };
     return new WritableStream({
-      async start() {
-        await fsp.mkdir(path.dirname(finalPath), {
-          recursive: true
-        });
+      start: async () => {
+        await this.#mkdir();
         const stream2 = fs.createWriteStream(tmpPath);
         await new Promise((resolve, reject) => {
           stream2.once("open", () => {
@@ -1125,7 +1175,7 @@ var FSFile = class _FSFile extends BaseFile {
             resolve();
           });
           stream2.once("error", reject);
-        });
+        }).catch(writeError);
         stream2.on("error", (err) => failed ??= err);
         writer = stream2;
       },
@@ -1133,6 +1183,7 @@ var FSFile = class _FSFile extends BaseFile {
         if (failed) return rethrow2(failed);
         let data;
         try {
+          throwIfAborted(options?.signal);
           data = chunkBytes(chunk);
         } catch (err) {
           return rethrow2(err);
@@ -1155,11 +1206,12 @@ var FSFile = class _FSFile extends BaseFile {
               (err) => err ? reject(err) : resolve()
             );
           });
+          if (failed) throw failed;
+          throwIfAborted(options?.signal);
+          await fsp.rename(tmpPath, finalPath);
         } catch (err) {
           return rethrow2(err);
         }
-        if (failed) return rethrow2(failed);
-        await fsp.rename(tmpPath, finalPath);
       },
       abort: discard
     });
@@ -1208,14 +1260,15 @@ var FileSystemBucket = class extends BaseBucket {
         withFileTypes: true
       });
     } catch (err) {
-      if (err.code === "ENOENT") return;
-      throw err;
+      const { code } = err;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      return fsError(err);
     }
     yield raw.filter((d) => d.isFile()).map((d) => {
       const dir = d.parentPath ?? d.path;
       const rel = path.relative(this.path, path.join(dir, d.name)).split(path.sep).join("/");
       return this.PREFIX ? `${this.PREFIX}/${rel}` : rel;
-    }).filter((key) => !/\.tmp-[a-z0-9]+$/.test(key) && s.test(key)).sort((a, b) => a.localeCompare(b)).map((key) => this.make(key));
+    }).filter((key) => !TMP_FILE.test(key) && s.test(key)).sort((a, b) => a.localeCompare(b)).map((key) => this.make(key));
   }
 };
 function FileSystem(path2, config = {}) {
@@ -1438,14 +1491,14 @@ async function presignS3(url, method, auth, expiresSeconds) {
 
 // src/lib/multipartS3.ts
 var S3_PART_SIZE = 8 * 1024 * 1024;
-function request(o, method, query, body, headers = {}, signal = o.signal) {
+function request(o, method, query, body, headers = {}) {
   const url = new URL(o.url);
   for (const [key, value] of Object.entries(query))
     url.searchParams.set(key, value);
   return o.http.send(method, url.toString(), {
     body,
     headers,
-    signal,
+    signal: o.signal,
     what: "multipart"
   });
 }
@@ -1492,7 +1545,7 @@ function multipartS3(o) {
         );
     },
     async abort(uploadId) {
-      await request(o, "DELETE", { uploadId }, void 0, {}, void 0);
+      await request({ ...o, signal: void 0 }, "DELETE", { uploadId });
     }
   };
 }
@@ -1520,14 +1573,23 @@ var TokenCache = class {
   #resolve;
   #value = null;
   #expiry = 0;
+  #pending = null;
   /** `resolve` returns the credential and the epoch millis it expires at. */
   constructor(resolve) {
     this.#resolve = resolve;
   }
   async get() {
     if (this.#value !== null && Date.now() < this.#expiry) return this.#value;
-    [this.#value, this.#expiry] = await this.#resolve();
-    return this.#value;
+    this.#pending ??= this.#refresh().finally(() => {
+      this.#pending = null;
+    });
+    return this.#pending;
+  }
+  async #refresh() {
+    const [value, expiry] = await this.#resolve();
+    this.#value = value;
+    this.#expiry = expiry;
+    return value;
   }
 };
 
@@ -1730,20 +1792,15 @@ var S3LikeFile = class extends BaseFile {
   async canonicalUrl() {
     return this.ctx.config.canonicalPublic ? publicUrlFrom(this.ctx.url, this.path) : null;
   }
-  async #presign(method, opts) {
+  async #presign(method, expires) {
     const auth = await this.ctx.auth.get();
-    return presignS3(
-      makeUrl(this.ctx, this.path),
-      method,
-      auth,
-      expiresIn(opts)
-    );
+    return presignS3(makeUrl(this.ctx, this.path), method, auth, expires);
   }
-  signedUrl(opts) {
-    return this.#presign("GET", opts);
+  async signedUrl(opts) {
+    return this.#presign("GET", this.expires("signedUrl", opts));
   }
-  uploadUrl(opts) {
-    return this.#presign("PUT", opts);
+  async uploadUrl(opts) {
+    return this.#presign("PUT", this.expires("uploadUrl", opts));
   }
 };
 
@@ -2131,7 +2188,7 @@ Content-Type: ${type ?? "application/octet-stream"}\r
   async canonicalUrl() {
     return publicUrlFrom(`${this.ctx.url}/${this.ctx.bucket}`, this.path);
   }
-  async #presign(method, opts) {
+  async #presign(method, expires) {
     const auth = await this.ctx.auth;
     if (!auth) return null;
     return presignGCS({
@@ -2140,14 +2197,14 @@ Content-Type: ${type ?? "application/octet-stream"}\r
       path: this.path,
       auth,
       method,
-      expires: expiresIn(opts)
+      expires
     });
   }
-  signedUrl(opts) {
-    return this.#presign("GET", opts);
+  async signedUrl(opts) {
+    return this.#presign("GET", this.expires("signedUrl", opts));
   }
-  uploadUrl(opts) {
-    return this.#presign("PUT", opts);
+  async uploadUrl(opts) {
+    return this.#presign("PUT", this.expires("uploadUrl", opts));
   }
 };
 
@@ -2496,7 +2553,7 @@ var AzureFile = class extends BaseFile {
   async canonicalUrl() {
     return this.#blobUrl();
   }
-  async #presign(perm, opts) {
+  async #presign(perm, expires) {
     const auth = this.ctx.auth;
     if (auth.type === "managed-identity") return null;
     return presignAzure({
@@ -2506,14 +2563,14 @@ var AzureFile = class extends BaseFile {
       path: this.path,
       key: auth.key,
       permission: perm,
-      expires: expiresIn(opts)
+      expires
     });
   }
-  signedUrl(opts) {
-    return this.#presign("r", opts);
+  async signedUrl(opts) {
+    return this.#presign("r", this.expires("signedUrl", opts));
   }
-  uploadUrl(opts) {
-    return this.#presign("w", opts);
+  async uploadUrl(opts) {
+    return this.#presign("w", this.expires("uploadUrl", opts));
   }
 };
 
@@ -2590,7 +2647,7 @@ async function fetchIdentityToken() {
   );
   if (!res.ok)
     throw new BucketError("Azure Managed Identity token fetch failed", {
-      provider: "Azure",
+      provider: "AZURE",
       status: res.status,
       code: "UNAUTHORIZED"
     });
@@ -2604,7 +2661,7 @@ function azureContext(config) {
   const auth = key ? { type: "shared-key", key } : { type: "managed-identity", getToken: () => token.get() };
   const host = config.url || `https://${account}.blob.core.windows.net`;
   return {
-    provider: "Azure",
+    provider: "AZURE",
     prefix: "",
     publicUrl,
     account,
@@ -2612,7 +2669,7 @@ function azureContext(config) {
     url: host,
     auth,
     http: new Http({
-      provider: "Azure",
+      provider: "AZURE",
       authorize: async (req) => {
         const u = new URL(req.url);
         const params = Object.fromEntries(u.searchParams);
@@ -2984,17 +3041,19 @@ var B2File = class extends BaseFile {
     return publicUrlFrom(`${auth.base}file/${auth.bucketName}`, this.path);
   }
   async signedUrl(opts) {
+    const expires = this.expires("signedUrl", opts);
     const auth = await this.ctx.session.get();
     const res = await this.#api("b2_get_download_authorization", {
       bucketId: auth.bucketId,
       fileNamePrefix: this.path,
-      validDurationInSeconds: Math.ceil(expiresIn(opts))
+      validDurationInSeconds: expires
     });
     const { authorizationToken } = await res.json();
     return `${await this.#downloadUrl()}?Authorization=${encodeURIComponent(authorizationToken)}`;
   }
   // B2 uploads need auth headers, so a standalone upload URL cannot exist.
-  async uploadUrl(_opts) {
+  async uploadUrl(opts) {
+    this.expires("uploadUrl", opts);
     return null;
   }
 };
@@ -3138,10 +3197,12 @@ var MemoryFile = class extends BaseFile {
     return null;
   }
   // Nothing to sign: there is no endpoint behind an in-memory bucket.
-  async signedUrl(_opts) {
+  async signedUrl(opts) {
+    this.expires("signedUrl", opts);
     return null;
   }
-  async uploadUrl(_opts) {
+  async uploadUrl(opts) {
+    this.expires("uploadUrl", opts);
     return null;
   }
 };

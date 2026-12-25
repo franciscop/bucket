@@ -9,7 +9,7 @@ import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
 import { rangeHeader, rangeSize } from "../lib/range.ts";
 import { metaHeaders } from "../lib/writeMeta.ts";
-import { BaseFile, expiresIn, type FileContext } from "../lib/base.ts";
+import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
@@ -185,7 +185,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     return this.#blobUrl();
   }
 
-  async #presign(perm: "r" | "w", opts: { expires: number | string }) {
+  async #presign(perm: "r" | "w", expires: number) {
     const auth = this.ctx.auth;
     if (auth.type === "managed-identity") return null;
     return presignAzure({
@@ -195,15 +195,15 @@ export class AzureFile extends BaseFile<AzureContext> {
       path: this.path,
       key: auth.key,
       permission: perm,
-      expires: expiresIn(opts),
+      expires,
     });
   }
 
-  signedUrl(opts: { expires: number | string }) {
-    return this.#presign("r", opts);
+  async signedUrl(opts: { expires: number | string }) {
+    return this.#presign("r", this.expires("signedUrl", opts));
   }
 
-  uploadUrl(opts: { expires: number | string }) {
-    return this.#presign("w", opts);
+  async uploadUrl(opts: { expires: number | string }) {
+    return this.#presign("w", this.expires("uploadUrl", opts));
   }
 }

@@ -1,7 +1,7 @@
 # PROJECT (project-specific; put new rules and their ! negations here)
 *.js
 !/index.js
-fs/
+fs-tests/
 test/scratch/
 
 # LOCKFILES (libraries don't commit them)

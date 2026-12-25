@@ -7,7 +7,7 @@ import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
 import { metaExtras } from "../lib/meta.ts";
 import { rangeHeader, rangeSize } from "../lib/range.ts";
-import { BaseFile, expiresIn, type FileContext } from "../lib/base.ts";
+import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
@@ -201,7 +201,7 @@ export class GCSFile extends BaseFile<GCSContext> {
     return publicUrlFrom(`${this.ctx.url}/${this.ctx.bucket}`, this.path);
   }
 
-  async #presign(method: "GET" | "PUT", opts: { expires: number | string }) {
+  async #presign(method: "GET" | "PUT", expires: number) {
     const auth = await this.ctx.auth;
     if (!auth) return null;
     return presignGCS({
@@ -210,15 +210,15 @@ export class GCSFile extends BaseFile<GCSContext> {
       path: this.path,
       auth,
       method,
-      expires: expiresIn(opts),
+      expires,
     });
   }
 
-  signedUrl(opts: { expires: number | string }) {
-    return this.#presign("GET", opts);
+  async signedUrl(opts: { expires: number | string }) {
+    return this.#presign("GET", this.expires("signedUrl", opts));
   }
 
-  uploadUrl(opts: { expires: number | string }) {
-    return this.#presign("PUT", opts);
+  async uploadUrl(opts: { expires: number | string }) {
+    return this.#presign("PUT", this.expires("uploadUrl", opts));
   }
 }

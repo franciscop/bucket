@@ -13,6 +13,7 @@ import S3 from "../src/s3/index.ts";
 import R2 from "../src/r2/index.ts";
 import GCS from "../src/gcs/index.ts";
 import Azure from "../src/azure/index.ts";
+import { makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
 
 const dirs: string[] = [];
 const freshBucket = () => {
@@ -357,4 +358,36 @@ describe("every provider honours a signal", () => {
       }
     }
   });
+});
+
+describe("aborting a large streamed upload", () => {
+  restoreFetch();
+
+  const remotes = {
+    S3: () => S3("b", { id: "x", secret: "y" }),
+    R2: () => R2("b", { id: "x", secret: "y", account: "a", url: "" }),
+  };
+  for (const [name, make] of Object.entries(remotes))
+    it(`cancels it on ${name}, so no parts are left behind`, async () => {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const calls: string[] = [];
+      mockFetch(async (url, init) => {
+        const query = [...new URL(url).searchParams.keys()];
+        calls.push(`${init?.method} ${query.join()}`);
+        if (query.includes("partNumber")) controller.abort();
+        if (init?.signal?.aborted) throw init.signal.reason;
+        return makeResponse("<R><UploadId>id</UploadId></R>");
+      });
+      const body = new Blob([new Uint8Array(20 << 20)]).stream();
+      const err = await caught(() =>
+        make().file("big.bin").write(body, { signal }),
+      );
+      expect(err.code).toBe("ABORTED");
+      expect(calls).toEqual([
+        "POST uploads",
+        "PUT partNumber,uploadId",
+        "DELETE uploadId",
+      ]);
+    });
 });

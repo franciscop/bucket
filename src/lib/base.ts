@@ -45,12 +45,20 @@ export interface FileContext {
   publicUrl: string;
 }
 
+/** Sets a property that JSON and loggers skip: the context has credentials. */
+const hide = (target: object, key: string, value: unknown): void => {
+  Object.defineProperty(target, key, { value, writable: true });
+};
+
 /** Seconds from an `expires` option, defaulting to an hour. */
 export const expiresIn = (opts: { expires: number | string }): number => {
-  const seconds = parse(opts.expires ?? 3600);
+  const expires = opts?.expires ?? 3600;
+  const seconds = parse(expires);
   // The providers only take whole seconds.
-  if (seconds !== null && seconds > 0) return Math.ceil(seconds);
-  throw new BucketError(`Invalid expires: ${JSON.stringify(opts.expires)}`, {
+  if (seconds !== null && seconds > 0 && seconds < Infinity)
+    return Math.ceil(seconds);
+  const got = typeof expires === "string" ? `"${expires}"` : expires;
+  throw new BucketError(`Invalid expires: ${got}`, {
     code: "INVALID_CONFIG",
   });
 };
@@ -60,13 +68,14 @@ export abstract class BaseFile<
 > implements BucketFile {
   name: string;
   path: string;
-  protected readonly ctx: Ctx;
-  protected range: ByteRange | null = null;
+  declare protected readonly ctx: Ctx;
+  declare protected range: ByteRange | null;
 
   constructor(path: string, ctx: Ctx) {
     this.path = path.startsWith("/") ? path.slice(1) : path;
     this.name = this.path.split("/").pop() || this.path;
-    this.ctx = ctx;
+    hide(this, "ctx", ctx);
+    hide(this, "range", null);
   }
 
   // ── What a provider implements ──────────────────────────────────────────
@@ -129,7 +138,7 @@ export abstract class BaseFile<
     return f;
   }
 
-  /** A slice is read-only: changing it would change its whole file. */
+  /** A slice can only be read: anything else would reach its whole file. */
   protected assertWhole(method: string): void {
     if (this.range)
       throw new BucketError(`${method}() needs a whole file, not a slice`, {
@@ -191,6 +200,7 @@ export abstract class BaseFile<
     content: WriteContent,
     options: WriteOptions,
   ): Promise<void> {
+    const { signal } = options;
     const bytes = asBytes(content);
     if (bytes) await writeChunked(this.target(options), bytes);
     else if (content instanceof Blob)
@@ -209,15 +219,21 @@ export abstract class BaseFile<
         });
       const type = this.meta(options, content).type ?? undefined;
       const body = content.body ?? new Blob([]).stream();
-      await body.pipeTo(this.writable({ ...options, type }));
+      await body.pipeTo(this.writable({ ...options, type }), { signal });
     }
     // A BucketFile from this or any other provider: stream it across
     else if (typeof (content as BucketFile)?.info === "function")
-      await (content as BucketFile).stream().pipeTo(this.writable(options));
+      await (content as BucketFile)
+        .stream()
+        .pipeTo(this.writable(options), { signal });
     else if (typeof (content as ReadableStream)?.pipeTo === "function")
-      await (content as ReadableStream).pipeTo(this.writable(options));
+      await (content as ReadableStream).pipeTo(this.writable(options), {
+        signal,
+      });
     else if (stream && content instanceof stream.Readable)
-      await stream.Readable.toWeb(content).pipeTo(this.writable(options));
+      await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
+        signal,
+      });
     else
       throw new BucketError(
         "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
@@ -317,7 +333,7 @@ export abstract class BaseFile<
 
   writable(options: WriteOptions = {}): WritableStream {
     this.assertWhole("writable");
-    return chunkedWritable(this.target(options));
+    return chunkedWritable(this.target(options), options.signal);
   }
 
   nodeWritable(options?: WriteOptions): NodeJS.WritableStream {
@@ -326,7 +342,14 @@ export abstract class BaseFile<
     );
   }
 
+  /** Checks a request to sign a URL, even where nothing can be signed. */
+  protected expires(method: string, opts: { expires: number | string }) {
+    this.assertWhole(method);
+    return expiresIn(opts);
+  }
+
   async publicUrl(): Promise<string | null> {
+    this.assertWhole("publicUrl");
     return this.ctx.publicUrl
       ? publicUrlFrom(this.ctx.publicUrl, this.path)
       : this.canonicalUrl();
@@ -352,10 +375,10 @@ export abstract class BaseBucket<
   F extends BaseFile<Ctx>,
 > implements Bucket {
   abstract readonly type: string;
-  protected readonly ctx: Ctx;
+  declare protected readonly ctx: Ctx;
 
   constructor(ctx: Ctx) {
-    this.ctx = ctx;
+    hide(this, "ctx", ctx);
   }
 
   // ── What a provider implements ──────────────────────────────────────────

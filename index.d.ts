@@ -89,7 +89,7 @@ export interface BucketFile {
 	 * `end` is exclusive and defaults to the end of the file. Every read method
 	 * (`text`, `bytes`, `arrayBuffer`, `blob`, `stream`, ...) honours the range,
 	 * and `info().size` reports the clamped slice length. Ranges compose.
-	 * Methods that change the file throw on a slice.
+	 * Methods that change the file or give a URL to it throw on a slice.
 	 */
 	slice(start: number, end?: number): BucketFile;
 	/** Returns a web `ReadableStream` of the file content. Both readers are
@@ -271,7 +271,7 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	/** The write options, resolved into the shape every provider maps from. */
 	protected meta(options: WriteOptions, content?: Blob | Response): WriteMeta;
 	slice(start: number, end?: number): this;
-	/** A slice is read-only: changing it would change its whole file. */
+	/** A slice can only be read: anything else would reach its whole file. */
 	protected assertWhole(method: string): void;
 	protected get(opts?: ReadOptions): Promise<Response>;
 	exists(opts?: ReadOptions): Promise<boolean>;
@@ -291,6 +291,10 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext> implement
 	nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream;
 	writable(options?: WriteOptions): WritableStream;
 	nodeWritable(options?: WriteOptions): NodeJS.WritableStream;
+	/** Checks a request to sign a URL, even where nothing can be signed. */
+	protected expires(method: string, opts: {
+		expires: number | string;
+	}): number;
 	publicUrl(): Promise<string | null>;
 }
 declare abstract class BaseBucket<Ctx extends FileContext, F extends BaseFile<Ctx>> implements Bucket {
@@ -335,15 +339,15 @@ declare class FSFile extends BaseFile<FSContext> {
 	moveTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
 	protected delete(): Promise<void>;
 	protected canonicalUrl(): Promise<null>;
-	signedUrl(_opts: {
+	signedUrl(opts: {
 		expires: number | string;
 	}): Promise<null>;
-	uploadUrl(_opts: {
+	uploadUrl(opts: {
 		expires: number | string;
 	}): Promise<null>;
 	stream(opts?: ReadOptions): ReadableStream;
 	nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream;
-	writable(_options?: WriteOptions): WritableStream;
+	writable(options?: WriteOptions): WritableStream;
 }
 interface FSConfig {
 	/** Public origin the directory is served from, e.g. a static mount like
@@ -358,7 +362,7 @@ declare class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
 	file(name: string): FSFile;
 	folder(path: string): this;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
-	protected pages(filter?: RegExp): AsyncGenerator<FSFile[], void, unknown>;
+	protected pages(filter?: RegExp): AsyncGenerator<FSFile[], undefined, unknown>;
 }
 /**
  * Create a local filesystem bucket handle.
@@ -732,7 +736,7 @@ declare class B2File extends BaseFile<B2Context> {
 	signedUrl(opts: {
 		expires: number | string;
 	}): Promise<string>;
-	uploadUrl(_opts: {
+	uploadUrl(opts: {
 		expires: number | string;
 	}): Promise<null>;
 }
@@ -787,10 +791,10 @@ declare class MemoryFile extends BaseFile<MemoryContext> {
 	protected same(other: this): boolean;
 	protected delete(): Promise<void>;
 	protected canonicalUrl(): Promise<null>;
-	signedUrl(_opts: {
+	signedUrl(opts: {
 		expires: number | string;
 	}): Promise<null>;
-	uploadUrl(_opts: {
+	uploadUrl(opts: {
 		expires: number | string;
 	}): Promise<null>;
 }

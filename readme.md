@@ -551,7 +551,7 @@ It works like [`Blob.slice()`](https://developer.mozilla.org/docs/Web/API/Blob/s
 const head = await bucket.file("big.csv").slice(0, 1024).bytes();
 ```
 
-Methods that change the file (`.write()`, `.writable()`, `.nodeWritable()`, `.moveTo()`, `.rename()` and `.remove()`) throw a `BucketError` with code `"INVALID_CONTENT"` on a slice. To save a slice as a new file, use `.copyTo()`:
+Methods that change the file (`.write()`, `.writable()`, `.nodeWritable()`, `.moveTo()`, `.rename()` and `.remove()`) throw a `BucketError` with code `"INVALID_CONTENT"` on a slice. So do `.signedUrl()`, `.uploadUrl()` and `.publicUrl()`, since a URL always gives access to the whole file. To save a slice as a new file, use `.copyTo()`:
 
 ```js
 await bucket.file("big.csv").slice(0, 1024).copyTo("preview.csv");
@@ -843,7 +843,7 @@ await file.signedUrl({ expires: 3600 }); // seconds
 await file.signedUrl({ expires: "15min" }); // or a duration string
 ```
 
-An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`.
+An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`.
 
 The URL is cryptographically signed with your credentials and grants anyone holding it read access until it expires, so a private object can be shared without opening the bucket. Returns `null` when the credentials cannot sign: on GCS without a [service-account private key](#google-cloud-storage), on Azure when authenticating with managed identity instead of an account key, and always on the filesystem and in-memory providers, which have nothing to sign for.
 
@@ -919,7 +919,7 @@ Paths are bucket-relative, exactly like the remote providers: a leading `/` mean
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
-Writes go to a temporary `.tmp-` sibling and are renamed into place on completion, so a file is never observable half-written; `list()` skips these temp entries.
+Writes go to a hidden `.bucket-<id>.tmp` file in the same folder, which is renamed into place on completion, so a file is never observable half-written. `list()` skips these files, which are only left behind if the process dies during a write.
 
 ### Memory
 
@@ -1560,7 +1560,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-reada
 
 - `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it (e.g. `"S3"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you tried to change a slice.
+- `provider`: which backend produced it (e.g. `"S3"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
 Network errors and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS and Backblaze, removals on Backblaze, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3 and R2.

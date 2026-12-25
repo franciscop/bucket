@@ -8,7 +8,10 @@ export interface ByteRange {
   end?: number; // exclusive; undefined = to end of file
 }
 
-// Combine a parent range with a child slice(start, end?). Non-negative only.
+// Like Blob.slice(): NaN is 0 and fractions are dropped. Negatives are 0 too.
+const offset = (n: number): number => Math.max(0, Math.trunc(n) || 0);
+
+// Combine a parent range with a child slice(start, end?).
 export function composeRange(
   base: ByteRange | null,
   start: number,
@@ -16,15 +19,16 @@ export function composeRange(
 ): ByteRange {
   const baseStart = base?.start ?? 0;
   const baseEnd = base?.end;
-  const s = baseStart + Math.max(0, start);
+  const s = baseStart + offset(start);
   let e: number | undefined;
-  if (end === undefined) {
+  if (end === undefined || end === Infinity) {
     e = baseEnd;
   } else {
-    e = baseStart + Math.max(0, end);
+    e = baseStart + offset(end);
     if (baseEnd !== undefined) e = Math.min(e, baseEnd);
   }
-  if (e !== undefined && e < s) e = s; // never negative length
+  // Never a negative length, and nothing to read from Infinity
+  if (s === Infinity || (e !== undefined && e < s)) e = s;
   return e === undefined ? { start: s } : { start: s, end: e };
 }
 

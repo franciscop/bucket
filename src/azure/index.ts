@@ -126,7 +126,7 @@ async function fetchIdentityToken(): Promise<[string, number]> {
   );
   if (!res.ok)
     throw new BucketError("Azure Managed Identity token fetch failed", {
-      provider: "Azure",
+      provider: "AZURE",
       status: res.status,
       code: "UNAUTHORIZED",
     });
@@ -148,7 +148,7 @@ function azureContext(config: AzureResolved): AzureContext {
   // or sovereign cloud) overrides it and already includes the account path.
   const host = config.url || `https://${account}.blob.core.windows.net`;
   return {
-    provider: "Azure",
+    provider: "AZURE",
     prefix: "",
     publicUrl,
     account,
@@ -156,7 +156,7 @@ function azureContext(config: AzureResolved): AzureContext {
     url: host,
     auth,
     http: new Http({
-      provider: "Azure",
+      provider: "AZURE",
       authorize: async (req) => {
         const u = new URL(req.url);
         const params = Object.fromEntries(u.searchParams);

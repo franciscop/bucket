@@ -29,7 +29,6 @@ function request(
   query: Record<string, string>,
   body?: Uint8Array | string,
   headers: Record<string, string> = {},
-  signal: AbortSignal | undefined = o.signal,
 ): Promise<Response> {
   const url = new URL(o.url);
   for (const [key, value] of Object.entries(query))
@@ -37,7 +36,7 @@ function request(
   return o.http.send(method, url.toString(), {
     body,
     headers,
-    signal,
+    signal: o.signal,
     what: "multipart",
   });
 }
@@ -101,7 +100,7 @@ export default function multipartS3(
     async abort(uploadId) {
       // No signal: this is the cleanup for an already-aborted upload, so it
       // has to run or the parts stay open and billed.
-      await request(o, "DELETE", { uploadId }, undefined, {}, undefined);
+      await request({ ...o, signal: undefined }, "DELETE", { uploadId });
     },
   };
 }

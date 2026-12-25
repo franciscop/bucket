@@ -6,7 +6,7 @@ import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
 import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
-import { FSFile, type FSContext } from "./File.ts";
+import { FSFile, fsError, TMP_FILE, type FSContext } from "./File.ts";
 import { env } from "../lib/env.ts";
 
 const { FS_PUBLIC_URL: ENV_PUBLIC_URL } = env;
@@ -60,8 +60,10 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
         withFileTypes: true,
       });
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw err;
+      const { code } = err as NodeJS.ErrnoException;
+      // ENOTDIR: a folder whose path is a file, so nothing is under it
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      return fsError(err);
     }
     yield raw
       .filter((d) => d.isFile())
@@ -75,8 +77,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
           .join("/");
         return this.PREFIX ? `${this.PREFIX}/${rel}` : rel;
       })
-      // Skip in-progress streaming writes (temp siblings, renamed on close)
-      .filter((key) => !/\.tmp-[a-z0-9]+$/.test(key) && s.test(key))
+      .filter((key) => !TMP_FILE.test(key) && s.test(key))
       .sort((a, b) => a.localeCompare(b))
       .map((key) => this.make(key));
   }

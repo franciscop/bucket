@@ -6,7 +6,7 @@ import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http, SendOptions } from "../lib/http.ts";
 import { rangeHeader, rangeSize } from "../lib/range.ts";
 import { metaHeaders } from "../lib/writeMeta.ts";
-import { BaseFile, expiresIn, type FileContext } from "../lib/base.ts";
+import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 import type { B2Session } from "./session.ts";
@@ -249,11 +249,12 @@ export class B2File extends BaseFile<B2Context> {
   }
 
   async signedUrl(opts: { expires: number | string }): Promise<string> {
+    const expires = this.expires("signedUrl", opts);
     const auth = await this.ctx.session.get();
     const res = await this.#api("b2_get_download_authorization", {
       bucketId: auth.bucketId,
       fileNamePrefix: this.path,
-      validDurationInSeconds: Math.ceil(expiresIn(opts)),
+      validDurationInSeconds: expires,
     });
     const { authorizationToken } = (await res.json()) as {
       authorizationToken: string;
@@ -262,7 +263,8 @@ export class B2File extends BaseFile<B2Context> {
   }
 
   // B2 uploads need auth headers, so a standalone upload URL cannot exist.
-  async uploadUrl(_opts: { expires: number | string }): Promise<null> {
+  async uploadUrl(opts: { expires: number | string }): Promise<null> {
+    this.expires("uploadUrl", opts);
     return null;
   }
 }

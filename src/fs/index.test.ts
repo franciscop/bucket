@@ -11,8 +11,8 @@ import { describe, expect, it, spyOn } from "bun:test";
 
 import FileSystem from "./index.ts";
 
-const ROOT = resolve("./fs/test");
-const bucket = FileSystem("./fs/test/");
+const ROOT = resolve("./fs-tests");
+const bucket = FileSystem("./fs-tests/");
 
 const errorCode = (fn: () => unknown): string | undefined => {
   try {
@@ -84,7 +84,7 @@ describe("FileSystem bucket-relative paths", () => {
     expect(await file.text()).toBe("original"); // untouched by the failed write
     const fs = await import("node:fs/promises");
     const leftovers = (await fs.readdir(ROOT)).filter((e) =>
-      e.includes(".tmp-"),
+      e.startsWith(".bucket-"),
     );
     expect(leftovers).toEqual([]);
     await file.remove();
@@ -105,7 +105,9 @@ describe("FileSystem bucket-relative paths", () => {
       spy.mockRestore();
     }
     expect(await file.text()).toBe("original");
-    const leftovers = fs.readdirSync(ROOT).filter((e) => e.includes(".tmp-"));
+    const leftovers = fs
+      .readdirSync(ROOT)
+      .filter((e) => e.startsWith(".bucket-"));
     expect(leftovers).toEqual([]);
     await file.remove();
   });
@@ -129,7 +131,7 @@ describe("FileSystem bucket-relative paths", () => {
     expect(await file.text()).toBe("before"); // old content still visible
     // The in-progress temp sibling is invisible to listings too
     const listed = (await bucket.list()).map((f) => f.path);
-    expect(listed.some((p) => p.includes(".tmp-"))).toBe(false);
+    expect(listed.some((p) => p.includes(".bucket-"))).toBe(false);
     release();
     await done;
     expect(await file.text()).toBe("after-complete");
@@ -235,7 +237,7 @@ describe("FileSystem streaming writes", () => {
       expect(err?.message).toBe("disk full");
       expect(await file.exists()).toBe(false);
       const leftovers = (await fs.promises.readdir(ROOT)).filter((e) =>
-        e.startsWith("disk-full.bin.tmp-"),
+        e.startsWith(".bucket-"),
       );
       expect(leftovers).toEqual([]);
     } finally {

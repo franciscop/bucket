@@ -216,7 +216,7 @@ describe("Azure bucket.list()", () => {
       key: TEST_KEY,
     });
     mockFetch(() => Promise.resolve(makeResponse("AuthenticationFailed", 403)));
-    await expect(bucket.list()).rejects.toThrow("Azure list error: 403");
+    await expect(bucket.list()).rejects.toThrow("AZURE list error: 403");
   });
 });
 
@@ -298,7 +298,7 @@ describe("Azure file().write()", () => {
     });
     mockFetch(() => Promise.resolve(makeResponse(null, 403)));
     await expect(bucket.file("hello.txt").write("data")).rejects.toThrow(
-      "Azure PUT error: 403",
+      "AZURE PUT error: 403",
     );
   });
 });
@@ -421,7 +421,7 @@ describe("Azure file().text()", () => {
     });
     mockFetch(() => Promise.resolve(makeResponse("Not Found", 404)));
     await expect(bucket.file("missing.txt").text()).rejects.toThrow(
-      "Azure GET error: 404",
+      "AZURE GET error: 404",
     );
   });
 });

@@ -101,11 +101,13 @@ export class MemoryFile extends BaseFile<MemoryContext> {
   }
 
   // Nothing to sign: there is no endpoint behind an in-memory bucket.
-  async signedUrl(_opts: { expires: number | string }): Promise<null> {
+  async signedUrl(opts: { expires: number | string }): Promise<null> {
+    this.expires("signedUrl", opts);
     return null;
   }
 
-  async uploadUrl(_opts: { expires: number | string }): Promise<null> {
+  async uploadUrl(opts: { expires: number | string }): Promise<null> {
+    this.expires("uploadUrl", opts);
     return null;
   }
 }

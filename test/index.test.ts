@@ -424,6 +424,14 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await bucket.file(name).text()).toBe(CONTENT);
       });
 
+      it("takes NaN as 0 and drops fractions, like Blob.slice()", async () => {
+        const file = bucket.file(name);
+        expect(await file.slice(NaN).text()).toBe(CONTENT);
+        expect(await file.slice(1.5, 3.9).text()).toBe("12");
+        expect(await file.slice(7, Infinity).text()).toBe("789");
+        expect(await file.slice(Infinity).text()).toBe("");
+      });
+
       it("composes: slice of a slice", async () => {
         expect(await bucket.file(name).slice(2, 8).slice(1, 3).text()).toBe(
           "34",
@@ -487,6 +495,46 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         await writer.write("hi");
         await writer.close();
         expect(await file.text()).toBe("hi");
+      });
+
+      it("stops a stream write when aborted, keeping the file", async () => {
+        const file = await bucket.file(testFile()).write("before");
+        let cancelled = false;
+        // Never ends, so only the abort can finish it
+        const endless = () =>
+          new ReadableStream({
+            async pull(controller) {
+              await new Promise((r) => setTimeout(r, 1));
+              controller.enqueue(new Uint8Array(10));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          });
+        const stalled = () =>
+          new ReadableStream({ pull: () => new Promise(() => {}) });
+        for (const source of [endless(), stalled()])
+          await expect(
+            file.write(source, { signal: AbortSignal.timeout(20) }),
+          ).rejects.toMatchObject({ code: "ABORTED", name: "TimeoutError" });
+        expect(cancelled).toBe(true);
+        expect(await file.text()).toBe("before");
+      });
+
+      it("stops a writable() when aborted, keeping the file", async () => {
+        const file = await bucket.file(testFile()).write("before");
+        for (const step of ["write", "close"] as const) {
+          const controller = new AbortController();
+          const { signal } = controller;
+          const writer = file.writable({ signal }).getWriter();
+          writer.closed.catch(() => {});
+          await writer.write("after");
+          controller.abort();
+          await expect(writer[step]("x")).rejects.toMatchObject({
+            code: "ABORTED",
+          });
+        }
+        expect(await file.text()).toBe("before");
       });
 
       it("rejects anything else in a stream, keeping the file", async () => {

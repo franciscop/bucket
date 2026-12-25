@@ -61,9 +61,9 @@ A stream of strings works on `FS` but throws a `RangeError` everywhere else. Chu
 
 ## No signature changes, but more work
 
-### 10. Raw errors instead of `BucketError`
+### 10. Raw errors instead of `BucketError` (`FS` fixed)
 
-Connection failures throw `TypeError`, aborts while reading a body throw `DOMException`, and some `FS` failures throw `EEXIST` or `ENOENT` errors.
+Connection failures throw `TypeError`, and aborts while reading a body throw `DOMException`.
 
 **Fix:** wrap them all, keeping the original in `cause`. Streams need care, since they fail after the call returns.
 
@@ -105,11 +105,11 @@ A string destination keeps the type, cache headers and metadata, but a `BucketFi
 
 **Proposal:** always preserve them, at the cost of an extra `info()` request per streamed copy.
 
-### 17. Azure has two labels
+### 17. Azure has two labels (fixed)
 
 `bucket.type` is `"AZURE"` but `err.provider` is `"Azure"`.
 
-**Proposal:** `"AZURE"` in both.
+**Fix:** `"AZURE"` in both.
 
 ### 18. Constructors accept unusable config
 

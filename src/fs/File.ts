@@ -1,5 +1,6 @@
 import { getContentType } from "../lib/contentType.ts";
-import BucketError from "../lib/BucketError.ts";
+import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
+import nanoid from "../lib/nanoid.ts";
 import { destKey } from "../lib/prefix.ts";
 import { throwIfAborted, withAbort, type ReadOptions } from "../lib/abort.ts";
 import { chunkBytes } from "../lib/bytes.ts";
@@ -11,21 +12,30 @@ import type { BucketFile, FileInfo, WriteOptions } from "../lib/types.ts";
 
 // Map a Node filesystem error to a BucketError so `.code` is uniform with the
 // remote providers (ENOENT → NOT_FOUND, permission → FORBIDDEN). A folder is
-// not a file, so reading one is NOT_FOUND too.
-export function fsError(err: unknown): never {
+// not a file, nor has a file others under it, so reading either is NOT_FOUND
+// and writing over either is a CONFLICT.
+const CODES: Record<string, BucketErrorCode> = {
+  ENOENT: "NOT_FOUND",
+  EACCES: "FORBIDDEN",
+  EPERM: "FORBIDDEN",
+};
+const MISPLACED = ["EISDIR", "ENOTDIR", "EEXIST", "ENOTEMPTY"];
+
+export function fsError(err: unknown, writing = false): never {
   if (err instanceof BucketError) throw err;
-  const code = (err as NodeJS.ErrnoException).code;
+  const code = (err as NodeJS.ErrnoException).code ?? "";
+  const misplaced = writing ? "CONFLICT" : "NOT_FOUND";
   throw new BucketError((err as Error).message, {
     provider: "FILESYSTEM",
-    code:
-      code === "ENOENT" || code === "EISDIR"
-        ? "NOT_FOUND"
-        : code === "EACCES" || code === "EPERM"
-          ? "FORBIDDEN"
-          : "UNKNOWN",
+    code: MISPLACED.includes(code) ? misplaced : (CODES[code] ?? "UNKNOWN"),
     cause: err,
   });
 }
+
+const writeError = (err: unknown): never => fsError(err, true);
+
+/** Files being written, which listings skip. */
+export const TMP_FILE = /(^|\/)\.bucket-[0-9A-Za-z]{21}\.tmp$/;
 
 export interface FSContext extends FileContext {
   root: string;
@@ -37,9 +47,12 @@ export class FSFile extends BaseFile<FSContext> {
     return node.path.join(this.ctx.root, this.path);
   }
 
-  // A sibling to write into before renaming; listings skip this suffix.
+  // Next to the file, since a rename is only atomic within one disk.
   #tmp(): string {
-    return `${this.#abs}.tmp-${Math.random().toString(36).slice(2)}`;
+    return node.path.join(
+      node.path.dirname(this.#abs),
+      `.bucket-${nanoid()}.tmp`,
+    );
   }
 
   // Wraps the bytes as a Response so the shared readers work unchanged; the
@@ -103,15 +116,20 @@ export class FSFile extends BaseFile<FSContext> {
 
   // The filesystem has no metadata store, so every write option but the
   // bytes is dropped. Renamed into place, so a failed write keeps the old file.
+  async #mkdir(): Promise<void> {
+    const dir = node.path.dirname(this.#abs);
+    await node.fsp.mkdir(dir, { recursive: true }).catch(writeError);
+  }
+
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const tmp = this.#tmp();
-    await node.fsp.mkdir(node.path.dirname(tmp), { recursive: true });
     try {
+      await this.#mkdir();
       await node.fsp.writeFile(tmp, data, { signal: options.signal });
       await node.fsp.rename(tmp, this.#abs);
     } catch (err) {
       await node.fsp.unlink(tmp).catch(() => {});
-      throw err;
+      return writeError(err);
     }
   }
 
@@ -127,7 +145,7 @@ export class FSFile extends BaseFile<FSContext> {
 
   protected async copy(key: string): Promise<void> {
     const dst = this.at(key);
-    await node.fsp.mkdir(node.path.dirname(dst.#abs), { recursive: true });
+    await dst.#mkdir();
     await node.fsp.copyFile(this.#abs, dst.#abs).catch(fsError);
   }
 
@@ -149,21 +167,21 @@ export class FSFile extends BaseFile<FSContext> {
     } else if (!(dest instanceof FSFile)) return super.moveTo(dest, opts);
     const dst = dest as FSFile;
     dst.assertWhole("moveTo");
-    await node.fsp.mkdir(node.path.dirname(dst.#abs), { recursive: true });
+    await dst.#mkdir();
     try {
       await node.fsp.rename(this.#abs, dst.#abs);
     } catch (err) {
       // Another disk: nothing to rename, so copy and delete
       if ((err as NodeJS.ErrnoException).code === "EXDEV")
         return super.moveTo(dst, opts);
-      return fsError(err);
+      return writeError(err);
     }
     return dst;
   }
 
   protected async delete(): Promise<void> {
     await node.fsp.unlink(this.#abs).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== "ENOENT") fsError(err);
+      if (err.code !== "ENOENT" && err.code !== "ENOTDIR") fsError(err);
     });
   }
 
@@ -172,11 +190,13 @@ export class FSFile extends BaseFile<FSContext> {
     return null;
   }
 
-  async signedUrl(_opts: { expires: number | string }): Promise<null> {
+  async signedUrl(opts: { expires: number | string }): Promise<null> {
+    this.expires("signedUrl", opts);
     return null;
   }
 
-  async uploadUrl(_opts: { expires: number | string }): Promise<null> {
+  async uploadUrl(opts: { expires: number | string }): Promise<null> {
+    this.expires("uploadUrl", opts);
     return null;
   }
 
@@ -188,19 +208,31 @@ export class FSFile extends BaseFile<FSContext> {
   }
 
   nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream {
-    const signal = opts?.signal;
-    if (!this.range) return node.fs.createReadStream(this.#abs, { signal });
-    if (isEmptyRange(this.range)) return node.stream!.Readable.from([]);
-    const { start, end } = this.range;
-    // Node's `end` is inclusive; our range end is exclusive.
-    return node.fs.createReadStream(this.#abs, {
-      start,
-      signal,
-      ...(end !== undefined ? { end: end - 1 } : {}),
+    if (this.range && isEmptyRange(this.range))
+      return node.stream!.Readable.from([]);
+    return node.stream!.Readable.from(this.#chunks(), {
+      objectMode: false,
+      signal: opts?.signal,
     });
   }
 
-  writable(_options?: WriteOptions): WritableStream {
+  async *#chunks(): AsyncGenerator<Buffer> {
+    const { start = 0, end } = this.range ?? {};
+    // Node's `end` is inclusive; our range end is exclusive.
+    const source = node.fs.createReadStream(this.#abs, {
+      start,
+      ...(end !== undefined ? { end: end - 1 } : {}),
+    });
+    try {
+      for await (const chunk of source) yield chunk;
+    } catch (err) {
+      // An abort also lands here, and has to come out as it is.
+      if (source.errored === err) fsError(err);
+      throw err;
+    }
+  }
+
+  writable(options?: WriteOptions): WritableStream {
     this.assertWhole("writable");
     // Stream into a temp sibling and rename on close: readers never observe
     // a half-written file, and a failed or aborted write leaves the previous
@@ -216,15 +248,15 @@ export class FSFile extends BaseFile<FSContext> {
     };
     // The spec never calls abort() when the sink itself fails, so clean up here.
     const rethrow = async (err: unknown): Promise<never> => {
+      // Read first: discarding the writer can set `failed` too.
+      const cause = failed ?? err;
       await discard();
-      throw failed ?? err;
+      return writeError(cause);
     };
 
     return new WritableStream<Uint8Array>({
-      async start() {
-        await node.fsp.mkdir(node.path.dirname(finalPath), {
-          recursive: true,
-        });
+      start: async () => {
+        await this.#mkdir();
         const stream = node.fs.createWriteStream(tmpPath);
         await new Promise<void>((resolve, reject) => {
           stream.once("open", () => {
@@ -232,7 +264,7 @@ export class FSFile extends BaseFile<FSContext> {
             resolve();
           });
           stream.once("error", reject);
-        });
+        }).catch(writeError);
         // One listener for the whole stream: a per-chunk one piles up.
         stream.on("error", (err) => (failed ??= err));
         writer = stream;
@@ -241,6 +273,7 @@ export class FSFile extends BaseFile<FSContext> {
         if (failed) return rethrow(failed);
         let data: Uint8Array;
         try {
+          throwIfAborted(options?.signal);
           data = chunkBytes(chunk);
         } catch (err) {
           return rethrow(err);
@@ -264,11 +297,12 @@ export class FSFile extends BaseFile<FSContext> {
               err ? reject(err) : resolve(),
             );
           });
+          if (failed) throw failed;
+          throwIfAborted(options?.signal);
+          await node.fsp.rename(tmpPath, finalPath);
         } catch (err) {
           return rethrow(err);
         }
-        if (failed) return rethrow(failed);
-        await node.fsp.rename(tmpPath, finalPath);
       },
       abort: discard,
     });
