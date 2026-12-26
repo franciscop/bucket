@@ -106,10 +106,18 @@ export class AzureFile extends BaseFile<AzureContext> {
               ids.map((id) => `<Latest>${id}</Latest>`).join("") +
               `</BlockList>`,
             signal: options.signal,
+            raw: true,
             what: "block commit",
           },
         );
         await res.text();
+        // Another write of this file finished first, which drops our blocks.
+        if (res.headers.get("x-ms-error-code") === "InvalidBlockList")
+          throw new BucketError(
+            `Another upload replaced ${this.path} during this one`,
+            { provider: this.provider, status: res.status, code: "CONFLICT" },
+          );
+        this.check(res, "block commit");
       },
       abort: async () => {},
     };

@@ -48,6 +48,9 @@ export interface MetaNames {
 // mangle the rest, and a newline would inject a header.
 const HEADER_SAFE = /^[\x20-\x7e]*$/;
 
+// The characters that a header name can have.
+const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
+
 function assertHeaderSafe(field: string, value: string, provider: string) {
   if (HEADER_SAFE.test(value)) return;
   throw new BucketError(
@@ -62,12 +65,17 @@ export function metaHeaders(
   names: MetaNames,
 ): Record<string, string> {
   const { provider } = names;
+  if (meta.type) assertHeaderSafe("type", meta.type, provider);
   if (meta.cacheControl)
     assertHeaderSafe("cacheControl", meta.cacheControl, provider);
   if (meta.disposition)
     assertHeaderSafe("disposition", meta.disposition, provider);
   for (const [k, v] of Object.entries(meta.metadata)) {
-    assertHeaderSafe(`metadata key ${JSON.stringify(k)}`, k, provider);
+    if (!HEADER_NAME.test(k))
+      throw new BucketError(
+        `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
+        { code: "INVALID_CONTENT" },
+      );
     assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
   }
   const out: Record<string, string> = {};

@@ -78,7 +78,8 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
     const auth = await abortable(this.ctx.session.get(), opts?.signal);
     let url =
       auth.apiBase +
-      "b2_list_file_names?bucketId=" +
+      // The most it allows. It is billed by the files returned, not by this.
+      "b2_list_file_names?maxFileCount=10000&bucketId=" +
       encodeURIComponent(auth.bucketId);
     if (prefix) url += "&prefix=" + encodeURIComponent(prefix);
     if (cursor) url += "&startFileName=" + encodeURIComponent(cursor);

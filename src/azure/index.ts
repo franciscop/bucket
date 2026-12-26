@@ -102,7 +102,7 @@ class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
       keys: extractTags(xml, "Blob").map((item) =>
         unescapeXml(getTag(item, "Name")),
       ),
-      next: getTag(xml, "NextMarker"),
+      next: unescapeXml(getTag(xml, "NextMarker")),
     };
   }
 }

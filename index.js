@@ -593,16 +593,17 @@ var mimes = {
 var mimes_default = mimes;
 
 // src/lib/contentType.ts
+var lookup = (map, key) => Object.hasOwn(map, key) ? map[key] : void 0;
 function getContentType(path2) {
-  const ext = path2.split(".").pop()?.toLowerCase();
-  return ext ? mimes_default[ext] : void 0;
+  const dot = path2.lastIndexOf(".");
+  return dot < 0 ? void 0 : lookup(mimes_default, path2.slice(dot + 1).toLowerCase());
 }
 var isExtension = (type) => /^\.?[a-zA-Z0-9]+$/.test(type);
 var bare = (type) => type.trim().replace(/^\./, "").toLowerCase();
 function toMime(type) {
   const value = type.trim();
   if (!value) return void 0;
-  return isExtension(value) ? mimes_default[bare(value)] : value;
+  return isExtension(value) ? lookup(mimes_default, bare(value)) : value;
 }
 var PREFERRED = {
   "text/html": "html",
@@ -757,6 +758,7 @@ function writeMeta(path2, options = {}, content) {
   };
 }
 var HEADER_SAFE = /^[\x20-\x7e]*$/;
+var HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
 function assertHeaderSafe(field, value, provider) {
   if (HEADER_SAFE.test(value)) return;
   throw new BucketError(
@@ -766,12 +768,17 @@ function assertHeaderSafe(field, value, provider) {
 }
 function metaHeaders(meta, names) {
   const { provider } = names;
+  if (meta.type) assertHeaderSafe("type", meta.type, provider);
   if (meta.cacheControl)
     assertHeaderSafe("cacheControl", meta.cacheControl, provider);
   if (meta.disposition)
     assertHeaderSafe("disposition", meta.disposition, provider);
   for (const [k, v] of Object.entries(meta.metadata)) {
-    assertHeaderSafe(`metadata key ${JSON.stringify(k)}`, k, provider);
+    if (!HEADER_NAME.test(k))
+      throw new BucketError(
+        `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
+        { code: "INVALID_CONTENT" }
+      );
     assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
   }
   const out = {};
@@ -1765,7 +1772,7 @@ var decode = (s) => {
 var canonicalPath = (pathname) => pathname.split("/").map((s) => rfc3986(decode(s))).join("/");
 var canonicalQuery = (params) => [...params].map(([k, v]) => `${rfc3986(k)}=${rfc3986(v)}`).sort(ordinal).join("&");
 function canonicalRequest(method, path2, query, headers, payloadHash) {
-  const sorted = Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v.trim()]).sort(([a], [b]) => ordinal(a, b));
+  const sorted = Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v.trim().replace(/ +/g, " ")]).sort(([a], [b]) => ordinal(a, b));
   return [
     method.toUpperCase(),
     path2,
@@ -2810,10 +2817,17 @@ var AzureFile = class extends BaseFile {
             headers,
             body: `<?xml version="1.0" encoding="utf-8"?><BlockList>` + ids.map((id) => `<Latest>${id}</Latest>`).join("") + `</BlockList>`,
             signal: options.signal,
+            raw: true,
             what: "block commit"
           }
         );
         await res.text();
+        if (res.headers.get("x-ms-error-code") === "InvalidBlockList")
+          throw new BucketError(
+            `Another upload replaced ${this.path} during this one`,
+            { provider: this.provider, status: res.status, code: "CONFLICT" }
+          );
+        this.check(res, "block commit");
       },
       abort: async () => {
       }
@@ -3065,7 +3079,7 @@ var AzureBucket = class extends BaseBucket {
       keys: extractTags(xml, "Blob").map(
         (item) => unescapeXml(getTag(item, "Name"))
       ),
-      next: getTag(xml, "NextMarker")
+      next: unescapeXml(getTag(xml, "NextMarker"))
     };
   }
 };
@@ -3438,7 +3452,8 @@ var BackBlazeInstance = class extends BaseBucket {
   }
   async page(prefix, cursor, opts) {
     const auth = await abortable(this.ctx.session.get(), opts?.signal);
-    let url = auth.apiBase + "b2_list_file_names?bucketId=" + encodeURIComponent(auth.bucketId);
+    let url = auth.apiBase + // The most it allows. It is billed by the files returned, not by this.
+    "b2_list_file_names?maxFileCount=10000&bucketId=" + encodeURIComponent(auth.bucketId);
     if (prefix) url += "&prefix=" + encodeURIComponent(prefix);
     if (cursor) url += "&startFileName=" + encodeURIComponent(cursor);
     const res = await this.ctx.http.get(url, {

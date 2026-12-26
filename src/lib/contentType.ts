@@ -1,9 +1,13 @@
 // Turning paths and `type` options into MIME types, and back.
 import mimes from "./mimes.ts";
 
+// Own keys only: a plain lookup of "constructor" finds the one of every object.
+const lookup = (map: Record<string, string>, key: string) =>
+  Object.hasOwn(map, key) ? map[key] : undefined;
+
 export function getContentType(path: string): string | undefined {
-  const ext = path.split(".").pop()?.toLowerCase();
-  return ext ? mimes[ext] : undefined;
+  const dot = path.lastIndexOf(".");
+  return dot < 0 ? undefined : lookup(mimes, path.slice(dot + 1).toLowerCase());
 }
 
 // A `type` option is an extension when it is plain alphanumeric ("png",
@@ -17,7 +21,7 @@ const bare = (type: string): string =>
 export function toMime(type: string): string | undefined {
   const value = type.trim();
   if (!value) return undefined;
-  return isExtension(value) ? mimes[bare(value)] : value;
+  return isExtension(value) ? lookup(mimes, bare(value)) : value;
 }
 
 // Several extensions share a mime type; these are the ones worth generating.

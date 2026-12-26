@@ -448,7 +448,7 @@ await bucket.file("photo.jpg").info();
 // }
 ```
 
-Only a missing file resolves to `null`; other failures, like permissions or network errors, still throw. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are normalized to lowercase on both write and read so they round-trip consistently. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
+Only a missing file resolves to `null`; other failures, like permissions or network errors, still throw. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
 
 Everything `write()` accepts round-trips through `info()` on every provider except the local filesystem, which has no metadata store and so reports `metadata: {}`, no `cacheControl` and no `disposition` whatever you wrote.
 
@@ -657,7 +657,7 @@ The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the o
 await otherBucket.file("photo.jpg").write(file, { metadata: {} });
 ```
 
-Some providers are stricter than others about metadata: Azure does not allow dashes in its keys, and only GCS and Memory accept text that is not ASCII. A copy that the destination cannot store throws instead of losing the metadata.
+Some providers are stricter than others about metadata: Azure does not allow dashes in its keys, and only GCS and Memory accept keys with spaces or text that is not ASCII. A copy that the destination cannot store throws instead of losing the metadata.
 
 ```js
 const doc = bucket.folder("drafts").file("doc.md");
@@ -710,14 +710,14 @@ Throws if `name` is empty, `"."`, `".."`, or contains a `/`; use `.moveTo()` to 
 
 ### file.remove()
 
-Deletes the file, resolving to it:
+Deletes the file, resolving to it. Pass a [`{ signal }`](#can-i-cancel-an-operation) to cancel it:
 
 ```js
 const gone = await bucket.file("temp.txt").remove();
 gone.path; // "temp.txt", useful for logging what was deleted
 ```
 
-It takes no arguments. Afterwards the path stops resolving: `.exists()` is
+Afterwards the path stops resolving: `.exists()` is
 `false`, reads throw `NOT_FOUND`, and `.info()` is `null`. Removing a file that
 is already gone is a no-op, not an error.
 
@@ -1419,7 +1419,9 @@ The same holds for [`writable()`](#filewritable) and [`nodeWritable()`](#filenod
 await r2.file("backup.tar").write(s3.file("backup.tar"));
 ```
 
-A write that fails or is aborted partway cleans up the chunks it already uploaded, so a broken upload leaves nothing behind: no partial object, and no half-finished multipart session quietly accruing storage charges.
+A write that fails or is aborted partway cleans up the chunks it already uploaded, so a broken upload leaves nothing behind: no partial object, and no half-finished multipart session quietly accruing storage charges. The exception is Azure, which cannot cancel an upload: there is no partial file, but it keeps the chunks for a week before deleting them.
+
+When two large uploads write the same file at once on Azure, only the first to finish succeeds. The other throws a `BucketError` with code `"CONFLICT"`.
 
 Providers cap how many chunks an upload may have, which sets the ceiling: 10,000 on S3, R2 and Backblaze puts it around 78 GB per file, and Azure's 50,000 blocks around 390 GB. A single request would have stopped at ~5 GB, and at whatever fits in memory.
 
@@ -1600,9 +1602,9 @@ const info: FileInfo | null = await file.info();
 
 ### Which runtimes are supported?
 
-Node.js, Bun, and Deno, fully. Cloudflare Workers works with the remote providers when the `nodejs_compat` flag is enabled (the flag is required to deploy at all, since every provider imports `node:stream` for the `.nodeReadable()` / `.nodeWritable()` helpers). `FS` is not supported on Workers: there is no persistent disk, and recent Workers runtimes expose an in-memory `node:fs`, so writes may appear to succeed and then vanish.
+Node.js, Bun, and Deno, fully. Cloudflare Workers works with the remote providers. Enable its `nodejs_compat` flag to use `.nodeReadable()` and `.nodeWritable()`, or to read the credentials from the environment instead of passing them. `FS` is not supported on Workers: there is no persistent disk, and recent Workers runtimes expose an in-memory `node:fs`, so writes may appear to succeed and then vanish.
 
-Everything else is Web standards: request signing uses **WebCrypto** (`crypto.subtle`), and reads/writes use the Web `fetch`, `Blob`, and Streams APIs, so there is no `node:crypto` dependency. Beyond `node:stream`, the only Node-specific imports are `node:fs` / `node:os` in the FS provider. For browsers, don't use this library directly (it would expose your credentials); hand the browser [`signedUrl()`](#filesignedurlopts) / [`uploadUrl()`](#fileuploadurlopts) links instead.
+Everything else is Web standards: request signing uses **WebCrypto** (`crypto.subtle`), and reads/writes use the Web `fetch`, `Blob`, and Streams APIs, so there is no `node:crypto` dependency. Node's own modules are only needed by the FS provider and the Node streams. For browsers, don't use this library directly (it would expose your credentials); hand the browser [`signedUrl()`](#filesignedurlopts) / [`uploadUrl()`](#fileuploadurlopts) links instead.
 
 ### What happens when a file doesn't exist?
 
@@ -1620,7 +1622,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-reada
 
 Failed connections and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3, R2 and Backblaze.
 
-Uploads and removals on Backblaze are the exception: they are safe to repeat, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. A connection that fails while you are reading a file is not retried.
+Uploads and removals on Backblaze are the exception: they are safe to repeat, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. Logging in to get a token, and a connection that fails while you are reading a file, are not retried.
 
 ```js
 import { BucketError } from "bucket";

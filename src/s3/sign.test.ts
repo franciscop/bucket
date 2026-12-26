@@ -103,6 +103,12 @@ const cases: Case[] = [
     body: "hello world",
     headers: { "Content-Type": "text/plain", "Content-Length": "11" },
   },
+  {
+    name: "header with repeated spaces",
+    url: `${B}/a.txt`,
+    method: "put",
+    headers: { "Content-Disposition": 'attachment; filename="a  b   c.txt"' },
+  },
   { name: "DELETE", url: `${B}/old.txt`, method: "delete" },
   {
     name: "POST DeleteObjects",

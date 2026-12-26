@@ -58,8 +58,9 @@ export function canonicalRequest(
   headers: Record<string, string>,
   payloadHash: string,
 ): string {
+  // V4 signs repeated spaces as one.
   const sorted = Object.entries(headers)
-    .map(([k, v]) => [k.toLowerCase(), v.trim()] as [string, string])
+    .map(([k, v]) => [k.toLowerCase(), v.trim().replace(/ +/g, " ")])
     .sort(([a], [b]) => ordinal(a, b));
   return [
     method.toUpperCase(),

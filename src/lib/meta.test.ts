@@ -106,3 +106,21 @@ describe("metaHeaders", () => {
     ).toEqual({});
   });
 });
+
+describe("metadata that cannot travel as a header", () => {
+  const names = { provider: "TEST", type: "Content-Type", metaPrefix: "x-" };
+  const render = (options: object) => () =>
+    metaHeaders(writeMeta("a.txt", options), names);
+
+  it("refuses the keys that are not header names", () => {
+    for (const key of ["my key", "a:b", "a\nb", "ñ", ""])
+      expect(render({ metadata: { [key]: "x" } })).toThrow("TEST");
+    expect(render({ metadata: { "a-b_c.d": "x y" } })()).toMatchObject({
+      "x-a-b_c.d": "x y",
+    });
+  });
+
+  it("refuses a type that is not ASCII", () => {
+    expect(render({ type: "text/plain; name=ñ" })).toThrow("type");
+  });
+});

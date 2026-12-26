@@ -110,3 +110,39 @@ describe("provider names", () => {
     );
   });
 });
+
+describe("listing in pages", () => {
+  restoreFetch();
+
+  it("sends Azure's marker back as it was before the XML", async () => {
+    const markers: (string | null)[] = [];
+    mockFetch(async (url) => {
+      const marker = new URL(url).searchParams.get("marker");
+      markers.push(marker);
+      return new Response(
+        marker
+          ? "<Blob><Name>b</Name></Blob><NextMarker/>"
+          : "<Blob><Name>a</Name></Blob><NextMarker>a&amp;b</NextMarker>",
+      );
+    });
+    expect(await buckets.Azure().count()).toBe(2);
+    expect(markers).toEqual([null, "a&b"]);
+  });
+
+  it("asks Backblaze for the largest page", async () => {
+    let url = "";
+    mockFetch(async (u) => {
+      if (u.includes("b2_authorize_account"))
+        return Response.json({
+          authorizationToken: "t",
+          apiUrl: "https://api.example",
+          downloadUrl: "https://dl.example",
+          allowed: { bucketId: "id", bucketName: "b" },
+        });
+      url = u;
+      return Response.json({ files: [], nextFileName: null });
+    });
+    await buckets.B2().list();
+    expect(new URL(url).searchParams.get("maxFileCount")).toBe("10000");
+  });
+});

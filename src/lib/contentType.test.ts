@@ -22,6 +22,21 @@ describe("resolveContentType", () => {
     expect(resolveContentType("upload.weirdext", png())).toBe("image/png");
   });
 
+  it("needs a dot to take a name as an extension", () => {
+    expect(resolveContentType("json", "x")).toBeUndefined();
+    expect(resolveContentType("a.b/json", "x")).toBeUndefined();
+    expect(resolveContentType(".json", "x")).toBe("application/json");
+  });
+
+  it("does not know extensions named like an object's own methods", () => {
+    for (const ext of ["constructor", "toString", "__proto__"]) {
+      expect(resolveContentType("x." + ext, "x")).toBeUndefined();
+      expect(resolveContentType("x", "x", { type: ext })).toBe(
+        ext === "__proto__" ? ext : undefined,
+      );
+    }
+  });
+
   it("is undefined when nothing applies", () => {
     expect(resolveContentType("upload", "a string")).toBeUndefined();
     expect(resolveContentType("upload", new Blob(["x"]))).toBeUndefined();

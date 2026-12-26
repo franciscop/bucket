@@ -1,6 +1,6 @@
 // Copies within a bucket() call never download the file, however they are asked.
 import { Azure, GCS, S3 } from "../src/index.ts";
-import { mockFetch, restoreFetch } from "./helpers.ts";
+import { caught, mockFetch, restoreFetch } from "./helpers.ts";
 
 const s3 = (name = "b") => S3(name, { id: "x", secret: "y" });
 const buckets = {
@@ -61,5 +61,38 @@ describe("two large Azure uploads at once", () => {
     expect(ids).toHaveLength(6);
     expect(new Set(ids).size).toBe(6);
     for (const id of ids) expect(atob(id)).toHaveLength(6);
+  });
+
+  it("fail with CONFLICT when the other one finishes first", async () => {
+    mockFetch(async (url) =>
+      url.includes("comp=blocklist")
+        ? new Response("", {
+            status: 400,
+            headers: { "x-ms-error-code": "InvalidBlockList" },
+          })
+        : new Response("", { status: 201 }),
+    );
+    const err = await caught(() =>
+      buckets
+        .Azure()
+        .file("a.bin")
+        .write(new Uint8Array(9 << 20)),
+    );
+    expect(err).toMatchObject({ code: "CONFLICT", status: 400 });
+  });
+
+  it("fail as usual for any other reason", async () => {
+    mockFetch(async (url) =>
+      url.includes("comp=blocklist")
+        ? new Response("", { status: 403 })
+        : new Response("", { status: 201 }),
+    );
+    const err = await caught(() =>
+      buckets
+        .Azure()
+        .file("a.bin")
+        .write(new Uint8Array(9 << 20)),
+    );
+    expect(err).toMatchObject({ code: "FORBIDDEN", status: 403 });
   });
 });
