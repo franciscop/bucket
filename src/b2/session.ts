@@ -40,7 +40,7 @@ interface B2AuthResponse {
 }
 
 const authError = (message: string, status?: number): never => {
-  throw new BucketError(message, { provider: "BACKBLAZE", status });
+  throw new BucketError(message, { provider: "B2", status });
 };
 
 // The credentials never change, so once B2 rejects them they stay rejected.
@@ -56,7 +56,7 @@ async function authorize(
 ): Promise<B2Auth> {
   const derived = toBase64(toBytes(id + ":" + secret));
   const res = await request(
-    "BACKBLAZE",
+    "B2",
     "authorize",
     "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
     { headers: { Authorization: "Basic " + derived } },
@@ -109,7 +109,7 @@ async function authorize(
     encodeURIComponent(data.accountId) +
     "&bucketName=" +
     encodeURIComponent(name);
-  const listRes = await request("BACKBLAZE", "list buckets", url, {
+  const listRes = await request("B2", "list buckets", url, {
     headers: { Authorization: auth.token },
   });
   if (!listRes.ok)

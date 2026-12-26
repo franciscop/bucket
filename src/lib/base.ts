@@ -19,18 +19,20 @@ import chunkedWritable, {
 import { checkStatus, connectionError } from "./http.ts";
 import parse from "./parse.ts";
 import promiseToReadable from "./promiseToReadable.ts";
-import { publicUrlFrom } from "./publicUrl.ts";
+import { publicUrlFrom } from "./urls.ts";
 import { throwIfAborted, withAbort, type ReadOptions } from "./abort.ts";
 import { assertFilter, requireFilter } from "./filter.ts";
 import { randomName } from "./nanoid.ts";
 import { destKey, fileKey, folderKey, scope } from "./prefix.ts";
 import {
+  atSize,
   composeRange,
   isEmptyRange,
+  isTail,
   rangeSize,
   type ByteRange,
 } from "./range.ts";
-import { writeMeta, type WriteMeta } from "./writeMeta.ts";
+import { writeMeta, type WriteMeta } from "./meta.ts";
 import type {
   Bucket,
   BucketFile,
@@ -97,7 +99,8 @@ export abstract class BaseFile<
   declare protected range: ByteRange | null;
 
   constructor(path: string, ctx: Ctx) {
-    this.path = path.startsWith("/") ? path.slice(1) : path;
+    // As it is: a listed key can start with a "/", and is then another file.
+    this.path = path;
     this.name = this.path.split("/").pop() || this.path;
     hide(this, "ctx", ctx);
     hide(this, "range", null);
@@ -106,7 +109,8 @@ export abstract class BaseFile<
   // ── What a provider implements ──────────────────────────────────────────
 
   /** Range-aware, status-checked GET. The empty-range shortcut is handled
-   * by the base, so `this.range` here is never empty. */
+   * by the base, so `this.range` here is never empty. It only counts from the
+   * end if `readsTail`. */
   protected abstract fetch(opts?: ReadOptions): Promise<Response>;
   /** One-request upload of a whole body. */
   protected abstract put(
@@ -159,6 +163,11 @@ export abstract class BaseFile<
     return true;
   }
 
+  /** Whether it can read the last bytes of a file without knowing its size. */
+  protected get readsTail(): boolean {
+    return false;
+  }
+
   /** Throws a BucketError unless the response is ok or in `also`. */
   protected check(res: Response, what: string, ...also: number[]): Response {
     return checkStatus(res, this.provider, what, ...also);
@@ -183,12 +192,28 @@ export abstract class BaseFile<
       });
   }
 
+  /** This file, with a slice that counts from the end now from the start. */
+  protected async fromStart(opts?: ReadOptions): Promise<this> {
+    if (!this.range?.cuts) return this;
+    const info = await this.stat(opts);
+    const file = this.at(this.path);
+    // A missing file fails when it is read.
+    if (info) file.range = atSize(this.range, info.size);
+    return file;
+  }
+
   protected async get(opts?: ReadOptions): Promise<Response> {
     throwIfAborted(opts?.signal);
+    if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
+      return (await this.fromStart(opts)).get(opts);
     if (this.range && isEmptyRange(this.range))
       return new Response(new Uint8Array(0));
     try {
-      return await this.fetch(opts);
+      const res = await this.fetch(opts);
+      if (!this.range?.cuts || res.status === 206) return res;
+      // The service ignored the range, and sent the whole file.
+      await res.body?.cancel();
+      return (await this.fromStart(opts)).get(opts);
     } catch (err) {
       // The file exists, but the slice starts at or past its end.
       if (this.range && err instanceof BucketError && err.status === 416)
@@ -302,13 +327,28 @@ export abstract class BaseFile<
       );
   }
 
+  /** Whether a server-side copy can write `dest`: another file of the same
+   * bucket() call, through any folder, so with the same credentials. */
+  #reaches(dest: BucketFile): boolean {
+    if (!(dest instanceof BaseFile) || dest.range) return false;
+    const [own, other] = [this.ctx, dest.ctx] as Record<string, unknown>[];
+    return (
+      this.path !== dest.path &&
+      this.constructor === dest.constructor &&
+      Object.keys(own).every((k) => k === "prefix" || own[k] === other[k])
+    );
+  }
+
   async copyTo(
     dest: string | BucketFile,
     opts?: ReadOptions,
   ): Promise<BucketFile> {
     throwIfAborted(opts?.signal);
-    // A file in this or any other bucket: stream the bytes across
-    if (typeof dest !== "string") return dest.write(this, opts);
+    if (typeof dest !== "string") {
+      if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
+      await this.copy(dest.path, opts);
+      return dest;
+    }
     const key = destKey(this.ctx.prefix, dest, this.name);
     // A server-side copy would take the whole file.
     if (this.range) return this.at(key).write(this, opts);
@@ -541,12 +581,18 @@ export abstract class BaseBucket<
     assertFilter(filter);
     throwIfAborted(opts?.signal);
     const files: F[] = [];
-    for await (const page of this.pages(filter, opts)) files.push(...page);
+    // Not push(...page): that many arguments can overflow the stack.
+    for await (const page of this.pages(filter, opts))
+      for (const file of page) files.push(file);
     return files;
   }
 
   async count(filter?: RegExp, opts?: ReadOptions): Promise<number> {
-    return (await this.list(filter, opts)).length;
+    assertFilter(filter);
+    throwIfAborted(opts?.signal);
+    let total = 0;
+    for await (const page of this.pages(filter, opts)) total += page.length;
+    return total;
   }
 
   async remove(filter: RegExp, opts?: ReadOptions): Promise<F[]> {

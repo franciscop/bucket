@@ -55,6 +55,15 @@ async function withAbort(signal, fn) {
     rethrow(err, signal);
   }
 }
+function abortable(work, signal) {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(abortError(signal));
+    if (signal.aborted) abort();
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 
 // src/lib/config.ts
 var invalidConfig = (message) => {
@@ -138,6 +147,51 @@ var path = load("node:path");
 var os = load("node:os");
 var fsp = fs?.promises;
 
+// src/lib/guardedWritable.ts
+function guardedWritable(sink, signal) {
+  let busy = false;
+  let discarding;
+  let onAbort = () => {
+  };
+  const unlisten = () => signal?.removeEventListener("abort", onAbort);
+  const discard = () => {
+    unlisten();
+    return discarding ??= sink.discard();
+  };
+  const guard = async (work) => {
+    busy = true;
+    try {
+      throwIfAborted(signal);
+      await work();
+    } catch (err) {
+      await discard();
+      throw err;
+    } finally {
+      busy = false;
+    }
+  };
+  return new WritableStream({
+    start(controller) {
+      onAbort = async () => {
+        if (busy) return;
+        await discard();
+        controller.error(abortError(signal));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      return guard(async () => {
+        await sink.start?.();
+        throwIfAborted(signal);
+      });
+    },
+    write: (chunk) => guard(async () => {
+      await sink.write(chunk);
+      throwIfAborted(signal);
+    }),
+    close: () => guard(() => sink.close()).then(unlisten),
+    abort: discard
+  });
+}
+
 // src/lib/chunkedWritable.ts
 var Chunker = class {
   #target;
@@ -159,10 +213,13 @@ var Chunker = class {
     return this.#partSize;
   }
   async write(chunk) {
-    this.#pending.push(chunk);
-    this.#size += chunk.length;
     const partSize = await this.#resolvePartSize();
-    if (this.#size <= partSize) return;
+    this.#size += chunk.length;
+    if (this.#size <= partSize) {
+      this.#pending.push(new Uint8Array(chunk));
+      return;
+    }
+    this.#pending.push(chunk);
     try {
       if (!this.#opened) {
         this.#ctx = await this.#target.start();
@@ -216,25 +273,14 @@ var Chunker = class {
 };
 function chunkedWritable(target, signal) {
   const chunker = new Chunker(target);
-  const guard = async (work) => {
-    try {
-      await work();
-    } catch (err) {
-      await chunker.abort();
-      throw err;
-    }
-  };
-  return new WritableStream({
-    write: (chunk) => guard(() => {
-      throwIfAborted(signal);
-      return chunker.write(chunkBytes(chunk));
-    }),
-    close: () => guard(() => {
-      throwIfAborted(signal);
-      return chunker.close();
-    }),
-    abort: () => chunker.abort()
-  });
+  return guardedWritable(
+    {
+      write: async (chunk) => chunker.write(chunkBytes(chunk)),
+      close: () => chunker.close(),
+      discard: () => chunker.abort()
+    },
+    signal
+  );
 }
 async function writeChunked(target, data) {
   const chunker = new Chunker(target);
@@ -340,7 +386,7 @@ var Http = class {
         headers: { ...options.headers },
         body: options.body
       };
-      const req = options.auth === false ? plain : await authorize2(plain);
+      const req = options.auth === false ? plain : await abortable(Promise.resolve(authorize2(plain)), options.signal);
       const headers = req.method === "HEAD" ? { ...req.headers, "Accept-Encoding": "identity" } : req.headers;
       let res;
       try {
@@ -357,7 +403,7 @@ var Http = class {
       }
       if (res.status === 401 && refresh && options.auth !== false && !refreshed) {
         refreshed = true;
-        await refresh(req);
+        await abortable(refresh(req), options.signal);
         continue;
       }
       if (RETRIABLE.has(res.status) && ++attempt < attempts) continue;
@@ -419,9 +465,27 @@ function promiseToReadable(work, fail = (err) => {
   );
 }
 
-// src/lib/publicUrl.ts
+// src/lib/urls.ts
+var rfc3986 = (s) => encodeURIComponent(s).replace(
+  /[!'()*]/g,
+  (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()
+);
+function segments(key) {
+  const parts = key.split("/");
+  if (parts.includes(".") || parts.includes(".."))
+    throw new BucketError(
+      `"${key}" cannot be in a URL, which would apply its "." or ".."`,
+      { code: "INVALID_PATH" }
+    );
+  return parts;
+}
+var encodeKey = (key) => segments(key).map(rfc3986).join("/");
+function encodeSegment(key) {
+  if (!key.includes("/")) segments(key);
+  return encodeURIComponent(key);
+}
 function encodePublicPath(path2) {
-  return path2.split("/").map(encodeURIComponent).join("/");
+  return segments(path2).map(encodeURIComponent).join("/");
 }
 function publicUrlFrom(base, path2) {
   return `${base.replace(/\/+$/, "")}/${encodePublicPath(path2)}`;
@@ -632,37 +696,53 @@ function scope(prefix, filter) {
 }
 
 // src/lib/range.ts
-var offset = (n) => Math.max(0, Math.trunc(n) || 0);
+var offset = (n) => n === -Infinity ? 0 : Math.trunc(n) || 0;
 function composeRange(base, start, end) {
+  const from = offset(start);
+  const to = end === void 0 || end === Infinity ? void 0 : offset(end);
+  if (base?.cuts || from < 0 || (to ?? 0) < 0)
+    return {
+      ...base ?? { start: 0 },
+      cuts: [...base?.cuts ?? [], [from, to]]
+    };
   const baseStart = base?.start ?? 0;
-  const baseEnd = base?.end;
-  const s = baseStart + offset(start);
-  let e;
-  if (end === void 0 || end === Infinity) {
-    e = baseEnd;
-  } else {
-    e = baseStart + offset(end);
-    if (baseEnd !== void 0) e = Math.min(e, baseEnd);
-  }
+  const s = baseStart + from;
+  let e = base?.end;
+  if (to !== void 0) e = Math.min(baseStart + to, e ?? Infinity);
   if (s === Infinity || e !== void 0 && e < s) e = s;
   return e === void 0 ? { start: s } : { start: s, end: e };
+}
+function atSize(range, size) {
+  let start = 0;
+  let end = size;
+  for (const [from, to] of [
+    [range.start, range.end],
+    ...range.cuts ?? []
+  ]) {
+    const at = (n) => n < 0 ? Math.max(start, end + n) : Math.min(end, start + n);
+    const next = at(from);
+    end = Math.max(next, at(to ?? Infinity));
+    start = next;
+  }
+  return { start, end };
 }
 function isEmptyRange(range) {
   return range.end !== void 0 && range.end <= range.start;
 }
-function rangeHeader(range) {
-  if (isEmptyRange(range)) return null;
-  const last = range.end !== void 0 ? range.end - 1 : "";
-  return `bytes=${range.start}-${last}`;
+var isTail = ({ start, end, cuts }) => start === 0 && end === void 0 && cuts?.length === 1 && cuts[0][0] < 0 && cuts[0][1] === void 0;
+function rangeHeaders(range, name = "Range") {
+  if (!range) return {};
+  if (range.cuts) return { [name]: `bytes=${range.cuts[0][0]}` };
+  const last = range.end === void 0 ? "" : range.end - 1;
+  return { [name]: `bytes=${range.start}-${last}` };
 }
 function rangeSize(range, total) {
   if (!range) return total;
-  const from = Math.min(range.start, total);
-  const to = range.end === void 0 ? total : Math.min(range.end, total);
-  return Math.max(0, to - from);
+  const { start, end } = atSize(range, total);
+  return end - start;
 }
 
-// src/lib/writeMeta.ts
+// src/lib/meta.ts
 function writeMeta(path2, options = {}, content) {
   return {
     type: resolveContentType(path2, content, options) ?? null,
@@ -705,6 +785,29 @@ function metaHeaders(meta, names) {
       out[names.metaPrefix + k] = v;
   return out;
 }
+function metaExtras(cacheControl, disposition) {
+  return {
+    ...cacheControl ? { cacheControl } : {},
+    ...disposition ? { disposition } : {}
+  };
+}
+function infoFromHeaders(headers, metaPrefix, version) {
+  const metadata = {};
+  for (const [key, value] of headers)
+    if (key.startsWith(metaPrefix))
+      metadata[key.slice(metaPrefix.length)] = value;
+  return {
+    size: parseInt(headers.get("content-length") ?? "0", 10),
+    type: headers.get("content-type"),
+    modified: new Date(headers.get("last-modified") ?? Date.now()),
+    version: headers.get(version),
+    metadata,
+    ...metaExtras(
+      headers.get("cache-control"),
+      headers.get("content-disposition")
+    )
+  };
+}
 
 // src/lib/base.ts
 var MAX_REMOVES = 50;
@@ -739,7 +842,7 @@ var BaseFile = class _BaseFile {
   name;
   path;
   constructor(path2, ctx) {
-    this.path = path2.startsWith("/") ? path2.slice(1) : path2;
+    this.path = path2;
     this.name = this.path.split("/").pop() || this.path;
     hide(this, "ctx", ctx);
     hide(this, "range", null);
@@ -770,6 +873,10 @@ var BaseFile = class _BaseFile {
   get storesMeta() {
     return true;
   }
+  /** Whether it can read the last bytes of a file without knowing its size. */
+  get readsTail() {
+    return false;
+  }
   /** Throws a BucketError unless the response is ok or in `also`. */
   check(res, what, ...also) {
     return checkStatus(res, this.provider, what, ...also);
@@ -790,12 +897,25 @@ var BaseFile = class _BaseFile {
         code: "INVALID_CONTENT"
       });
   }
+  /** This file, with a slice that counts from the end now from the start. */
+  async fromStart(opts) {
+    if (!this.range?.cuts) return this;
+    const info = await this.stat(opts);
+    const file = this.at(this.path);
+    if (info) file.range = atSize(this.range, info.size);
+    return file;
+  }
   async get(opts) {
     throwIfAborted(opts?.signal);
+    if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
+      return (await this.fromStart(opts)).get(opts);
     if (this.range && isEmptyRange(this.range))
       return new Response(new Uint8Array(0));
     try {
-      return await this.fetch(opts);
+      const res = await this.fetch(opts);
+      if (!this.range?.cuts || res.status === 206) return res;
+      await res.body?.cancel();
+      return (await this.fromStart(opts)).get(opts);
     } catch (err) {
       if (this.range && err instanceof BucketError && err.status === 416)
         return new Response(new Uint8Array(0));
@@ -882,9 +1002,20 @@ var BaseFile = class _BaseFile {
         { code: "INVALID_CONTENT" }
       );
   }
+  /** Whether a server-side copy can write `dest`: another file of the same
+   * bucket() call, through any folder, so with the same credentials. */
+  #reaches(dest) {
+    if (!(dest instanceof _BaseFile) || dest.range) return false;
+    const [own, other] = [this.ctx, dest.ctx];
+    return this.path !== dest.path && this.constructor === dest.constructor && Object.keys(own).every((k) => k === "prefix" || own[k] === other[k]);
+  }
   async copyTo(dest, opts) {
     throwIfAborted(opts?.signal);
-    if (typeof dest !== "string") return dest.write(this, opts);
+    if (typeof dest !== "string") {
+      if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
+      await this.copy(dest.path, opts);
+      return dest;
+    }
     const key = destKey(this.ctx.prefix, dest, this.name);
     if (this.range) return this.at(key).write(this, opts);
     await this.copy(key, opts);
@@ -1043,11 +1174,16 @@ var BaseBucket = class {
     assertFilter(filter);
     throwIfAborted(opts?.signal);
     const files = [];
-    for await (const page of this.pages(filter, opts)) files.push(...page);
+    for await (const page of this.pages(filter, opts))
+      for (const file of page) files.push(file);
     return files;
   }
   async count(filter, opts) {
-    return (await this.list(filter, opts)).length;
+    assertFilter(filter);
+    throwIfAborted(opts?.signal);
+    let total = 0;
+    for await (const page of this.pages(filter, opts)) total += page.length;
+    return total;
   }
   async remove(filter, opts) {
     requireFilter(filter);
@@ -1108,7 +1244,7 @@ function fsError(err, writing = false) {
   const code = err.code ?? "";
   const misplaced = writing ? "CONFLICT" : "NOT_FOUND";
   throw new BucketError(err.message, {
-    provider: "FILESYSTEM",
+    provider: "FS",
     code: MISPLACED.includes(code) ? misplaced : CODES[code] ?? "UNKNOWN",
     cause: err
   });
@@ -1155,17 +1291,13 @@ var FSFile = class _FSFile extends BaseFile {
         signal,
         () => fsp.readFile(this.#abs, { signal })
       ).catch(fsError);
-    const { start, end } = this.range;
     const fh = await fsp.open(this.#abs).catch(fsError);
     try {
       const stat = await fh.stat();
       if (stat.isDirectory()) this.#isFolder();
-      const size = stat.size;
-      const from = Math.min(start, size);
-      const to = end === void 0 ? size : Math.min(end, size);
-      const len = Math.max(0, to - from);
-      const buf = Buffer.alloc(len);
-      if (len > 0) await fh.read(buf, 0, len, from);
+      const { start, end } = atSize(this.range, stat.size);
+      const buf = Buffer.alloc(end - start);
+      if (end > start) await fh.read(buf, 0, end - start, start);
       return buf;
     } catch (err) {
       return fsError(err);
@@ -1212,13 +1344,23 @@ var FSFile = class _FSFile extends BaseFile {
       });
     }
   }
+  /** The permissions of the file that a write replaces, for the new one. */
+  async #mode() {
+    const stat = await fsp.stat(this.#abs).catch(() => null);
+    return stat?.isFile() ? stat.mode & 511 : void 0;
+  }
   // The filesystem has no metadata store, so every write option but the
   // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   async put(data, options) {
     const tmp = this.#tmp();
     try {
       await this.#mkdir();
-      await fsp.writeFile(tmp, data, { signal: options.signal });
+      const mode = await this.#mode();
+      await fsp.writeFile(tmp, data, {
+        signal: options.signal,
+        mode: mode ?? 438
+      });
+      if (mode !== void 0) await fsp.chmod(tmp, mode);
       await this.#replaceWith(tmp);
     } catch (err) {
       await fsp.unlink(tmp).catch(() => {
@@ -1240,6 +1382,8 @@ var FSFile = class _FSFile extends BaseFile {
         await this.#assertFile(err);
         return fsError(err);
       });
+      const mode = await dst.#mode();
+      if (mode !== void 0) await fsp.chmod(tmp, mode);
       await dst.#replaceWith(tmp);
     } catch (err) {
       await fsp.unlink(tmp).catch(() => {
@@ -1287,8 +1431,6 @@ var FSFile = class _FSFile extends BaseFile {
     );
   }
   nodeReadable(opts) {
-    if (this.range && isEmptyRange(this.range))
-      return stream.Readable.from([]);
     const readable = stream.Readable.from(this.#chunks(), {
       objectMode: false
     });
@@ -1300,7 +1442,9 @@ var FSFile = class _FSFile extends BaseFile {
     return readable;
   }
   async *#chunks() {
-    const { start = 0, end } = this.range ?? {};
+    const { range } = await this.fromStart();
+    if (range && isEmptyRange(range)) return;
+    const { start = 0, end } = range ?? {};
     const source = fs.createReadStream(this.#abs, {
       start,
       ...end !== void 0 ? { end: end - 1 } : {}
@@ -1314,70 +1458,68 @@ var FSFile = class _FSFile extends BaseFile {
   }
   writable(options) {
     this.assertWhole("writable");
-    const commit = () => this.#replaceWith(tmpPath);
+    let mode;
+    const commit = async () => {
+      if (mode !== void 0) await fsp.chmod(tmpPath, mode);
+      await this.#replaceWith(tmpPath);
+    };
     const tmpPath = this.#tmp();
     let writer = null;
     let failed = null;
-    const discard = async () => {
-      writer?.destroy();
-      await fsp.unlink(tmpPath).catch(() => {
-      });
-    };
-    const rethrow2 = async (err) => {
-      const cause = failed ?? err;
-      await discard();
-      return writeError(cause);
-    };
-    return new WritableStream({
-      start: async () => {
-        await this.#mkdir();
-        const stream2 = fs.createWriteStream(tmpPath);
-        await new Promise((resolve, reject) => {
-          stream2.once("open", () => {
-            stream2.off("error", reject);
-            resolve();
+    return guardedWritable(
+      {
+        start: async () => {
+          await this.#mkdir();
+          mode = await this.#mode();
+          const stream2 = fs.createWriteStream(tmpPath, {
+            mode: mode ?? 438
           });
-          stream2.once("error", reject);
-        }).catch(writeError);
-        stream2.on("error", (err) => failed ??= err);
-        writer = stream2;
-      },
-      async write(chunk) {
-        if (failed) return rethrow2(failed);
-        let data;
-        try {
-          throwIfAborted(options?.signal);
-          data = chunkBytes(chunk);
-        } catch (err) {
-          return rethrow2(err);
-        }
-        if (!writer.write(data) && !writer.destroyed) {
-          await new Promise((resolve) => {
-            const done = () => {
-              writer.off("drain", done).off("close", done);
-              resolve();
-            };
-            writer.once("drain", done).once("close", done);
-          });
-        }
-        if (failed) return rethrow2(failed);
-      },
-      async close() {
-        try {
           await new Promise((resolve, reject) => {
-            writer.end(
-              (err) => err ? reject(err) : resolve()
-            );
+            stream2.once("open", () => {
+              stream2.off("error", reject);
+              resolve();
+            });
+            stream2.once("error", reject);
+          }).catch(writeError);
+          stream2.on("error", (err) => failed ??= err);
+          writer = stream2;
+        },
+        write: async (chunk) => {
+          if (failed) writeError(failed);
+          const data = new Uint8Array(chunkBytes(chunk));
+          if (!writer.write(data) && !writer.destroyed) {
+            await new Promise((resolve) => {
+              const done = () => {
+                writer.off("drain", done).off("close", done);
+                resolve();
+              };
+              writer.once("drain", done).once("close", done);
+            });
+          }
+          if (failed) writeError(failed);
+        },
+        close: async () => {
+          try {
+            await new Promise((resolve, reject) => {
+              writer.end(
+                (err) => err ? reject(err) : resolve()
+              );
+            });
+            if (failed) throw failed;
+            throwIfAborted(options?.signal);
+            await commit();
+          } catch (err) {
+            writeError(failed ?? err);
+          }
+        },
+        discard: async () => {
+          writer?.destroy();
+          await fsp.unlink(tmpPath).catch(() => {
           });
-          if (failed) throw failed;
-          throwIfAborted(options?.signal);
-          await commit();
-        } catch (err) {
-          return rethrow2(err);
         }
       },
-      abort: discard
-    });
+      options?.signal
+    );
   }
 };
 
@@ -1388,7 +1530,7 @@ var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
 // src/fs/index.ts
 var { FS_PUBLIC_URL: ENV_PUBLIC_URL } = env;
 var FileSystemBucket = class extends BaseBucket {
-  type = "FILESYSTEM";
+  type = "FS";
   // OS directory of the current scope (the root plus the folder prefix).
   get path() {
     return path.join(this.ctx.root, this.ctx.prefix);
@@ -1443,7 +1585,7 @@ function FileSystem(path2, config = {}) {
   if (typeof path2 !== "string" || !path2)
     invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
   const ctx = {
-    provider: "FILESYSTEM",
+    provider: "FS",
     prefix: "",
     publicUrl: publicOrigin(
       "FileSystem publicUrl",
@@ -1453,6 +1595,65 @@ function FileSystem(path2, config = {}) {
   };
   return new FileSystemBucket(ctx);
 }
+
+// src/lib/TokenCache.ts
+var TokenCache = class {
+  #resolve;
+  #value = null;
+  #expiry = 0;
+  #pending = null;
+  /** `resolve` returns the credential and the epoch millis it expires at. */
+  constructor(resolve) {
+    this.#resolve = resolve;
+  }
+  async get() {
+    if (this.#value !== null && Date.now() < this.#expiry) return this.#value;
+    this.#pending ??= this.#refresh().finally(() => {
+      this.#pending = null;
+    });
+    return this.#pending;
+  }
+  async #refresh() {
+    const [value, expiry] = await this.#resolve();
+    this.#value = value;
+    this.#expiry = expiry;
+    return value;
+  }
+};
+
+// src/lib/xml.ts
+var ESCAPES = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;"
+};
+var ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'"
+};
+var escapeXml = (text) => text.replace(/[&<>"']/g, (c) => ESCAPES[c]);
+function extractTags(xmlStr, tag) {
+  const results = [];
+  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g");
+  let match;
+  while ((match = regex.exec(xmlStr)) !== null) results.push(match[1]);
+  return results;
+}
+function getTag(xmlStr, tag) {
+  return extractTags(xmlStr, tag)[0] ?? "";
+}
+var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all, entity) => {
+  if (entity[0] === "#") {
+    const code = entity[1] === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+    return String.fromCodePoint(code);
+  }
+  return ENTITIES[entity] ?? all;
+});
 
 // src/lib/webcrypto.ts
 var enc = new TextEncoder();
@@ -1509,15 +1710,49 @@ async function sha256base64(data) {
   return toBase64(new Uint8Array(buf));
 }
 
-// src/lib/encodeKey.ts
-var rfc3986 = (s) => encodeURIComponent(s).replace(
-  /[!'()*]/g,
-  (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()
-);
-var encodeKey = (key) => key.split("/").map(rfc3986).join("/");
+// src/s3/deleteObjects.ts
+var MAX_DELETE = 1e3;
+async function deleteObjects(files, options) {
+  const { provider, http, url, signal } = options;
+  const keys = files.map(
+    (f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`
+  );
+  const body = `<Delete>${keys.join("")}</Delete>`;
+  const res = await http.post(`${url}?delete=`, {
+    body,
+    // Required body integrity header; S3/R2/MinIO 400 without it.
+    headers: { "x-amz-checksum-sha256": await sha256base64(body) },
+    signal,
+    what: "delete"
+  });
+  const xml = await res.text();
+  const key = (tag) => unescapeXml(getTag(tag, "Key"));
+  const deleted = new Set(extractTags(xml, "Deleted").map(key));
+  const errors = new Map(
+    extractTags(xml, "Error").map((tag) => [key(tag), getTag(tag, "Code")])
+  );
+  const failed = [];
+  for (const file of files) {
+    const code = errors.get(file.path);
+    if (deleted.has(file.path) || code === "NoSuchKey") continue;
+    const error = new BucketError(code || "not confirmed as removed", {
+      provider,
+      code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN"
+    });
+    failed.push({ file, error });
+  }
+  return failed;
+}
 
 // src/lib/sigv4.ts
 var basicDate = () => (/* @__PURE__ */ new Date()).toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
+function assertWeek(provider, seconds) {
+  if (seconds > 7 * 24 * 3600)
+    throw new BucketError(
+      `Invalid expires: ${provider} URLs can last up to 7 days, got ${seconds} seconds`,
+      { code: "INVALID_CONFIG" }
+    );
+}
 var ordinal = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 var signedHeaders = (headers) => Object.keys(headers).map((k) => k.toLowerCase()).sort(ordinal).join(";");
 var decode = (s) => {
@@ -1554,144 +1789,7 @@ async function signature(secret, timestamp, region, canonical) {
   return toHex(await hmacSha256(key, stringToSign));
 }
 
-// src/lib/signS3.ts
-async function signS3(req, auth) {
-  if (!auth.id || !auth.secret)
-    throw new BucketError("S3 signing needs an access key id and secret", {
-      code: "INVALID_CONFIG"
-    });
-  const url = new URL(req.url);
-  const method = req.method.toUpperCase();
-  const body = method === "GET" || method === "HEAD" ? void 0 : req.body;
-  const payload = await sha256hex(body ?? "");
-  const headers = {
-    ...req.headers,
-    // .host (not .hostname) so a non-default port is signed, as MinIO and
-    // other S3-compatible endpoints require.
-    host: url.host,
-    "x-amz-content-sha256": payload,
-    "x-amz-date": req.headers["x-amz-date"] || basicDate(),
-    ...auth.sessionToken ? { "x-amz-security-token": auth.sessionToken } : {}
-  };
-  const timestamp = headers["x-amz-date"];
-  const path2 = canonicalPath(url.pathname);
-  const query = canonicalQuery(url.searchParams);
-  url.pathname = path2;
-  url.search = query;
-  const canonical = canonicalRequest(method, path2, query, headers, payload);
-  const sig = await signature(auth.secret, timestamp, auth.region, canonical);
-  const credential = `${auth.id}/${scopeOf(timestamp, auth.region)}`;
-  return {
-    ...req,
-    url: url.toString(),
-    method,
-    body,
-    headers: {
-      ...headers,
-      Authorization: `AWS4-HMAC-SHA256 Credential=${credential},SignedHeaders=${signedHeaders(headers)},Signature=${sig}`
-    }
-  };
-}
-
-// src/lib/xml.ts
-var ESCAPES = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&apos;"
-};
-var ENTITIES = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'"
-};
-var escapeXml = (text) => text.replace(/[&<>"']/g, (c) => ESCAPES[c]);
-function extractTags(xmlStr, tag) {
-  const results = [];
-  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g");
-  let match;
-  while ((match = regex.exec(xmlStr)) !== null) results.push(match[1]);
-  return results;
-}
-function getTag(xmlStr, tag) {
-  return extractTags(xmlStr, tag)[0] ?? "";
-}
-var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all, entity) => {
-  if (entity[0] === "#") {
-    const code = entity[1] === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
-    return String.fromCodePoint(code);
-  }
-  return ENTITIES[entity] ?? all;
-});
-
-// src/lib/deleteObjects.ts
-var MAX_DELETE = 1e3;
-async function deleteObjects(files, options) {
-  const { provider, http, url, signal } = options;
-  const keys = files.map(
-    (f) => `<Object><Key>${escapeXml(f.path)}</Key></Object>`
-  );
-  const body = `<Delete>${keys.join("")}</Delete>`;
-  const res = await http.post(`${url}?delete=`, {
-    body,
-    // Required body integrity header; S3/R2/MinIO 400 without it.
-    headers: { "x-amz-checksum-sha256": await sha256base64(body) },
-    signal,
-    what: "delete"
-  });
-  const xml = await res.text();
-  const key = (tag) => unescapeXml(getTag(tag, "Key"));
-  const deleted = new Set(extractTags(xml, "Deleted").map(key));
-  const errors = new Map(
-    extractTags(xml, "Error").map((tag) => [key(tag), getTag(tag, "Code")])
-  );
-  const failed = [];
-  for (const file of files) {
-    const code = errors.get(file.path);
-    if (deleted.has(file.path) || code === "NoSuchKey") continue;
-    const error = new BucketError(code || "not confirmed as removed", {
-      provider,
-      code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN"
-    });
-    failed.push({ file, error });
-  }
-  return failed;
-}
-
-// src/lib/presignS3.ts
-async function presignS3(url, method, auth, expiresSeconds) {
-  const u = new URL(url);
-  const timestamp = basicDate();
-  u.searchParams.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
-  u.searchParams.set(
-    "X-Amz-Credential",
-    `${auth.id}/${scopeOf(timestamp, auth.region)}`
-  );
-  u.searchParams.set("X-Amz-Date", timestamp);
-  u.searchParams.set("X-Amz-Expires", String(expiresSeconds));
-  u.searchParams.set("X-Amz-SignedHeaders", "host");
-  if (auth.sessionToken)
-    u.searchParams.set("X-Amz-Security-Token", auth.sessionToken);
-  u.searchParams.sort();
-  u.pathname = canonicalPath(u.pathname);
-  const canonical = canonicalRequest(
-    method,
-    u.pathname,
-    u.searchParams.toString(),
-    { host: u.host },
-    "UNSIGNED-PAYLOAD"
-  );
-  u.searchParams.set(
-    "X-Amz-Signature",
-    await signature(auth.secret, timestamp, auth.region, canonical)
-  );
-  return u.toString();
-}
-
-// src/lib/multipartS3.ts
+// src/s3/multipart.ts
 var S3_PART_SIZE = 8 * 1024 * 1024;
 function request2(o, method, query, body, headers = {}) {
   const url = new URL(o.url);
@@ -1754,137 +1852,52 @@ function multipartS3(o) {
   };
 }
 
-// src/lib/meta.ts
-function metaFromHeaders(headers, prefix, skip) {
-  const meta = {};
-  for (const [key, value] of headers) {
-    if (!key.startsWith(prefix)) continue;
-    const name = key.slice(prefix.length);
-    if (skip?.(name)) continue;
-    meta[name] = value;
-  }
-  return meta;
-}
-function metaExtras(cacheControl, disposition) {
-  return {
-    ...cacheControl ? { cacheControl } : {},
-    ...disposition ? { disposition } : {}
-  };
+// src/s3/presign.ts
+async function presignS3(url, method, auth, expiresSeconds) {
+  const u = new URL(url);
+  const timestamp = basicDate();
+  u.searchParams.set("X-Amz-Algorithm", "AWS4-HMAC-SHA256");
+  u.searchParams.set(
+    "X-Amz-Credential",
+    `${auth.id}/${scopeOf(timestamp, auth.region)}`
+  );
+  u.searchParams.set("X-Amz-Date", timestamp);
+  u.searchParams.set("X-Amz-Expires", String(expiresSeconds));
+  u.searchParams.set("X-Amz-SignedHeaders", "host");
+  if (auth.sessionToken)
+    u.searchParams.set("X-Amz-Security-Token", auth.sessionToken);
+  u.searchParams.sort();
+  u.pathname = canonicalPath(u.pathname);
+  const canonical = canonicalRequest(
+    method,
+    u.pathname,
+    u.searchParams.toString(),
+    { host: u.host },
+    "UNSIGNED-PAYLOAD"
+  );
+  u.searchParams.set(
+    "X-Amz-Signature",
+    await signature(auth.secret, timestamp, auth.region, canonical)
+  );
+  return u.toString();
 }
 
-// src/lib/TokenCache.ts
-var TokenCache = class {
-  #resolve;
-  #value = null;
-  #expiry = 0;
-  #pending = null;
-  /** `resolve` returns the credential and the epoch millis it expires at. */
-  constructor(resolve) {
-    this.#resolve = resolve;
-  }
-  async get() {
-    if (this.#value !== null && Date.now() < this.#expiry) return this.#value;
-    this.#pending ??= this.#refresh().finally(() => {
-      this.#pending = null;
-    });
-    return this.#pending;
-  }
-  async #refresh() {
-    const [value, expiry] = await this.#resolve();
-    this.#value = value;
-    this.#expiry = expiry;
-    return value;
-  }
-};
-
-// src/lib/s3like.ts
-function s3Context(config, prefix = "") {
-  const url = config.endpoint ? `${config.endpoint}/${config.name}` : `https://${config.name}.s3.${config.region}.amazonaws.com`;
-  const auth = new TokenCache(async () => {
-    if (config.auth) return [config.auth, Infinity];
-    const resolved = await config.resolveAuth(config.region);
-    return [resolved, resolved.expiry - 6e4];
-  });
-  return {
-    provider: config.type,
-    prefix,
-    publicUrl: config.publicUrl,
-    config,
-    url,
-    auth,
-    http: new Http({
-      provider: config.type,
-      authorize: async (req) => signS3(req, await auth.get())
-    })
-  };
-}
+// src/s3/File.ts
 var bucketId = ({ url, config }) => {
   if (!new URL(url).host.endsWith(".amazonaws.com")) return address(url);
   return `${config.region.startsWith("us-gov-") ? "aws-gov" : "aws"}/${config.name}`;
 };
-var makeUrl = (ctx, path2 = "") => path2 ? `${ctx.url}/${encodeKey(path2.replace(/^\//, ""))}` : ctx.url;
-var S3LikeBucket = class extends BaseBucket {
-  type;
-  constructor(ctx) {
-    super(ctx);
-    this.type = ctx.provider;
-  }
-  make(key) {
-    return new S3LikeFile(key, this.ctx);
-  }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
-    return {
-      type: this.type,
-      name: this.ctx.config.name,
-      url: this.ctx.url,
-      id: (await this.ctx.auth.get()).id
-    };
-  }
-  async page(prefix, cursor, opts) {
-    const url = new URL(makeUrl(this.ctx));
-    url.searchParams.set("list-type", "2");
-    if (prefix) url.searchParams.set("prefix", prefix);
-    if (cursor) url.searchParams.set("continuation-token", cursor);
-    const res = await this.ctx.http.get(url.toString(), {
-      signal: opts?.signal,
-      what: "list"
-    });
-    const xml = await res.text();
-    return {
-      keys: extractTags(xml, "Contents").map(
-        (item) => unescapeXml(getTag(item, "Key"))
-      ),
-      next: getTag(xml, "IsTruncated") === "true" ? getTag(xml, "NextContinuationToken") : void 0
-    };
-  }
-  async removeAll(files, opts) {
-    const { provider, http } = this.ctx;
-    const url = makeUrl(this.ctx);
-    const signal = opts?.signal;
-    const failed = [];
-    for (let i = 0; i < files.length; i += MAX_DELETE) {
-      const batch = files.slice(i, i + MAX_DELETE);
-      try {
-        const options = { provider, http, url, signal };
-        failed.push(...await deleteObjects(batch, options));
-      } catch (err) {
-        throwIfAborted(signal);
-        const error = this.failure(err);
-        return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
-      }
-    }
-    return failed;
-  }
-};
+var makeUrl = (ctx, path2 = "") => path2 ? `${ctx.url}/${encodeKey(path2)}` : ctx.url;
 var S3LikeFile = class extends BaseFile {
   #url(path2) {
     return makeUrl(this.ctx, path2);
   }
+  get readsTail() {
+    return true;
+  }
   async fetch(opts) {
-    const rh = this.range && rangeHeader(this.range);
     return this.ctx.http.get(this.#url(this.path), {
-      headers: rh ? { Range: rh } : {},
+      headers: rangeHeaders(this.range),
       signal: opts?.signal
     });
   }
@@ -1895,17 +1908,7 @@ var S3LikeFile = class extends BaseFile {
       what: "HEAD"
     });
     if (res.status === 404) return null;
-    return {
-      size: parseInt(res.headers.get("content-length") ?? "0", 10),
-      type: res.headers.get("content-type"),
-      modified: new Date(res.headers.get("last-modified") ?? Date.now()),
-      version: res.headers.get("x-amz-version-id"),
-      metadata: metaFromHeaders(res.headers, "x-amz-meta-"),
-      ...metaExtras(
-        res.headers.get("cache-control"),
-        res.headers.get("content-disposition")
-      )
-    };
+    return infoFromHeaders(res.headers, "x-amz-meta-", "x-amz-version-id");
   }
   #putHeaders(options) {
     return metaHeaders(this.meta(options), {
@@ -1958,21 +1961,128 @@ var S3LikeFile = class extends BaseFile {
     return this.ctx.config.canonicalPublic ? publicUrlFrom(this.ctx.url, this.path) : null;
   }
   async sign(method, seconds) {
+    assertWeek(this.provider, seconds);
     const auth = await this.ctx.auth.get();
     return presignS3(this.#url(this.path), method, auth, seconds);
   }
 };
 
-// src/s3/index.ts
-var {
-  AWS_BUCKET: ENV_BUCKET,
-  AWS_ACCESS_KEY_ID: ENV_ID,
-  AWS_SECRET_ACCESS_KEY: ENV_KEY,
-  AWS_SESSION_TOKEN: ENV_SESSION_TOKEN,
-  AWS_REGION: ENV_REGION,
-  AWS_ENDPOINT_URL: ENV_ENDPOINT,
-  AWS_PUBLIC_URL: ENV_PUBLIC_URL2
-} = env;
+// src/s3/sign.ts
+async function signS3(req, auth) {
+  if (!auth.id || !auth.secret)
+    throw new BucketError("S3 signing needs an access key id and secret", {
+      code: "INVALID_CONFIG"
+    });
+  const url = new URL(req.url);
+  const method = req.method.toUpperCase();
+  const body = method === "GET" || method === "HEAD" ? void 0 : req.body;
+  const payload = await sha256hex(body ?? "");
+  const headers = {
+    ...req.headers,
+    // .host (not .hostname) so a non-default port is signed, as MinIO and
+    // other S3-compatible endpoints require.
+    host: url.host,
+    "x-amz-content-sha256": payload,
+    "x-amz-date": req.headers["x-amz-date"] || basicDate(),
+    ...auth.sessionToken ? { "x-amz-security-token": auth.sessionToken } : {}
+  };
+  const timestamp = headers["x-amz-date"];
+  const path2 = canonicalPath(url.pathname);
+  const query = canonicalQuery(url.searchParams);
+  url.pathname = path2;
+  url.search = query;
+  const canonical = canonicalRequest(method, path2, query, headers, payload);
+  const sig = await signature(auth.secret, timestamp, auth.region, canonical);
+  const credential = `${auth.id}/${scopeOf(timestamp, auth.region)}`;
+  return {
+    ...req,
+    url: url.toString(),
+    method,
+    body,
+    headers: {
+      ...headers,
+      Authorization: `AWS4-HMAC-SHA256 Credential=${credential},SignedHeaders=${signedHeaders(headers)},Signature=${sig}`
+    }
+  };
+}
+
+// src/s3/Bucket.ts
+function s3Context(config, prefix = "") {
+  const url = config.endpoint ? `${config.endpoint}/${config.name}` : `https://${config.name}.s3.${config.region}.amazonaws.com`;
+  const auth = new TokenCache(async () => {
+    if (config.auth) return [config.auth, Infinity];
+    const resolved = await config.resolveAuth(config.region);
+    return [resolved, resolved.expiry - 6e4];
+  });
+  return {
+    provider: config.type,
+    prefix,
+    publicUrl: config.publicUrl,
+    config,
+    url,
+    auth,
+    http: new Http({
+      provider: config.type,
+      authorize: async (req) => signS3(req, await auth.get())
+    })
+  };
+}
+var S3LikeBucket = class extends BaseBucket {
+  type;
+  constructor(ctx) {
+    super(ctx);
+    this.type = ctx.provider;
+  }
+  make(key) {
+    return new S3LikeFile(key, this.ctx);
+  }
+  async info(opts) {
+    throwIfAborted(opts?.signal);
+    return {
+      type: this.type,
+      name: this.ctx.config.name,
+      url: this.ctx.url,
+      id: (await abortable(this.ctx.auth.get(), opts?.signal)).id
+    };
+  }
+  async page(prefix, cursor, opts) {
+    const url = new URL(makeUrl(this.ctx));
+    url.searchParams.set("list-type", "2");
+    if (prefix) url.searchParams.set("prefix", prefix);
+    if (cursor) url.searchParams.set("continuation-token", cursor);
+    const res = await this.ctx.http.get(url.toString(), {
+      signal: opts?.signal,
+      what: "list"
+    });
+    const xml = await res.text();
+    return {
+      keys: extractTags(xml, "Contents").map(
+        (item) => unescapeXml(getTag(item, "Key"))
+      ),
+      next: getTag(xml, "IsTruncated") === "true" ? getTag(xml, "NextContinuationToken") : void 0
+    };
+  }
+  async removeAll(files, opts) {
+    const { provider, http } = this.ctx;
+    const url = makeUrl(this.ctx);
+    const signal = opts?.signal;
+    const failed = [];
+    for (let i = 0; i < files.length; i += MAX_DELETE) {
+      const batch = files.slice(i, i + MAX_DELETE);
+      try {
+        const options = { provider, http, url, signal };
+        failed.push(...await deleteObjects(batch, options));
+      } catch (err) {
+        throwIfAborted(signal);
+        const error = this.failure(err);
+        return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
+      }
+    }
+    return failed;
+  }
+};
+
+// src/s3/auth.ts
 async function fetchInstanceCredentials(region) {
   const toCache = (data) => ({
     id: data.AccessKeyId,
@@ -2026,6 +2136,17 @@ async function fetchInstanceCredentials(region) {
     "EC2 instance"
   );
 }
+
+// src/s3/index.ts
+var {
+  AWS_BUCKET: ENV_BUCKET,
+  AWS_ACCESS_KEY_ID: ENV_ID,
+  AWS_SECRET_ACCESS_KEY: ENV_KEY,
+  AWS_SESSION_TOKEN: ENV_SESSION_TOKEN,
+  AWS_REGION: ENV_REGION,
+  AWS_ENDPOINT_URL: ENV_ENDPOINT,
+  AWS_PUBLIC_URL: ENV_PUBLIC_URL2
+} = env;
 function S3(bucket = ENV_BUCKET || "", {
   id,
   secret,
@@ -2107,7 +2228,7 @@ function CloudflareR2(name = ENV_BUCKET2 || "", {
   return new S3LikeBucket(ctx);
 }
 
-// src/lib/signGCS.ts
+// src/gcs/auth.ts
 var enc2 = new TextEncoder();
 var b64urlJson = (o) => toBase64Url(enc2.encode(JSON.stringify(o)));
 var withExpiry = (data) => [
@@ -2163,6 +2284,52 @@ async function getMetadataToken() {
     });
   return withExpiry(await res.json());
 }
+function readServiceAccount(path2) {
+  if (!fs)
+    return invalidConfig(
+      "GOOGLE_APPLICATION_CREDENTIALS needs Node's fs module to read the file"
+    );
+  let json = null;
+  try {
+    json = JSON.parse(fs.readFileSync(path2, "utf-8"));
+  } catch (err) {
+    const code = err.code ?? "it is not valid JSON";
+    invalidConfig(
+      `GOOGLE_APPLICATION_CREDENTIALS could not be read from "${path2}": ${code}`
+    );
+  }
+  if (!json?.client_email || !json.private_key)
+    return invalidConfig(
+      `GOOGLE_APPLICATION_CREDENTIALS must be a service account file, with a "client_email" and "private_key"; "${path2}" is not`
+    );
+  return {
+    clientEmail: json.client_email,
+    privateKey: lineBreaks(json.private_key)
+  };
+}
+var lineBreaks = (key) => key.replace(/\\n/g, "\n");
+function loadAuth(own) {
+  if (own.clientEmail !== void 0 || own.privateKey !== void 0) {
+    if (!own.clientEmail || !own.privateKey)
+      return invalidConfig(
+        'GCS needs both "clientEmail" and "privateKey" when passing any of them. Pass neither to read them from the environment.'
+      );
+    return {
+      clientEmail: own.clientEmail,
+      privateKey: lineBreaks(own.privateKey)
+    };
+  }
+  const credPath = env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (credPath) return readServiceAccount(credPath);
+  const { GCS_CLIENT_EMAIL: clientEmail, GCS_PRIVATE_KEY: privateKey } = env;
+  if (clientEmail && privateKey)
+    return { clientEmail, privateKey: lineBreaks(privateKey) };
+  if (clientEmail || privateKey)
+    invalidConfig("GCS needs both GCS_CLIENT_EMAIL and GCS_PRIVATE_KEY");
+  return null;
+}
+
+// src/gcs/sign.ts
 async function presignGCS({
   url,
   bucket,
@@ -2174,7 +2341,7 @@ async function presignGCS({
   const timestamp = basicDate();
   const scope2 = `${timestamp.slice(0, 8)}/auto/storage/goog4_request`;
   const host = new URL(url).host;
-  const path2 = `/${bucket}/${encodeKey(key.replace(/^\//, ""))}`;
+  const path2 = `/${bucket}/${encodeKey(key)}`;
   const params = new URLSearchParams({
     "X-Goog-Algorithm": "GOOG4-RSA-SHA256",
     "X-Goog-Credential": `${auth.clientEmail}/${scope2}`,
@@ -2205,15 +2372,17 @@ async function presignGCS({
 // src/gcs/File.ts
 var GCSFile = class extends BaseFile {
   #apiUrl(path2 = this.path) {
-    return `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o/${encodeURIComponent(path2)}`;
+    return `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o/${encodeSegment(path2)}`;
   }
   #uploadUrl(query) {
     return `${this.ctx.url}/upload/storage/v1/b/${this.ctx.bucket}/o?${query}`;
   }
+  get readsTail() {
+    return true;
+  }
   async fetch(opts) {
-    const rh = this.range && rangeHeader(this.range);
     return this.ctx.http.get(`${this.#apiUrl()}?alt=media`, {
-      headers: rh ? { Range: rh } : {},
+      headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET"
     });
@@ -2337,7 +2506,7 @@ Content-Type: ${type ?? "application/octet-stream"}\r
   }
   async copy(key, opts) {
     await this.ctx.http.post(
-      `${this.#apiUrl()}/copyTo/b/${this.ctx.bucket}/o/${encodeURIComponent(key)}`,
+      `${this.#apiUrl()}/copyTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`,
       { signal: opts?.signal, what: "COPY" }
     );
   }
@@ -2355,6 +2524,7 @@ Content-Type: ${type ?? "application/octet-stream"}\r
     return publicUrlFrom(`${this.ctx.url}/${this.ctx.bucket}`, this.path);
   }
   async sign(method, seconds) {
+    assertWeek(this.provider, seconds);
     const { auth } = this.ctx;
     if (!auth) return null;
     return presignGCS({
@@ -2390,45 +2560,13 @@ function resolveConfig(bucket, config) {
     )
   };
 }
-function readServiceAccount(path2) {
-  if (!fs)
-    return invalidConfig(
-      "GOOGLE_APPLICATION_CREDENTIALS needs Node's fs module to read the file"
-    );
-  let json = null;
-  try {
-    json = JSON.parse(fs.readFileSync(path2, "utf-8"));
-  } catch (err) {
-    const code = err.code ?? "it is not valid JSON";
-    invalidConfig(
-      `GOOGLE_APPLICATION_CREDENTIALS could not be read from "${path2}": ${code}`
-    );
-  }
-  if (!json?.client_email || !json.private_key)
-    return invalidConfig(
-      `GOOGLE_APPLICATION_CREDENTIALS must be a service account file, with a "client_email" and "private_key"; "${path2}" is not`
-    );
-  return {
-    clientEmail: json.client_email,
-    privateKey: json.private_key.replace(/\\n/g, "\n")
-  };
-}
-function loadAuth() {
-  const credPath = env.GOOGLE_APPLICATION_CREDENTIALS;
-  if (credPath) return readServiceAccount(credPath);
-  const clientEmail = env.GCS_CLIENT_EMAIL;
-  const privateKey = env.GCS_PRIVATE_KEY?.replace(/\\n/g, "\n");
-  if (clientEmail && privateKey) return { clientEmail, privateKey };
-  if (clientEmail || privateKey)
-    invalidConfig("GCS needs both GCS_CLIENT_EMAIL and GCS_PRIVATE_KEY");
-  return null;
-}
-function gcsContext(config) {
+function gcsContext(config, own) {
   let auth = null;
   try {
-    auth = loadAuth();
+    auth = loadAuth(own);
   } catch (err) {
-    if (!config.anonymous) throw err;
+    const passed = own.clientEmail !== void 0 || own.privateKey !== void 0;
+    if (!config.anonymous || passed) throw err;
   }
   const token = new TokenCache(
     () => auth ? getAccessToken(auth) : getMetadataToken()
@@ -2487,11 +2625,11 @@ var GCSBucket = class extends BaseBucket {
 };
 function GCS(bucket = ENV_BUCKET3 || "", config = {}) {
   const resolved = resolveConfig(bucket, config);
-  const ctx = gcsContext(resolved);
+  const ctx = gcsContext(resolved, config);
   return new GCSBucket(ctx);
 }
 
-// src/lib/signAzure.ts
+// src/azure/sign.ts
 var plainDate = () => (/* @__PURE__ */ new Date()).toUTCString();
 function canonicalHeaders(headers) {
   return Object.entries(headers).filter(([k]) => k.toLowerCase().startsWith("x-ms-")).sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase())).map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`).join("\n");
@@ -2558,8 +2696,7 @@ async function presignAzure({
   const format = (d) => d.toISOString().replace(/\.\d+Z$/, "Z");
   const start = format(now);
   const end = format(expiry);
-  const blob = path2.replace(/^\//, "");
-  const canonicalizedResource = `/blob/${account}/${container}/${blob}`;
+  const canonicalizedResource = `/blob/${account}/${container}/${path2}`;
   const protocol = url.startsWith("https:") ? "https" : "https,http";
   const stringToSign = [
     permission,
@@ -2599,7 +2736,7 @@ async function presignAzure({
     spr: protocol,
     sig: signature2
   });
-  return `${url.replace(/\/+$/, "")}/${container}/${encodeKey(blob)}?${params}`;
+  return `${url.replace(/\/+$/, "")}/${container}/${encodeKey(path2)}?${params}`;
 }
 
 // src/azure/File.ts
@@ -2613,9 +2750,8 @@ var AzureFile = class extends BaseFile {
     return params ? `${base}?${new URLSearchParams(params)}` : base;
   }
   async fetch(opts) {
-    const rh = this.range && rangeHeader(this.range);
     return this.ctx.http.get(this.#url(), {
-      headers: rh ? { "x-ms-range": rh } : {},
+      headers: rangeHeaders(this.range, "x-ms-range"),
       signal: opts?.signal,
       what: "GET"
     });
@@ -2627,17 +2763,7 @@ var AzureFile = class extends BaseFile {
       what: "HEAD"
     });
     if (res.status === 404) return null;
-    return {
-      size: parseInt(res.headers.get("content-length") ?? "0", 10),
-      type: res.headers.get("content-type"),
-      modified: new Date(res.headers.get("last-modified") ?? Date.now()),
-      version: res.headers.get("x-ms-version-id"),
-      metadata: metaFromHeaders(res.headers, "x-ms-meta-"),
-      ...metaExtras(
-        res.headers.get("cache-control"),
-        res.headers.get("content-disposition")
-      )
-    };
+    return infoFromHeaders(res.headers, "x-ms-meta-", "x-ms-version-id");
   }
   #blobHeaders(options) {
     return metaHeaders(this.meta(options), {
@@ -2660,7 +2786,8 @@ var AzureFile = class extends BaseFile {
   // is no server-side session to open or abort; uncommitted blocks are
   // garbage-collected by Azure after about a week.
   target(options) {
-    const blockId = (n) => toBase64(toBytes(String(n).padStart(6, "0")));
+    const upload = crypto.getRandomValues(new Uint8Array(4));
+    const blockId = (n) => toBase64(new Uint8Array([...upload, n >> 8, n & 255]));
     const headers = this.#blobHeaders(options);
     return {
       partSize: 8 * 1024 * 1024,
@@ -2742,10 +2869,36 @@ var AzureFile = class extends BaseFile {
   }
 };
 
-// src/azure/index.ts
+// src/azure/auth.ts
+var RESOURCE = "resource=https://storage.azure.com/";
+function tokenRequest() {
+  const { IDENTITY_ENDPOINT: endpoint, IDENTITY_HEADER: secret } = env;
+  if (endpoint && secret)
+    return [
+      `${endpoint}?api-version=2019-08-01&${RESOURCE}`,
+      { "X-IDENTITY-HEADER": secret }
+    ];
+  return [
+    `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&${RESOURCE}`,
+    { Metadata: "true" }
+  ];
+}
+async function fetchIdentityToken() {
+  const [url, headers] = tokenRequest();
+  const res = await request("Azure", "identity token", url, { headers });
+  if (!res.ok)
+    throw new BucketError("Azure Managed Identity token fetch failed", {
+      provider: "Azure",
+      status: res.status,
+      code: "UNAUTHORIZED"
+    });
+  const data = await res.json();
+  return [data.access_token, (Number(data.expires_on) - 60) * 1e3];
+}
+
+// src/azure/config.ts
 var {
   AZURE_ACCOUNT: ENV_ACCOUNT2,
-  AZURE_CONTAINER: ENV_CONTAINER,
   AZURE_KEY: ENV_KEY3,
   AZURE_URL: ENV_URL3,
   AZURE_PUBLIC_URL: ENV_PUBLIC_URL5,
@@ -2831,29 +2984,15 @@ function resolveConfig2(container, config) {
     )
   };
 }
-async function fetchIdentityToken() {
-  const res = await request(
-    "AZURE",
-    "identity token",
-    "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/",
-    { headers: { Metadata: "true" } }
-  );
-  if (!res.ok)
-    throw new BucketError("Azure Managed Identity token fetch failed", {
-      provider: "AZURE",
-      status: res.status,
-      code: "UNAUTHORIZED"
-    });
-  const data = await res.json();
-  const expiry = Date.now() + (parseInt(data.expires_in) - 60) * 1e3;
-  return [data.access_token, expiry];
-}
+
+// src/azure/index.ts
+var { AZURE_CONTAINER: ENV_CONTAINER } = env;
 function azureContext(config) {
   const { account, container, key, publicUrl } = config;
   const token = new TokenCache(fetchIdentityToken);
   const host = config.url || `https://${account}.blob.core.windows.net`;
   return {
-    provider: "AZURE",
+    provider: "Azure",
     prefix: "",
     publicUrl,
     account,
@@ -2861,17 +3000,19 @@ function azureContext(config) {
     url: host,
     key,
     http: new Http({
-      provider: "AZURE",
+      provider: "Azure",
       authorize: async (req) => {
         const u = new URL(req.url);
         const params = Object.fromEntries(u.searchParams);
+        const body = req.body === void 0 ? void 0 : toBytes(req.body);
         const headers = {
           ...req.headers,
-          ...req.body !== void 0 ? { "Content-Length": String(toBytes(req.body).byteLength) } : {}
+          ...body ? { "Content-Length": String(body.byteLength) } : {}
         };
         if (key) {
           return {
             ...req,
+            body,
             headers: await signAzure(
               req.method,
               u.pathname,
@@ -2883,6 +3024,7 @@ function azureContext(config) {
         }
         return {
           ...req,
+          body,
           headers: {
             ...headers,
             "x-ms-date": (/* @__PURE__ */ new Date()).toUTCString(),
@@ -2895,7 +3037,7 @@ function azureContext(config) {
   };
 }
 var AzureBucket = class extends BaseBucket {
-  type = "AZURE";
+  type = "Azure";
   make(key) {
     return new AzureFile(key, this.ctx);
   }
@@ -2936,13 +3078,13 @@ function Azure(container = ENV_CONTAINER || "", config = {}) {
 // src/b2/session.ts
 var API_VERSION_URL = "/b2api/v2/";
 var authError = (message, status) => {
-  throw new BucketError(message, { provider: "BACKBLAZE", status });
+  throw new BucketError(message, { provider: "B2", status });
 };
 var isRejected = (e) => e instanceof BucketError && e.status === 401;
 async function authorize(id, secret, name, knownBucketId = "") {
   const derived = toBase64(toBytes(id + ":" + secret));
   const res = await request(
-    "BACKBLAZE",
+    "B2",
     "authorize",
     "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
     { headers: { Authorization: "Basic " + derived } }
@@ -2981,7 +3123,7 @@ async function authorize(id, secret, name, knownBucketId = "") {
       `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`
     );
   const url = apiBase + "b2_list_buckets?accountId=" + encodeURIComponent(data.accountId) + "&bucketName=" + encodeURIComponent(name);
-  const listRes = await request("BACKBLAZE", "list buckets", url, {
+  const listRes = await request("B2", "list buckets", url, {
     headers: { Authorization: auth.token }
   });
   if (!listRes.ok)
@@ -3054,14 +3196,17 @@ var decode2 = (value) => {
   }
 };
 var B2File = class extends BaseFile {
+  #auth(signal) {
+    return abortable(this.ctx.session.get(), signal);
+  }
   // The download-by-name URL, only known once the account has authorized.
-  async #downloadUrl() {
-    const auth = await this.ctx.session.get();
+  async #downloadUrl(signal) {
+    const auth = await this.#auth(signal);
     return auth.base + "file/" + auth.bucketName + "/" + encodeKey(this.path);
   }
   // A JSON API call; `name` is the B2 operation, e.g. "b2_hide_file".
   async #api(name, body, options = {}) {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(options.signal);
     return this.ctx.http.post(auth.apiBase + name, {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -3071,7 +3216,7 @@ var B2File = class extends BaseFile {
   }
   // Asks for an upload URL, which comes with its own single-use token.
   async #uploadAuth(query, signal) {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(signal);
     const res = await this.ctx.http.get(auth.apiBase + query, {
       signal,
       what: "upload url"
@@ -3102,39 +3247,30 @@ var B2File = class extends BaseFile {
     return sha1;
   }
   async fetch(opts) {
-    const rh = this.range && rangeHeader(this.range);
-    return this.ctx.http.get(await this.#downloadUrl(), {
-      headers: rh ? { Range: rh } : {},
+    return this.ctx.http.get(await this.#downloadUrl(opts?.signal), {
+      headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET"
     });
   }
   async stat(opts) {
-    const res = await this.ctx.http.head(await this.#downloadUrl(), {
-      signal: opts?.signal,
-      ok: [404],
-      what: "HEAD"
-    });
-    if (res.status === 404) return null;
-    const ts = res.headers.get("x-bz-upload-timestamp");
-    const cacheControl = res.headers.get("cache-control");
-    const metadata = metaFromHeaders(
-      res.headers,
-      "x-bz-info-",
-      (k) => k.startsWith("b2-")
+    const res = await this.ctx.http.head(
+      await this.#downloadUrl(opts?.signal),
+      {
+        signal: opts?.signal,
+        ok: [404],
+        what: "HEAD"
+      }
     );
-    for (const key in metadata) metadata[key] = decode2(metadata[key]);
-    return {
-      size: Number(res.headers.get("content-length") ?? 0),
-      type: res.headers.get("content-type"),
-      modified: ts ? new Date(Number(ts)) : /* @__PURE__ */ new Date(),
-      version: res.headers.get("x-bz-file-id"),
-      metadata,
-      ...metaExtras(
-        cacheControl === NO_CACHE ? null : cacheControl,
-        res.headers.get("content-disposition")
-      )
-    };
+    if (res.status === 404) return null;
+    const info = infoFromHeaders(res.headers, "x-bz-info-", "x-bz-file-id");
+    const time = res.headers.get("x-bz-upload-timestamp");
+    if (time) info.modified = new Date(Number(time));
+    if (info.cacheControl === NO_CACHE) delete info.cacheControl;
+    for (const [key, value] of Object.entries(info.metadata))
+      if (key.startsWith("b2-")) delete info.metadata[key];
+      else info.metadata[key] = decode2(value);
+    return info;
   }
   // Detect from the extension like every other provider; fall back to B2's
   // server-side auto-detection ("b2/x-auto") only for unknown extensions.
@@ -3150,7 +3286,7 @@ var B2File = class extends BaseFile {
     });
   }
   async put(data, options) {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(options.signal);
     const headers = {
       // B2 requires the name and the info percent-encoded.
       "X-Bz-File-Name": encodeKey(this.path),
@@ -3173,12 +3309,12 @@ var B2File = class extends BaseFile {
       // B2's recommendedPartSize is ~100 MB, far too much to buffer per part,
       // so use our own 8 MiB and only defer to B2 when its minimum is higher.
       partSize: async () => {
-        const auth = await this.ctx.session.get();
+        const auth = await this.#auth(options.signal);
         return Math.max(auth.absoluteMinimumPartSize, 8 * 1024 * 1024);
       },
       single: (data) => this.put(data, options),
       start: async () => {
-        const auth = await this.ctx.session.get();
+        const auth = await this.#auth(options.signal);
         const res = await this.#api(
           "b2_start_large_file",
           {
@@ -3223,7 +3359,7 @@ var B2File = class extends BaseFile {
     return a.bucketId === b.bucketId;
   }
   async delete(opts) {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(opts?.signal);
     await retry(async () => {
       const res = await this.#api(
         "b2_hide_file",
@@ -3237,12 +3373,12 @@ var B2File = class extends BaseFile {
     }, opts?.signal);
   }
   async canonicalUrl() {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth();
     return publicUrlFrom(`${auth.base}file/${auth.bucketName}`, this.path);
   }
   async sign(method, seconds) {
     if (method === "PUT") return null;
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth();
     const res = await this.#api("b2_get_download_authorization", {
       bucketId: auth.bucketId,
       fileNamePrefix: this.path,
@@ -3262,12 +3398,12 @@ var {
 } = env;
 function b2Context(session, publicUrl, keys) {
   return {
-    provider: "BACKBLAZE",
+    provider: "B2",
     prefix: "",
     publicUrl,
     session,
     http: new Http({
-      provider: "BACKBLAZE",
+      provider: "B2",
       authorize: async (req) => ({
         ...req,
         headers: { Authorization: (await session.get()).token, ...req.headers }
@@ -3277,7 +3413,7 @@ function b2Context(session, publicUrl, keys) {
       refresh: (req) => session.refresh(req.headers.Authorization)
     }),
     s3: new Http({
-      provider: "BACKBLAZE",
+      provider: "B2",
       authorize: (req) => {
         const region = new URL(req.url).hostname.split(".")[1];
         return signS3(req, { id: keys.id, secret: keys.secret, region });
@@ -3286,13 +3422,13 @@ function b2Context(session, publicUrl, keys) {
   };
 }
 var BackBlazeInstance = class extends BaseBucket {
-  type = "BACKBLAZE";
+  type = "B2";
   make(key) {
     return new B2File(key, this.ctx);
   }
   async info(opts) {
     throwIfAborted(opts?.signal);
-    const auth = await this.ctx.session.get();
+    const auth = await abortable(this.ctx.session.get(), opts?.signal);
     return {
       type: this.type,
       name: auth.bucketName,
@@ -3301,7 +3437,7 @@ var BackBlazeInstance = class extends BaseBucket {
     };
   }
   async page(prefix, cursor, opts) {
-    const auth = await this.ctx.session.get();
+    const auth = await abortable(this.ctx.session.get(), opts?.signal);
     let url = auth.apiBase + "b2_list_file_names?bucketId=" + encodeURIComponent(auth.bucketId);
     if (prefix) url += "&prefix=" + encodeURIComponent(prefix);
     if (cursor) url += "&startFileName=" + encodeURIComponent(cursor);
@@ -3316,7 +3452,7 @@ var BackBlazeInstance = class extends BaseBucket {
   // it refuses master keys, so whatever it leaves is hidden one by one.
   async removeAll(files, opts) {
     const { provider, s3: http, session } = this.ctx;
-    const { s3Url: url } = await session.get();
+    const { s3Url: url } = await abortable(session.get(), opts?.signal);
     const signal = opts?.signal;
     const failed = [];
     let batches = url !== "";
@@ -3416,7 +3552,7 @@ var MemoryFile = class extends BaseFile {
 // src/memory/index.ts
 var { MEMORY_PUBLIC_URL: ENV_PUBLIC_URL7 } = env;
 var MemoryBucket = class extends BaseBucket {
-  type = "MEMORY";
+  type = "Memory";
   make(key) {
     return new MemoryFile(key, this.ctx);
   }
@@ -3439,7 +3575,7 @@ function Memory(name = "memory", config = {}) {
   if (typeof name !== "string" || !name)
     invalidConfig("Memory needs a bucket name.");
   const ctx = {
-    provider: "MEMORY",
+    provider: "Memory",
     prefix: "",
     publicUrl: publicOrigin(
       "Memory publicUrl",

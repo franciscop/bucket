@@ -1,14 +1,12 @@
-import { presignAzure } from "../lib/signAzure.ts";
+import { presignAzure } from "./sign.ts";
 import BucketError from "../lib/BucketError.ts";
 import { address } from "../lib/config.ts";
-import { encodeKey } from "../lib/encodeKey.ts";
-import { toBytes } from "../lib/bytes.ts";
+import { encodeKey } from "../lib/urls.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
-import metaFromHeaders, { metaExtras } from "../lib/meta.ts";
+import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
-import { rangeHeader } from "../lib/range.ts";
-import { metaHeaders } from "../lib/writeMeta.ts";
+import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
@@ -37,9 +35,8 @@ export class AzureFile extends BaseFile<AzureContext> {
   protected async fetch(opts?: ReadOptions): Promise<Response> {
     // Azure's SharedKey StringToSign has no slot for a standard `Range`
     // header, but it does sign every `x-ms-*` header, so use `x-ms-range`.
-    const rh = this.range && rangeHeader(this.range);
     return this.ctx.http.get(this.#url(), {
-      headers: rh ? { "x-ms-range": rh } : {},
+      headers: rangeHeaders(this.range, "x-ms-range"),
       signal: opts?.signal,
       what: "GET",
     });
@@ -52,17 +49,7 @@ export class AzureFile extends BaseFile<AzureContext> {
       what: "HEAD",
     });
     if (res.status === 404) return null;
-    return {
-      size: parseInt(res.headers.get("content-length") ?? "0", 10),
-      type: res.headers.get("content-type"),
-      modified: new Date(res.headers.get("last-modified") ?? Date.now()),
-      version: res.headers.get("x-ms-version-id"),
-      metadata: metaFromHeaders(res.headers, "x-ms-meta-"),
-      ...metaExtras(
-        res.headers.get("cache-control"),
-        res.headers.get("content-disposition"),
-      ),
-    };
+    return infoFromHeaders(res.headers, "x-ms-meta-", "x-ms-version-id");
   }
 
   #blobHeaders(options: WriteOptions): Record<string, string> {
@@ -88,9 +75,11 @@ export class AzureFile extends BaseFile<AzureContext> {
   // is no server-side session to open or abort; uncommitted blocks are
   // garbage-collected by Azure after about a week.
   protected target(options: WriteOptions): ChunkedTarget<string[], string> {
-    // Block ids must be base64 and all the same length, so pad the index.
+    // Random, or two uploads at once would replace each other's blocks. Azure
+    // needs all the ids for a file to have the same length, always 6 bytes here.
+    const upload = crypto.getRandomValues(new Uint8Array(4));
     const blockId = (n: number) =>
-      toBase64(toBytes(String(n).padStart(6, "0")));
+      toBase64(new Uint8Array([...upload, n >> 8, n & 0xff]));
     // Built up front, so bad metadata fails before any block is sent.
     const headers = this.#blobHeaders(options);
     return {

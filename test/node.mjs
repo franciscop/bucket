@@ -2,13 +2,14 @@
 // CI only, see .github/workflows.
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { after, describe, it } from "node:test";
 
-import { FS, Memory, S3 } from "../index.js";
+import { Azure, FS, Memory, S3 } from "../index.js";
 
 const dir = await mkdtemp(join(tmpdir(), "bucket-node-"));
 after(() => rm(dir, { recursive: true, force: true }));
@@ -74,6 +75,30 @@ for (const [name, bucket] of Object.entries({
     });
   });
 }
+
+it("lists more files than a function can take as arguments", async () => {
+  const bucket = Memory();
+  const count = 200_000;
+  const source = await bucket.file("0").write("");
+  for (let i = 1; i < count; i++) await source.copyTo(String(i));
+  assert.equal(await bucket.count(), count);
+  assert.equal((await bucket.list()).length, count);
+});
+
+it("sends a large Azure upload without headers that it did not sign", async () => {
+  const types = [];
+  const server = createServer((req, res) => {
+    types.push(req.headers["content-type"]);
+    req.resume().on("end", () => res.writeHead(201).end());
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/account`;
+  const bucket = Azure("c", { account: "account", key: "a2V5", url });
+  await bucket.file("large.bin").write(new Uint8Array(9 * 1024 * 1024));
+  // Two parts, and the list that joins them.
+  assert.deepEqual(types, [undefined, undefined, undefined]);
+});
 
 it("signs URLs", async () => {
   const bucket = S3("b", { id: "id", secret: "secret" });

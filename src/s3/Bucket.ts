@@ -1,0 +1,110 @@
+// One implementation of the S3 wire protocol, used by S3 and R2. The two
+// differ only in how their config resolves (see s3/index.ts and r2/index.ts)
+// and in whether the storage endpoint doubles as a public URL.
+import { abortable, throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { BaseBucket } from "../lib/base.ts";
+import type { FailedFile } from "../lib/BucketError.ts";
+import { Http } from "../lib/http.ts";
+import { TokenCache } from "../lib/TokenCache.ts";
+import type { BucketInfo, S3Auth } from "../lib/types.ts";
+import { extractTags, getTag, unescapeXml } from "../lib/xml.ts";
+import deleteObjects, { MAX_DELETE } from "./deleteObjects.ts";
+import {
+  makeUrl,
+  S3LikeFile,
+  type S3Context,
+  type S3LikeConfig,
+} from "./File.ts";
+import signS3 from "./sign.ts";
+
+/** Builds the context a bucket and its files share. */
+export function s3Context(config: S3LikeConfig, prefix = ""): S3Context {
+  // A custom endpoint is path-style (MinIO, Spaces, Ceph, R2): append the
+  // bucket. Without one, AWS's virtual-hosted endpoint puts it in the host.
+  const url = config.endpoint
+    ? `${config.endpoint}/${config.name}`
+    : `https://${config.name}.s3.${config.region}.amazonaws.com`;
+  // Static credentials never expire; resolved ones are refreshed a minute
+  // before their expiry.
+  const auth = new TokenCache<S3Auth>(async () => {
+    if (config.auth) return [config.auth, Infinity];
+    const resolved = await config.resolveAuth!(config.region);
+    return [resolved, resolved.expiry - 60_000];
+  });
+  return {
+    provider: config.type,
+    prefix,
+    publicUrl: config.publicUrl,
+    config,
+    url,
+    auth,
+    http: new Http({
+      provider: config.type,
+      authorize: async (req) => signS3(req, await auth.get()),
+    }),
+  };
+}
+
+export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
+  readonly type: string;
+
+  constructor(ctx: S3Context) {
+    super(ctx);
+    this.type = ctx.provider;
+  }
+
+  protected make(key: string): S3LikeFile {
+    return new S3LikeFile(key, this.ctx);
+  }
+
+  async info(opts?: ReadOptions): Promise<BucketInfo> {
+    throwIfAborted(opts?.signal);
+    return {
+      type: this.type,
+      name: this.ctx.config.name,
+      url: this.ctx.url,
+      id: (await abortable(this.ctx.auth.get(), opts?.signal)).id,
+    };
+  }
+
+  protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
+    const url = new URL(makeUrl(this.ctx));
+    url.searchParams.set("list-type", "2");
+    if (prefix) url.searchParams.set("prefix", prefix);
+    if (cursor) url.searchParams.set("continuation-token", cursor);
+    const res = await this.ctx.http.get(url.toString(), {
+      signal: opts?.signal,
+      what: "list",
+    });
+    const xml = await res.text();
+    return {
+      keys: extractTags(xml, "Contents").map((item) =>
+        unescapeXml(getTag(item, "Key")),
+      ),
+      next:
+        getTag(xml, "IsTruncated") === "true"
+          ? getTag(xml, "NextContinuationToken")
+          : undefined,
+    };
+  }
+
+  protected async removeAll(files: S3LikeFile[], opts?: ReadOptions) {
+    const { provider, http } = this.ctx;
+    const url = makeUrl(this.ctx);
+    const signal = opts?.signal;
+    const failed: FailedFile[] = [];
+    for (let i = 0; i < files.length; i += MAX_DELETE) {
+      const batch = files.slice(i, i + MAX_DELETE);
+      try {
+        const options = { provider, http, url, signal };
+        failed.push(...(await deleteObjects(batch, options)));
+      } catch (err) {
+        throwIfAborted(signal);
+        // The next batches would likely fail too, so none of them is tried.
+        const error = this.failure(err);
+        return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
+      }
+    }
+    return failed;
+  }
+}

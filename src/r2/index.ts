@@ -5,7 +5,8 @@ import {
   publicOrigin,
   resolveKeys,
 } from "../lib/config.ts";
-import { S3LikeBucket, s3Context, type S3LikeConfig } from "../lib/s3like.ts";
+import { S3LikeBucket, s3Context } from "../s3/Bucket.ts";
+import type { S3LikeConfig } from "../s3/File.ts";
 import { env } from "../lib/env.ts";
 
 const {

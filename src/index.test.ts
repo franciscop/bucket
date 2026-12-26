@@ -33,7 +33,7 @@ describe("default export namespace", () => {
 
   it("creates working buckets", () => {
     const fs = bucket.FS("./test/scratch/fs");
-    expect(fs.type).toBe("FILESYSTEM");
+    expect(fs.type).toBe("FS");
     expect(fs.file("a/b.txt").path).toBe("a/b.txt");
     expect(bucket.S3("some-bucket").type).toBe("S3");
   });

@@ -1,12 +1,14 @@
-import { presignGCS, type GCSAuth } from "../lib/signGCS.ts";
+import { presignGCS } from "./sign.ts";
+import type { GCSAuth } from "./auth.ts";
 import { concat, toBytes } from "../lib/bytes.ts";
 import BucketError from "../lib/BucketError.ts";
 import { address } from "../lib/config.ts";
-import { publicUrlFrom } from "../lib/publicUrl.ts";
+import { encodeSegment, publicUrlFrom } from "../lib/urls.ts";
 import type { ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
 import { metaExtras } from "../lib/meta.ts";
-import { rangeHeader } from "../lib/range.ts";
+import { assertWeek } from "../lib/sigv4.ts";
+import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
@@ -33,17 +35,20 @@ export interface GCSContext extends FileContext {
 
 export class GCSFile extends BaseFile<GCSContext> {
   #apiUrl(path = this.path): string {
-    return `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o/${encodeURIComponent(path)}`;
+    return `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o/${encodeSegment(path)}`;
   }
 
   #uploadUrl(query: string): string {
     return `${this.ctx.url}/upload/storage/v1/b/${this.ctx.bucket}/o?${query}`;
   }
 
+  protected get readsTail(): boolean {
+    return true;
+  }
+
   protected async fetch(opts?: ReadOptions): Promise<Response> {
-    const rh = this.range && rangeHeader(this.range);
     return this.ctx.http.get(`${this.#apiUrl()}?alt=media`, {
-      headers: rh ? { Range: rh } : {},
+      headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET",
     });
@@ -171,7 +176,7 @@ export class GCSFile extends BaseFile<GCSContext> {
 
   protected async copy(key: string, opts?: ReadOptions): Promise<void> {
     await this.ctx.http.post(
-      `${this.#apiUrl()}/copyTo/b/${this.ctx.bucket}/o/${encodeURIComponent(key)}`,
+      `${this.#apiUrl()}/copyTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`,
       { signal: opts?.signal, what: "COPY" },
     );
   }
@@ -199,6 +204,7 @@ export class GCSFile extends BaseFile<GCSContext> {
   }
 
   protected async sign(method: "GET" | "PUT", seconds: number) {
+    assertWeek(this.provider, seconds);
     const { auth } = this.ctx;
     if (!auth) return null;
     return presignGCS({

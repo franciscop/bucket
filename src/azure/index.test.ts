@@ -40,7 +40,7 @@ describe("Azure module structure", () => {
       account: TEST_ACCOUNT,
       key: TEST_KEY,
     });
-    expect(bucket.type).toBe("AZURE");
+    expect(bucket.type).toBe("Azure");
   });
 
   it("file() returns a file object with the right methods", () => {
@@ -98,7 +98,7 @@ describe("Azure bucket.info()", () => {
     const info = await bucket.info();
     expect(info.id).toBe(TEST_ACCOUNT);
     expect(info.name).toBe(TEST_CONTAINER);
-    expect(info.type).toBe("AZURE");
+    expect(info.type).toBe("Azure");
     expect(info.url).toBe(
       `https://${TEST_ACCOUNT}.blob.core.windows.net/${TEST_CONTAINER}`,
     );
@@ -112,7 +112,7 @@ describe("Azure account/url validation", () => {
       key: TEST_KEY,
       url: `http://127.0.0.1:10000/${TEST_ACCOUNT}`,
     });
-    expect(bucket.type).toBe("AZURE");
+    expect(bucket.type).toBe("Azure");
   });
 
   it("throws when the url account differs from the account", () => {
@@ -216,7 +216,7 @@ describe("Azure bucket.list()", () => {
       key: TEST_KEY,
     });
     mockFetch(() => Promise.resolve(makeResponse("AuthenticationFailed", 403)));
-    await expect(bucket.list()).rejects.toThrow("AZURE list error: 403");
+    await expect(bucket.list()).rejects.toThrow("Azure list error: 403");
   });
 });
 
@@ -298,7 +298,7 @@ describe("Azure file().write()", () => {
     });
     mockFetch(() => Promise.resolve(makeResponse(null, 403)));
     await expect(bucket.file("hello.txt").write("data")).rejects.toThrow(
-      "AZURE PUT error: 403",
+      "Azure PUT error: 403",
     );
   });
 });
@@ -421,7 +421,7 @@ describe("Azure file().text()", () => {
     });
     mockFetch(() => Promise.resolve(makeResponse("Not Found", 404)));
     await expect(bucket.file("missing.txt").text()).rejects.toThrow(
-      "AZURE GET error: 404",
+      "Azure GET error: 404",
     );
   });
 });

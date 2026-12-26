@@ -1,5 +1,5 @@
-import BucketError from "./BucketError.ts";
-import { sha256hex } from "./webcrypto.ts";
+import BucketError from "../lib/BucketError.ts";
+import { sha256hex } from "../lib/webcrypto.ts";
 import {
   basicDate,
   canonicalPath,
@@ -8,9 +8,9 @@ import {
   scopeOf,
   signature,
   signedHeaders,
-} from "./sigv4.ts";
-import type { HttpRequest } from "./http.ts";
-import type { S3Auth } from "./types.ts";
+} from "../lib/sigv4.ts";
+import type { HttpRequest } from "../lib/http.ts";
+import type { S3Auth } from "../lib/types.ts";
 
 /** Returns the request with the SigV4 `Authorization` and the headers it
  * covers (host, payload hash, date, session token) filled in. */

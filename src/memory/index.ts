@@ -15,7 +15,7 @@ export interface MemoryConfig {
 }
 
 class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
-  readonly type = "MEMORY";
+  readonly type = "Memory";
 
   protected make(key: string): MemoryFile {
     return new MemoryFile(key, this.ctx);
@@ -66,7 +66,7 @@ export default function Memory(
   if (typeof name !== "string" || !name)
     invalidConfig("Memory needs a bucket name.");
   const ctx: MemoryContext = {
-    provider: "MEMORY",
+    provider: "Memory",
     prefix: "",
     publicUrl: publicOrigin(
       "Memory publicUrl",

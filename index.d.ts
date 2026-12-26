@@ -22,7 +22,7 @@ export interface FileInfo {
 }
 /** Metadata returned by `bucket.info()`. Every provider returns the same shape. */
 export interface BucketInfo {
-	/** Provider type, e.g. "S3", "R2", "GCS", "AZURE", "BACKBLAZE", "FILESYSTEM" */
+	/** Provider type, e.g. "S3", "R2", "GCS", "Azure", "B2", "FS" */
 	type: string;
 	/** Bucket, container, or folder name */
 	name: string;
@@ -88,7 +88,8 @@ export interface BucketFile {
 	unlink(opts?: ReadOptions): Promise<BucketFile>;
 	/**
 	 * A read-only view of a byte range of this file, like `Blob.slice()`:
-	 * `end` is exclusive and defaults to the end of the file. Every read method
+	 * `end` is exclusive and defaults to the end of the file, and negative numbers
+	 * count from the end. Every read method
 	 * (`text`, `bytes`, `arrayBuffer`, `blob`, `stream`, ...) honours the range,
 	 * and `info().size` reports the clamped slice length. Ranges compose.
 	 * Methods that change the file or give a URL to it throw on a slice.
@@ -119,8 +120,9 @@ export interface BucketFile {
 }
 /** A bucket (or container) that holds files */
 export interface Bucket {
-	/** Provider type: "S3", "R2", "GCS", "AZURE", "BACKBLAZE", "FILESYSTEM"
-	 * or "MEMORY". Always set, and always equal to `info().type`. */
+	/** Provider type: "S3", "R2", "GCS", "Azure", "B2", "FS"
+	 * or "Memory". Always set, and always equal to `info().type`
+	 * and to the name that the library exports the provider with. */
 	type: string;
 	/** Returns metadata about the bucket */
 	info(opts?: ReadOptions): Promise<BucketInfo>;
@@ -168,7 +170,7 @@ interface FailedFile {
 	error: BucketError;
 }
 interface BucketErrorOptions {
-	/** Provider that produced the error, e.g. "S3", "GCS", "FILESYSTEM".
+	/** Provider that produced the error, e.g. "S3", "GCS", "FS".
 	 * Absent for errors raised before reaching a provider (the INVALID_* codes
 	 * and ABORTED). */
 	provider?: string;
@@ -216,6 +218,12 @@ interface ChunkedTarget<Ctx, Part> {
 interface ByteRange {
 	start: number;
 	end?: number;
+	/** Slices to take from there once the size is known, as they, or one before
+	 * them, count from the end. */
+	cuts?: [
+		start: number,
+		end?: number
+	][];
 }
 interface WriteMeta {
 	/** Resolved MIME type, or null when the extension is unknown. */
@@ -242,7 +250,8 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext, Read exte
 	protected range: ByteRange | null;
 	constructor(path: string, ctx: Ctx);
 	/** Range-aware, status-checked GET. The empty-range shortcut is handled
-	 * by the base, so `this.range` here is never empty. */
+	 * by the base, so `this.range` here is never empty. It only counts from the
+	 * end if `readsTail`. */
 	protected abstract fetch(opts?: ReadOptions): Promise<Response>;
 	/** One-request upload of a whole body. */
 	protected abstract put(data: Uint8Array, options: WriteOptions): Promise<void>;
@@ -267,6 +276,8 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext, Read exte
 	protected at(path: string): this;
 	/** Whether it stores a type, cache headers and metadata with each file. */
 	protected get storesMeta(): boolean;
+	/** Whether it can read the last bytes of a file without knowing its size. */
+	protected get readsTail(): boolean;
 	/** Throws a BucketError unless the response is ok or in `also`. */
 	protected check(res: Response, what: string, ...also: number[]): Response;
 	/** The write options, resolved into the shape every provider maps from. */
@@ -274,6 +285,8 @@ declare abstract class BaseFile<Ctx extends FileContext = FileContext, Read exte
 	slice(start: number, end?: number): this;
 	/** A slice can only be read: anything else would reach its whole file. */
 	protected assertWhole(method: string): void;
+	/** This file, with a slice that counts from the end now from the start. */
+	protected fromStart(opts?: ReadOptions): Promise<this>;
 	protected get(opts?: ReadOptions): Promise<Response>;
 	info(opts?: ReadOptions): Promise<FileInfo | null>;
 	exists(opts?: ReadOptions): Promise<boolean>;
@@ -360,7 +373,7 @@ interface FSConfig {
 	publicUrl?: string;
 }
 declare class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
-	readonly type = "FILESYSTEM";
+	readonly type = "FS";
 	get path(): string;
 	protected make(key: string): FSFile;
 	file(name: string): FSFile;
@@ -464,6 +477,19 @@ interface S3Context extends FileContext {
 	auth: TokenCache<S3Auth>;
 	http: Http;
 }
+declare class S3LikeFile extends BaseFile<S3Context, string> {
+	#private;
+	protected get readsTail(): boolean;
+	protected fetch(opts?: ReadOptions): Promise<Response>;
+	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
+	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
+	protected target(options: WriteOptions): ChunkedTarget<string, string>;
+	protected copy(key: string, opts?: ReadOptions): Promise<void>;
+	protected same(other: this): boolean;
+	protected delete(opts?: ReadOptions): Promise<void>;
+	protected canonicalUrl(): Promise<string | null>;
+	protected sign(method: "GET" | "PUT", seconds: number): Promise<string>;
+}
 declare class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
 	readonly type: string;
 	constructor(ctx: S3Context);
@@ -474,18 +500,6 @@ declare class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
 		next: string | undefined;
 	}>;
 	protected removeAll(files: S3LikeFile[], opts?: ReadOptions): Promise<FailedFile[]>;
-}
-declare class S3LikeFile extends BaseFile<S3Context, string> {
-	#private;
-	protected fetch(opts?: ReadOptions): Promise<Response>;
-	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
-	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
-	protected target(options: WriteOptions): ChunkedTarget<string, string>;
-	protected copy(key: string, opts?: ReadOptions): Promise<void>;
-	protected same(other: this): boolean;
-	protected delete(opts?: ReadOptions): Promise<void>;
-	protected canonicalUrl(): Promise<string | null>;
-	protected sign(method: "GET" | "PUT", seconds: number): Promise<string>;
 }
 interface S3Config {
 	id?: string;
@@ -575,6 +589,7 @@ interface GCSContext extends FileContext {
 }
 declare class GCSFile extends BaseFile<GCSContext> {
 	#private;
+	protected get readsTail(): boolean;
 	protected fetch(opts?: ReadOptions): Promise<Response>;
 	protected stat(opts?: ReadOptions): Promise<FileInfo | null>;
 	protected put(data: Uint8Array, options: WriteOptions): Promise<void>;
@@ -589,6 +604,12 @@ declare class GCSFile extends BaseFile<GCSContext> {
 	protected sign(method: "GET" | "PUT", seconds: number): Promise<string | null>;
 }
 interface GCSConfig {
+	/** Service account email, the `client_email` in its JSON file (falls back to
+	 * `GCS_CLIENT_EMAIL`) */
+	clientEmail?: string;
+	/** Service account key, the `private_key` in its JSON file (falls back to
+	 * `GCS_PRIVATE_KEY`) */
+	privateKey?: string;
 	/** Override the API host (falls back to `GCS_URL`). Use for the
 	 * fake-gcs-server emulator, e.g. `http://localhost:4443`. */
 	url?: string;
@@ -612,11 +633,14 @@ declare class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
  * Create a Google Cloud Storage bucket handle.
  *
  * Credentials are resolved in this order:
- * 1. `GOOGLE_APPLICATION_CREDENTIALS` env var → reads the JSON file it points to
- * 2. `GCS_CLIENT_EMAIL` + `GCS_PRIVATE_KEY` env vars
- * 3. GCP metadata server (Cloud Run, GKE, Compute Engine)
+ * 1. `config.clientEmail` + `config.privateKey`
+ * 2. `GOOGLE_APPLICATION_CREDENTIALS` env var → reads the JSON file it points to
+ * 3. `GCS_CLIENT_EMAIL` + `GCS_PRIVATE_KEY` env vars
+ * 4. GCP metadata server (Cloud Run, GKE, Compute Engine)
  *
  * @param bucket - Bucket name (falls back to `GCS_BUCKET` env var)
+ * @param config.clientEmail - Service account email (falls back to `GCS_CLIENT_EMAIL`)
+ * @param config.privateKey - Service account key (falls back to `GCS_PRIVATE_KEY`)
  * @param config.url - Override the API host (falls back to `GCS_URL`)
  * @param config.anonymous - Skip authentication, for emulators (falls back to `GCS_ANONYMOUS`)
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `GCS_PUBLIC_URL`)
@@ -663,7 +687,7 @@ interface AzureConfig {
 	publicUrl?: string;
 }
 declare class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
-	readonly type = "AZURE";
+	readonly type = "Azure";
 	protected make(key: string): AzureFile;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
 	protected page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<{
@@ -739,7 +763,7 @@ interface B2Config {
 	publicUrl?: string;
 }
 declare class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
-	readonly type = "BACKBLAZE";
+	readonly type = "B2";
 	protected make(key: string): B2File;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
 	protected page(prefix: string, cursor?: string, opts?: ReadOptions): Promise<{
@@ -793,7 +817,7 @@ interface MemoryConfig {
 	publicUrl?: string;
 }
 declare class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
-	readonly type = "MEMORY";
+	readonly type = "Memory";
 	protected make(key: string): MemoryFile;
 	info(opts?: ReadOptions): Promise<BucketInfo>;
 	protected page(): Promise<{

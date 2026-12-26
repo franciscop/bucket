@@ -70,6 +70,17 @@ describe("B2 upload retries", () => {
     expect(calls).toEqual(["b2_start_large_file", "b2_cancel_large_file"]);
   }, 15000);
 
+  it("cancels a large file when aborted while waiting for data", async () => {
+    const { calls } = mockUploads(() => null);
+    const controller = new AbortController();
+    const { signal } = controller;
+    const writer = file().writable({ signal }).getWriter();
+    await writer.write(large());
+    controller.abort();
+    expect((await caught(() => writer.closed))?.code).toBe("ABORTED");
+    expect(calls).toEqual(["b2_start_large_file", "b2_cancel_large_file"]);
+  });
+
   it("does not repeat an upload that B2 refused", async () => {
     for (const status of [400, 401, 403]) {
       const { urls } = mockUploads(() => makeResponse("", status));

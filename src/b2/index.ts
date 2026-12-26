@@ -1,7 +1,7 @@
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { abortable, throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http, isTransient } from "../lib/http.ts";
-import signS3 from "../lib/signS3.ts";
-import deleteObjects, { MAX_DELETE } from "../lib/deleteObjects.ts";
+import signS3 from "../s3/sign.ts";
+import deleteObjects, { MAX_DELETE } from "../s3/deleteObjects.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
 import { assertName, publicOrigin, resolveKeys } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
@@ -31,12 +31,12 @@ function b2Context(
   keys: { id: string; secret: string },
 ): B2Context {
   return {
-    provider: "BACKBLAZE",
+    provider: "B2",
     prefix: "",
     publicUrl,
     session,
     http: new Http({
-      provider: "BACKBLAZE",
+      provider: "B2",
       authorize: async (req) => ({
         ...req,
         headers: { Authorization: (await session.get()).token, ...req.headers },
@@ -46,7 +46,7 @@ function b2Context(
       refresh: (req) => session.refresh(req.headers.Authorization),
     }),
     s3: new Http({
-      provider: "BACKBLAZE",
+      provider: "B2",
       authorize: (req) => {
         // https://s3.<region>.backblazeb2.com
         const region = new URL(req.url).hostname.split(".")[1];
@@ -57,7 +57,7 @@ function b2Context(
 }
 
 class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
-  readonly type = "BACKBLAZE";
+  readonly type = "B2";
 
   protected make(key: string): B2File {
     return new B2File(key, this.ctx);
@@ -65,7 +65,7 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
     throwIfAborted(opts?.signal);
-    const auth = await this.ctx.session.get();
+    const auth = await abortable(this.ctx.session.get(), opts?.signal);
     return {
       type: this.type,
       name: auth.bucketName,
@@ -75,7 +75,7 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
   }
 
   protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
-    const auth = await this.ctx.session.get();
+    const auth = await abortable(this.ctx.session.get(), opts?.signal);
     let url =
       auth.apiBase +
       "b2_list_file_names?bucketId=" +
@@ -97,7 +97,7 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
   // it refuses master keys, so whatever it leaves is hidden one by one.
   protected async removeAll(files: B2File[], opts?: ReadOptions) {
     const { provider, s3: http, session } = this.ctx;
-    const { s3Url: url } = await session.get();
+    const { s3Url: url } = await abortable(session.get(), opts?.signal);
     const signal = opts?.signal;
     const failed: FailedFile[] = [];
     let batches = url !== "";

@@ -31,7 +31,7 @@ export interface FailedFile {
 }
 
 export interface BucketErrorOptions {
-  /** Provider that produced the error, e.g. "S3", "GCS", "FILESYSTEM".
+  /** Provider that produced the error, e.g. "S3", "GCS", "FS".
    * Absent for errors raised before reaching a provider (the INVALID_* codes
    * and ABORTED). */
   provider?: string;

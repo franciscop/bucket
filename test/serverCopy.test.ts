@@ -1,0 +1,65 @@
+// Copies within a bucket() call never download the file, however they are asked.
+import { Azure, GCS, S3 } from "../src/index.ts";
+import { mockFetch, restoreFetch } from "./helpers.ts";
+
+const s3 = (name = "b") => S3(name, { id: "x", secret: "y" });
+const buckets = {
+  S3: s3,
+  GCS: () => GCS("b", { anonymous: true }),
+  Azure: () => Azure("c", { account: "a", key: "eA==", url: "" }),
+};
+
+describe("copyTo() a file", () => {
+  restoreFetch();
+
+  const requests = () => {
+    const sent: string[] = [];
+    mockFetch(async (_, init) => {
+      sent.push(init?.method ?? "GET");
+      return new Response(init?.method === "HEAD" ? null : "{}");
+    });
+    return sent;
+  };
+
+  for (const [name, make] of Object.entries(buckets))
+    it(`takes one request within the same bucket on ${name}`, async () => {
+      const bucket = make();
+      const sent = requests();
+      const dest = bucket.folder("other").file("b.txt");
+      expect(await bucket.file("a.txt").copyTo(dest)).toBe(dest);
+      expect(sent).toEqual([name === "GCS" ? "POST" : "PUT"]);
+    });
+
+  it("goes through the library for a slice or another bucket", async () => {
+    const bucket = s3();
+    for (const [source, dest] of [
+      [bucket.file("a.txt").slice(0, 2), bucket.file("b.txt")],
+      [bucket.file("a.txt"), s3("other").file("b.txt")],
+      // The other one may have different credentials.
+      [bucket.file("a.txt"), s3().file("b.txt")],
+    ]) {
+      const sent = requests();
+      await source.copyTo(dest);
+      expect(sent).toEqual(["HEAD", "GET", "PUT"]);
+    }
+  });
+});
+
+describe("two large Azure uploads at once", () => {
+  restoreFetch();
+
+  it("never share a block id", async () => {
+    const ids: string[] = [];
+    mockFetch(async (url) => {
+      const id = new URL(url).searchParams.get("blockid");
+      if (id) ids.push(id);
+      return new Response("", { status: 201 });
+    });
+    const file = buckets.Azure().file("a.bin");
+    const data = new Uint8Array(17 * 1024 * 1024);
+    await Promise.all([file.write(data), file.write(data)]);
+    expect(ids).toHaveLength(6);
+    expect(new Set(ids).size).toBe(6);
+    for (const id of ids) expect(atob(id)).toHaveLength(6);
+  });
+});

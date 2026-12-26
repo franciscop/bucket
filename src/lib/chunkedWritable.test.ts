@@ -295,3 +295,80 @@ describe("chunkedWritable chunk types", () => {
     expect(t.events).toEqual(["start", "part:1:100", "abort"]);
   });
 });
+
+describe("chunkedWritable: reused buffers", () => {
+  it("keeps the bytes of each write when the caller refills its buffer", async () => {
+    for (const size of [90, 250]) {
+      const t = makeTarget();
+      const writer = chunkedWritable(t.target).getWriter();
+      const input = pattern(size);
+      // A Buffer, since its slice() does not copy.
+      const buf = Buffer.alloc(30);
+      for (let i = 0; i < size; i += 30) {
+        const n = Math.min(30, size - i);
+        buf.set(input.subarray(i, i + n));
+        await writer.write(buf.subarray(0, n));
+        buf.fill(255);
+      }
+      await writer.close();
+      const sent = t.getSingle() ?? Buffer.concat(t.buffers);
+      expect(Buffer.compare(sent, input)).toBe(0);
+    }
+  });
+});
+
+describe("chunkedWritable: aborting through the signal", () => {
+  it("cancels the session while nothing is being written", async () => {
+    const t = makeTarget();
+    const controller = new AbortController();
+    const writer = chunkedWritable(t.target, controller.signal).getWriter();
+    await writer.write(pattern(150));
+    controller.abort();
+    await expect(writer.closed).rejects.toMatchObject({ code: "ABORTED" });
+    expect(t.events).toEqual(["start", "part:1:100", "abort"]);
+    await expect(writer.write(pattern(1))).rejects.toMatchObject({
+      code: "ABORTED",
+    });
+    expect(t.events.length).toBe(3);
+  });
+
+  it("cancels the session when a part completes despite the abort", async () => {
+    const t = makeTarget();
+    const controller = new AbortController();
+    const writer = chunkedWritable(t.target, controller.signal).getWriter();
+    writer.closed.catch(() => {});
+    const writing = writer.write(pattern(150));
+    await new Promise((r) => setTimeout(r));
+    controller.abort();
+    await expect(writing).rejects.toMatchObject({ code: "ABORTED" });
+    expect(t.events).toEqual(["start", "part:1:100", "abort"]);
+  });
+
+  it("waits for the cancel before a write after the abort rejects", async () => {
+    const t = makeTarget();
+    let cancelled = false;
+    t.target.abort = async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      cancelled = true;
+    };
+    const controller = new AbortController();
+    const writer = chunkedWritable(t.target, controller.signal).getWriter();
+    writer.closed.catch(() => {});
+    await writer.write(pattern(150));
+    controller.abort();
+    await expect(writer.close()).rejects.toMatchObject({ code: "ABORTED" });
+    expect(cancelled).toBe(true);
+  });
+
+  it("leaves a finished upload alone", async () => {
+    const t = makeTarget();
+    const controller = new AbortController();
+    const writer = chunkedWritable(t.target, controller.signal).getWriter();
+    await writer.write(pattern(150));
+    await writer.close();
+    controller.abort();
+    await new Promise((r) => setTimeout(r, 5));
+    await writer.closed;
+    expect(t.events).not.toContain("abort");
+  });
+});

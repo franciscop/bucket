@@ -9,7 +9,8 @@ import {
   type ReadOptions,
 } from "../lib/abort.ts";
 import { chunkBytes } from "../lib/bytes.ts";
-import { isEmptyRange } from "../lib/range.ts";
+import guardedWritable from "../lib/guardedWritable.ts";
+import { atSize, isEmptyRange } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
@@ -31,7 +32,7 @@ export function fsError(err: unknown, writing = false): never {
   const code = (err as NodeJS.ErrnoException).code ?? "";
   const misplaced = writing ? "CONFLICT" : "NOT_FOUND";
   throw new BucketError((err as Error).message, {
-    provider: "FILESYSTEM",
+    provider: "FS",
     code: MISPLACED.includes(code) ? misplaced : (CODES[code] ?? "UNKNOWN"),
     cause: err,
   });
@@ -91,18 +92,14 @@ export class FSFile extends BaseFile<FSContext, null> {
       return withAbort(signal, () =>
         node.fsp.readFile(this.#abs, { signal }),
       ).catch(fsError);
-    const { start, end } = this.range;
     const fh = await node.fsp.open(this.#abs).catch(fsError);
     try {
       const stat = await fh.stat();
       // Clamping to a folder's size can leave nothing to read, so no EISDIR
       if (stat.isDirectory()) this.#isFolder();
-      const size = stat.size;
-      const from = Math.min(start, size);
-      const to = end === undefined ? size : Math.min(end, size);
-      const len = Math.max(0, to - from);
-      const buf = Buffer.alloc(len);
-      if (len > 0) await fh.read(buf, 0, len, from);
+      const { start, end } = atSize(this.range, stat.size);
+      const buf = Buffer.alloc(end - start);
+      if (end > start) await fh.read(buf, 0, end - start, start);
       return buf;
     } catch (err) {
       return fsError(err);
@@ -154,13 +151,25 @@ export class FSFile extends BaseFile<FSContext, null> {
     }
   }
 
+  /** The permissions of the file that a write replaces, for the new one. */
+  async #mode(): Promise<number | undefined> {
+    const stat = await node.fsp.stat(this.#abs).catch(() => null);
+    return stat?.isFile() ? stat.mode & 0o777 : undefined;
+  }
+
   // The filesystem has no metadata store, so every write option but the
   // bytes is dropped. Renamed into place, so a failed write keeps the old file.
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const tmp = this.#tmp();
     try {
       await this.#mkdir();
-      await node.fsp.writeFile(tmp, data, { signal: options.signal });
+      const mode = await this.#mode();
+      await node.fsp.writeFile(tmp, data, {
+        signal: options.signal,
+        mode: mode ?? 0o666,
+      });
+      // The process can restrict the mode of a new file.
+      if (mode !== undefined) await node.fsp.chmod(tmp, mode);
       await this.#replaceWith(tmp);
     } catch (err) {
       await node.fsp.unlink(tmp).catch(() => {});
@@ -184,6 +193,8 @@ export class FSFile extends BaseFile<FSContext, null> {
         await this.#assertFile(err);
         return fsError(err);
       });
+      const mode = await dst.#mode();
+      if (mode !== undefined) await node.fsp.chmod(tmp, mode);
       await dst.#replaceWith(tmp);
     } catch (err) {
       await node.fsp.unlink(tmp).catch(() => {});
@@ -241,8 +252,6 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream {
-    if (this.range && isEmptyRange(this.range))
-      return node.stream!.Readable.from([]);
     const readable = node.stream!.Readable.from(this.#chunks(), {
       objectMode: false,
     });
@@ -256,7 +265,9 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   async *#chunks(): AsyncGenerator<Buffer> {
-    const { start = 0, end } = this.range ?? {};
+    const { range } = await this.fromStart();
+    if (range && isEmptyRange(range)) return;
+    const { start = 0, end } = range ?? {};
     // Node's `end` is inclusive; our range end is exclusive.
     const source = node.fs.createReadStream(this.#abs, {
       start,
@@ -276,74 +287,70 @@ export class FSFile extends BaseFile<FSContext, null> {
     // Stream into a temp sibling and rename on close: readers never observe
     // a half-written file, and a failed or aborted write leaves the previous
     // content (or absence) untouched.
-    const commit = () => this.#replaceWith(tmpPath);
+    let mode: number | undefined;
+    const commit = async () => {
+      if (mode !== undefined) await node.fsp.chmod(tmpPath, mode);
+      await this.#replaceWith(tmpPath);
+    };
     const tmpPath = this.#tmp();
     let writer: import("node:fs").WriteStream | null = null;
     let failed: Error | null = null;
 
-    const discard = async () => {
-      writer?.destroy();
-      await node.fsp.unlink(tmpPath).catch(() => {});
-    };
-    // The spec never calls abort() when the sink itself fails, so clean up here.
-    const rethrow = async (err: unknown): Promise<never> => {
-      // Read first: discarding the writer can set `failed` too.
-      const cause = failed ?? err;
-      await discard();
-      return writeError(cause);
-    };
-
-    return new WritableStream<Uint8Array>({
-      start: async () => {
-        await this.#mkdir();
-        const stream = node.fs.createWriteStream(tmpPath);
-        await new Promise<void>((resolve, reject) => {
-          stream.once("open", () => {
-            stream.off("error", reject);
-            resolve();
+    return guardedWritable(
+      {
+        start: async () => {
+          await this.#mkdir();
+          mode = await this.#mode();
+          const stream = node.fs.createWriteStream(tmpPath, {
+            mode: mode ?? 0o666,
           });
-          stream.once("error", reject);
-        }).catch(writeError);
-        // One listener for the whole stream: a per-chunk one piles up.
-        stream.on("error", (err) => (failed ??= err));
-        writer = stream;
-      },
-      async write(chunk) {
-        if (failed) return rethrow(failed);
-        let data: Uint8Array;
-        try {
-          throwIfAborted(options?.signal);
-          data = chunkBytes(chunk);
-        } catch (err) {
-          return rethrow(err);
-        }
-        if (!writer!.write(data) && !writer!.destroyed) {
-          // "close" too: after an error, "drain" never comes.
-          await new Promise<void>((resolve) => {
-            const done = () => {
-              writer!.off("drain", done).off("close", done);
-              resolve();
-            };
-            writer!.once("drain", done).once("close", done);
-          });
-        }
-        if (failed) return rethrow(failed);
-      },
-      async close() {
-        try {
           await new Promise<void>((resolve, reject) => {
-            writer!.end((err?: Error | null) =>
-              err ? reject(err) : resolve(),
-            );
-          });
-          if (failed) throw failed;
-          throwIfAborted(options?.signal);
-          await commit();
-        } catch (err) {
-          return rethrow(err);
-        }
+            stream.once("open", () => {
+              stream.off("error", reject);
+              resolve();
+            });
+            stream.once("error", reject);
+          }).catch(writeError);
+          // One listener for the whole stream: a per-chunk one piles up.
+          stream.on("error", (err) => (failed ??= err));
+          writer = stream;
+        },
+        write: async (chunk) => {
+          if (failed) writeError(failed);
+          // A copy, since the caller can reuse its buffer once this resolves.
+          const data = new Uint8Array(chunkBytes(chunk));
+          if (!writer!.write(data) && !writer!.destroyed) {
+            // "close" too: after an error, "drain" never comes.
+            await new Promise<void>((resolve) => {
+              const done = () => {
+                writer!.off("drain", done).off("close", done);
+                resolve();
+              };
+              writer!.once("drain", done).once("close", done);
+            });
+          }
+          if (failed) writeError(failed);
+        },
+        close: async () => {
+          try {
+            await new Promise<void>((resolve, reject) => {
+              writer!.end((err?: Error | null) =>
+                err ? reject(err) : resolve(),
+              );
+            });
+            if (failed) throw failed;
+            throwIfAborted(options?.signal);
+            await commit();
+          } catch (err) {
+            writeError(failed ?? err);
+          }
+        },
+        discard: async () => {
+          writer?.destroy();
+          await node.fsp.unlink(tmpPath).catch(() => {});
+        },
       },
-      abort: discard,
-    });
+      options?.signal,
+    );
   }
 }

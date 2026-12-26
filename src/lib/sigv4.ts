@@ -1,12 +1,22 @@
 // AWS Signature V4, shared by the header-signed request (signS3), the
 // query-signed URL (presignS3) and GCS's V4 variant, which differs only in
 // the algorithm name and the key.
-import { rfc3986 } from "./encodeKey.ts";
+import BucketError from "./BucketError.ts";
+import { rfc3986 } from "./urls.ts";
 import { hmacSha256, sha256hex, toHex } from "./webcrypto.ts";
 
 /** Now as `YYYYMMDDTHHMMSSZ`, the timestamp every V4 signature carries. */
 export const basicDate = (): string =>
   new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
+
+/** Servers refuse a URL signed with V4 for longer than a week. */
+export function assertWeek(provider: string, seconds: number): void {
+  if (seconds > 7 * 24 * 3600)
+    throw new BucketError(
+      `Invalid expires: ${provider} URLs can last up to 7 days, got ${seconds} seconds`,
+      { code: "INVALID_CONFIG" },
+    );
+}
 
 const ordinal = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 

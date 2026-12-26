@@ -803,6 +803,38 @@ describe("GCS credentials", () => {
     }
   });
 
+  it("takes them as options, before the environment", async () => {
+    const logins: string[] = [];
+    mockFetch(async (url, init) => {
+      if (!url.includes("oauth2.googleapis.com")) return makeResponse("hello");
+      const jwt = new URLSearchParams(String(init?.body)).get("assertion")!;
+      logins.push(JSON.parse(atob(jwt.split(".")[1])).iss);
+      return makeResponse('{"access_token":"t","expires_in":3600}');
+    });
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = "/nope/missing.json";
+    const file = GCS("test-bucket", {
+      clientEmail: "other@example.com",
+      privateKey: TEST_PRIVATE_KEY.replaceAll("\n", "\\n"),
+    }).file("x.txt");
+    expect(await file.text()).toBe("hello");
+    expect(logins).toEqual(["other@example.com"]);
+    expect(await file.signedUrl({ expires: 60 })).toContain(
+      "other%40example.com",
+    );
+  });
+
+  it("needs both options, also for an emulator", () => {
+    for (const config of [
+      { clientEmail: TEST_EMAIL },
+      { privateKey: TEST_PRIVATE_KEY },
+      { clientEmail: TEST_EMAIL, privateKey: "" },
+      { clientEmail: TEST_EMAIL, anonymous: true },
+    ])
+      expect(() => GCS("test-bucket", config)).toThrow(
+        /clientEmail.*privateKey/,
+      );
+  });
+
   it("throws UNAUTHORIZED when the token exchange is refused", async () => {
     mockFetch(async (url) =>
       url.includes("oauth2.googleapis.com")

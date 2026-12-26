@@ -549,9 +549,12 @@ Returns a **read-only view of a byte range** of the file, synchronously:
 ```js
 bucket.file("big.csv").slice(0, 1024); // first 1 KiB
 bucket.file("big.csv").slice(1024); // from 1 KiB to EOF
+bucket.file("big.csv").slice(-1024); // last 1 KiB
 ```
 
-It works like [`Blob.slice()`](https://developer.mozilla.org/docs/Web/API/Blob/slice): `end` is exclusive and defaults to the end of the file. It returns a `BucketFile`, so every read method (`.text()`, `.bytes()`, `.arrayBuffer()`, `.blob()`, `.stream()`, `.nodeReadable()`) reads only that range. Remote providers translate it to an HTTP `Range` request; the filesystem reads only those bytes. Ranges are clamped to the file size, so a slice that starts at or past the end reads as empty. They also compose (`file.slice(0, 100).slice(10, 20)`).
+It works like [`Blob.slice()`](https://developer.mozilla.org/docs/Web/API/Blob/slice): `end` is exclusive and defaults to the end of the file, and negative numbers count from the end. It returns a `BucketFile`, so every read method (`.text()`, `.bytes()`, `.arrayBuffer()`, `.blob()`, `.stream()`, `.nodeReadable()`) reads only that range. Remote providers translate it to an HTTP `Range` request; the filesystem reads only those bytes. Ranges are clamped to the file size, so a slice that starts at or past the end reads as empty. They also compose (`file.slice(0, 100).slice(10, 20)`).
+
+Counting from the end needs the size of the file, so reading those slices from a remote provider takes one extra request. The exception is a plain `.slice(-n)` on S3, R2 and GCS.
 
 ```js
 const head = await bucket.file("big.csv").slice(0, 1024).bytes();
@@ -645,6 +648,8 @@ await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 ```
 
 The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
+
+Within the same bucket, S3, R2, GCS and Azure copy the file on their side, without downloading it.
 
 The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, [write the file](#filewritebody-options) into the new one instead:
 
@@ -857,9 +862,9 @@ await file.signedUrl({ expires: 3600 }); // seconds
 await file.signedUrl({ expires: "15min" }); // or a duration string
 ```
 
-An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`.
+An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2 and GCS, which is the most they allow.
 
-The URL is cryptographically signed with your credentials and grants anyone holding it read access until it expires, so a private object can be shared without opening the bucket. Returns `null` when the credentials cannot sign: on GCS without a [service-account private key](#google-cloud-storage), on Azure when authenticating with managed identity instead of an account key, and always on the filesystem and in-memory providers, which have nothing to sign for.
+The URL is cryptographically signed with your credentials and grants anyone holding it read access until it expires, so a private object can be shared without opening the bucket. Returns `null` when the credentials cannot sign: on GCS without a [service-account private key](#google-cloud-storage), on Azure when authenticating with managed identity instead of an account key, and always on the filesystem and in-memory providers, which have nothing to sign for. On Backblaze the URL can also open [files with a longer version of the same name](#backblaze-b2).
 
 ```js
 const url = await bucket.file("invoice.pdf").signedUrl({ expires: "15min" });
@@ -933,7 +938,7 @@ Paths are bucket-relative, exactly like the remote providers: a leading `/` mean
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
-Writes and copies go to a hidden `.bucket-<id>.tmp` file in the same folder, which is renamed into place on completion, so a file is never observable half-written. `list()` skips these files, which are only left behind if the process dies partway.
+Writes and copies go to a hidden `.bucket-<id>.tmp` file in the same folder, which is renamed into place on completion, so a file is never observable half-written. `list()` skips these files, which are only left behind if the process dies partway. Overwriting a file keeps its permissions.
 
 ### Memory
 
@@ -986,6 +991,19 @@ Environment variable fallbacks:
 | `id`        | `B2_APPLICATION_KEY_ID` |
 | `secret`    | `B2_APPLICATION_KEY`    |
 | `publicUrl` | `B2_PUBLIC_URL`         |
+
+Backblaze signs access to the start of a name, not to one file. Whoever has a `signedUrl()` for `invoice-1` can change it to open `invoice-10.pdf`, though one for `invoice-1.pdf` does not. If your names can start like others, or you need `uploadUrl()`, use the S3-compatible API of Backblaze instead. It needs an application key that is not the master key:
+
+```js
+import { S3 } from "bucket";
+
+const bucket = S3("my-bucket-name", {
+  id: "...", // Application Key ID
+  secret: "...", // Application Key
+  region: "us-west-004", // from the bucket's endpoint
+  url: "https://s3.us-west-004.backblazeb2.com",
+});
+```
 
 ### AWS S3
 
@@ -1081,20 +1099,24 @@ Environment variable fallbacks:
 ```js
 import { GCS } from "bucket";
 
-const bucket = GCS("my-bucket");
+const bucket = GCS("my-bucket", {
+  clientEmail: "...", // "client_email" in the service account's JSON file
+  privateKey: "...", // "private_key" in the same file
+});
 ```
 
-Credentials are resolved automatically, in order:
+The credentials are the first of these that is available:
 
-1. `GOOGLE_APPLICATION_CREDENTIALS` (path to a service-account JSON file)
-2. `GCS_CLIENT_EMAIL` + `GCS_PRIVATE_KEY`
-3. The GCP metadata server (Cloud Run, GKE, Compute Engine)
+1. The `clientEmail` and `privateKey` options, which have to be passed together
+2. `GOOGLE_APPLICATION_CREDENTIALS` (path to a service-account JSON file)
+3. `GCS_CLIENT_EMAIL` + `GCS_PRIVATE_KEY`
+4. The GCP metadata server (Cloud Run, GKE, Compute Engine)
 
 | Option        | Env var                          |
 | ------------- | -------------------------------- |
 | bucket name   | `GCS_BUCKET`                     |
-| service email | `GCS_CLIENT_EMAIL`               |
-| private key   | `GCS_PRIVATE_KEY`                |
+| `clientEmail` | `GCS_CLIENT_EMAIL`               |
+| `privateKey`  | `GCS_PRIVATE_KEY`                |
 | credentials   | `GOOGLE_APPLICATION_CREDENTIALS` |
 | `publicUrl`   | `GCS_PUBLIC_URL`                 |
 
@@ -1120,7 +1142,7 @@ const bucket = Azure("my-container", {
 });
 ```
 
-You can also pass a full connection string, or omit the key to use Managed Identity on Azure-hosted infrastructure:
+You can also pass a full connection string, or omit the key to use Managed Identity on Azure-hosted infrastructure (virtual machines, AKS, App Service, Functions and Container Apps):
 
 ```js
 // Connection string (its BlobEndpoint is honoured automatically)
@@ -1592,7 +1614,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-reada
 
 - `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it (e.g. `"S3"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
+- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 

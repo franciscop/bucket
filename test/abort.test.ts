@@ -3,7 +3,7 @@
 // ("AbortError", "TimeoutError", or whatever a custom reason is called) so both
 // idioms work: `err instanceof BucketError && err.code === "ABORTED"` and
 // `err.name === "AbortError"`.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -390,4 +390,71 @@ describe("aborting a large streamed upload", () => {
         "DELETE uploadId",
       ]);
     });
+});
+
+describe("aborting a writable that is waiting for data", () => {
+  restoreFetch();
+
+  it("cancels the upload on S3, R2 and GCS", async () => {
+    const remotes = {
+      S3: S3("b", { id: "x", secret: "y" }),
+      R2: R2("b", { id: "x", secret: "y", account: "a", url: "" }),
+      GCS: GCS("b", { anonymous: true }),
+    };
+    for (const [name, bucket] of Object.entries(remotes)) {
+      const methods: string[] = [];
+      mockFetch(async (_url, init) => {
+        methods.push(init!.method!);
+        return makeResponse("<R><UploadId>id</UploadId></R>", 200, {
+          location: "https://upload.example/session",
+        });
+      });
+      const controller = new AbortController();
+      const { signal } = controller;
+      const writer = bucket.file("big.bin").writable({ signal }).getWriter();
+      await writer.write(new Uint8Array(9 << 20));
+      controller.abort();
+      const err = await caught(() => writer.closed);
+      expect([name, err?.code]).toEqual([name, "ABORTED"]);
+      expect([name, ...methods]).toEqual([name, "POST", "PUT", "DELETE"]);
+    }
+  });
+
+  it("removes the temporary file on FS", async () => {
+    const bucket = freshBucket();
+    const dir = dirs.at(-1)!;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const writer = bucket.file("a.txt").writable({ signal }).getWriter();
+    await writer.write("half");
+    expect(readdirSync(dir).length).toBe(1);
+    controller.abort();
+    expect((await caught(() => writer.closed)).code).toBe("ABORTED");
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("fails the Node stream too", async () => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const stream = freshBucket().file("a.txt").nodeWritable({ signal });
+    const failed = new Promise<any>((done) => stream.once("error", done));
+    await new Promise<void>((done) => stream.write("half", () => done()));
+    controller.abort();
+    expect((await failed).code).toBe("ABORTED");
+  });
+});
+
+describe("writing from a buffer that is reused", () => {
+  it("keeps the bytes of each write on FS", async () => {
+    const file = freshBucket().file("a.txt");
+    const writer = file.writable().getWriter();
+    const buf = Buffer.alloc(4);
+    for (const text of ["aaaa", "bbbb", "cccc", "dddd"]) {
+      buf.write(text);
+      await writer.write(buf);
+    }
+    buf.fill("x");
+    await writer.close();
+    expect(await file.text()).toBe("aaaabbbbccccdddd");
+  });
 });

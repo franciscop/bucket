@@ -1,17 +1,12 @@
 import {
   getAccessToken,
   getMetadataToken,
+  loadAuth,
   type GCSAuth,
-} from "../lib/signGCS.ts";
+} from "./auth.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
-import {
-  assertName,
-  invalidConfig,
-  origin,
-  publicOrigin,
-} from "../lib/config.ts";
-import { fs } from "../lib/node.ts";
+import { assertName, origin, publicOrigin } from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { BucketInfo } from "../lib/types.ts";
@@ -26,6 +21,12 @@ const {
 } = env;
 
 export interface GCSConfig {
+  /** Service account email, the `client_email` in its JSON file (falls back to
+   * `GCS_CLIENT_EMAIL`) */
+  clientEmail?: string;
+  /** Service account key, the `private_key` in its JSON file (falls back to
+   * `GCS_PRIVATE_KEY`) */
+  privateKey?: string;
   /** Override the API host (falls back to `GCS_URL`). Use for the
    * fake-gcs-server emulator, e.g. `http://localhost:4443`. */
   url?: string;
@@ -61,51 +62,15 @@ function resolveConfig(bucket: string, config: GCSConfig): GCSResolved {
   };
 }
 
-function readServiceAccount(path: string): GCSAuth {
-  if (!fs)
-    return invalidConfig(
-      "GOOGLE_APPLICATION_CREDENTIALS needs Node's fs module to read the file",
-    );
-  let json: { client_email?: string; private_key?: string } | null = null;
-  try {
-    json = JSON.parse(fs.readFileSync(path, "utf-8"));
-  } catch (err) {
-    // Not the parser's message, which can quote the key.
-    const code = (err as NodeJS.ErrnoException).code ?? "it is not valid JSON";
-    invalidConfig(
-      `GOOGLE_APPLICATION_CREDENTIALS could not be read from "${path}": ${code}`,
-    );
-  }
-  if (!json?.client_email || !json.private_key)
-    return invalidConfig(
-      `GOOGLE_APPLICATION_CREDENTIALS must be a service account file, with a "client_email" and "private_key"; "${path}" is not`,
-    );
-  return {
-    clientEmail: json.client_email,
-    privateKey: json.private_key.replace(/\\n/g, "\n"),
-  };
-}
-
-function loadAuth(): GCSAuth | null {
-  const credPath = env.GOOGLE_APPLICATION_CREDENTIALS;
-  if (credPath) return readServiceAccount(credPath);
-  // Individual environment variables, for some platforms (Vercel, Railway, etc.)
-  const clientEmail = env.GCS_CLIENT_EMAIL;
-  const privateKey = env.GCS_PRIVATE_KEY?.replace(/\\n/g, "\n");
-  if (clientEmail && privateKey) return { clientEmail, privateKey };
-  if (clientEmail || privateKey)
-    invalidConfig("GCS needs both GCS_CLIENT_EMAIL and GCS_PRIVATE_KEY");
-  // GCP metadata server: Cloud Run, GKE, Compute Engine, etc.
-  return null;
-}
-
-function gcsContext(config: GCSResolved): GCSContext {
+function gcsContext(config: GCSResolved, own: Partial<GCSAuth>): GCSContext {
   let auth: GCSAuth | null = null;
   try {
-    auth = loadAuth();
+    auth = loadAuth(own);
   } catch (err) {
-    // An emulator only uses them to sign URLs.
-    if (!config.anonymous) throw err;
+    // An emulator only uses them to sign URLs, so the ones around may be wrong.
+    const passed =
+      own.clientEmail !== undefined || own.privateKey !== undefined;
+    if (!config.anonymous || passed) throw err;
   }
   const token = new TokenCache(() =>
     auth ? getAccessToken(auth) : getMetadataToken(),
@@ -176,11 +141,14 @@ class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
  * Create a Google Cloud Storage bucket handle.
  *
  * Credentials are resolved in this order:
- * 1. `GOOGLE_APPLICATION_CREDENTIALS` env var → reads the JSON file it points to
- * 2. `GCS_CLIENT_EMAIL` + `GCS_PRIVATE_KEY` env vars
- * 3. GCP metadata server (Cloud Run, GKE, Compute Engine)
+ * 1. `config.clientEmail` + `config.privateKey`
+ * 2. `GOOGLE_APPLICATION_CREDENTIALS` env var → reads the JSON file it points to
+ * 3. `GCS_CLIENT_EMAIL` + `GCS_PRIVATE_KEY` env vars
+ * 4. GCP metadata server (Cloud Run, GKE, Compute Engine)
  *
  * @param bucket - Bucket name (falls back to `GCS_BUCKET` env var)
+ * @param config.clientEmail - Service account email (falls back to `GCS_CLIENT_EMAIL`)
+ * @param config.privateKey - Service account key (falls back to `GCS_PRIVATE_KEY`)
  * @param config.url - Override the API host (falls back to `GCS_URL`)
  * @param config.anonymous - Skip authentication, for emulators (falls back to `GCS_ANONYMOUS`)
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `GCS_PUBLIC_URL`)
@@ -194,6 +162,6 @@ export default function GCS(
   config: GCSConfig = {},
 ): GCSBucket {
   const resolved = resolveConfig(bucket, config);
-  const ctx = gcsContext(resolved);
+  const ctx = gcsContext(resolved, config);
   return new GCSBucket(ctx);
 }

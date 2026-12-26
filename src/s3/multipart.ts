@@ -2,10 +2,10 @@
 // CreateMultipartUpload → UploadPart × n → CompleteMultipartUpload, with
 // AbortMultipartUpload on any failure so no billed orphan parts remain.
 
-import BucketError from "./BucketError.ts";
-import { escapeXml, extractTags, getTag } from "./xml.ts";
-import type { ChunkedTarget } from "./chunkedWritable.ts";
-import type { Http } from "./http.ts";
+import BucketError from "../lib/BucketError.ts";
+import { escapeXml, extractTags, getTag } from "../lib/xml.ts";
+import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
+import type { Http } from "../lib/http.ts";
 
 export const S3_PART_SIZE = 8 * 1024 * 1024;
 

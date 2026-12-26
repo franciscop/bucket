@@ -1,6 +1,6 @@
 // The four providers that map write options onto the wire all go through
 // here, so the normalization is asserted once.
-import { writeMeta, metaHeaders } from "./writeMeta.ts";
+import { writeMeta, metaHeaders } from "./meta.ts";
 
 describe("writeMeta", () => {
   it("resolves the type from the extension", () => {

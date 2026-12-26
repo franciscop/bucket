@@ -1,15 +1,13 @@
 import { sha1hex } from "../lib/webcrypto.ts";
-import { encodeKey } from "../lib/encodeKey.ts";
-import metaFromHeaders, { metaExtras } from "../lib/meta.ts";
-import { publicUrlFrom } from "../lib/publicUrl.ts";
-import type { ReadOptions } from "../lib/abort.ts";
+import { encodeKey, publicUrlFrom } from "../lib/urls.ts";
+import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
+import { abortable, type ReadOptions } from "../lib/abort.ts";
 import { retry, type Http, type SendOptions } from "../lib/http.ts";
-import { rangeHeader } from "../lib/range.ts";
-import { metaHeaders } from "../lib/writeMeta.ts";
+import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
-import type { B2Session } from "./session.ts";
+import type { B2Auth, B2Session } from "./session.ts";
 
 interface B2UploadAuth {
   uploadUrl: string;
@@ -35,15 +33,19 @@ const decode = (value: string): string => {
 };
 
 export class B2File extends BaseFile<B2Context, string, null> {
+  #auth(signal?: AbortSignal): Promise<B2Auth> {
+    return abortable(this.ctx.session.get(), signal);
+  }
+
   // The download-by-name URL, only known once the account has authorized.
-  async #downloadUrl(): Promise<string> {
-    const auth = await this.ctx.session.get();
+  async #downloadUrl(signal?: AbortSignal): Promise<string> {
+    const auth = await this.#auth(signal);
     return auth.base + "file/" + auth.bucketName + "/" + encodeKey(this.path);
   }
 
   // A JSON API call; `name` is the B2 operation, e.g. "b2_hide_file".
   async #api(name: string, body: unknown, options: SendOptions = {}) {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(options.signal);
     return this.ctx.http.post(auth.apiBase + name, {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -57,7 +59,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     query: string,
     signal?: AbortSignal,
   ): Promise<B2UploadAuth> {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(signal);
     const res = await this.ctx.http.get(auth.apiBase + query, {
       signal,
       what: "upload url",
@@ -95,9 +97,8 @@ export class B2File extends BaseFile<B2Context, string, null> {
   }
 
   protected async fetch(opts?: ReadOptions): Promise<Response> {
-    const rh = this.range && rangeHeader(this.range);
-    return this.ctx.http.get(await this.#downloadUrl(), {
-      headers: rh ? { Range: rh } : {},
+    return this.ctx.http.get(await this.#downloadUrl(opts?.signal), {
+      headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET",
     });
@@ -106,29 +107,24 @@ export class B2File extends BaseFile<B2Context, string, null> {
   protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
     // B2 has no metadata-by-name endpoint, but a HEAD on the download-by-name
     // URL returns it in headers.
-    const res = await this.ctx.http.head(await this.#downloadUrl(), {
-      signal: opts?.signal,
-      ok: [404],
-      what: "HEAD",
-    });
-    if (res.status === 404) return null;
-    const ts = res.headers.get("x-bz-upload-timestamp");
-    const cacheControl = res.headers.get("cache-control");
-    const metadata = metaFromHeaders(res.headers, "x-bz-info-", (k) =>
-      k.startsWith("b2-"),
+    const res = await this.ctx.http.head(
+      await this.#downloadUrl(opts?.signal),
+      {
+        signal: opts?.signal,
+        ok: [404],
+        what: "HEAD",
+      },
     );
-    for (const key in metadata) metadata[key] = decode(metadata[key]);
-    return {
-      size: Number(res.headers.get("content-length") ?? 0),
-      type: res.headers.get("content-type"),
-      modified: ts ? new Date(Number(ts)) : new Date(),
-      version: res.headers.get("x-bz-file-id"),
-      metadata,
-      ...metaExtras(
-        cacheControl === NO_CACHE ? null : cacheControl,
-        res.headers.get("content-disposition"),
-      ),
-    };
+    if (res.status === 404) return null;
+    const info = infoFromHeaders(res.headers, "x-bz-info-", "x-bz-file-id");
+    const time = res.headers.get("x-bz-upload-timestamp");
+    if (time) info.modified = new Date(Number(time));
+    if (info.cacheControl === NO_CACHE) delete info.cacheControl;
+    for (const [key, value] of Object.entries(info.metadata))
+      // B2's own entries, like the cache headers.
+      if (key.startsWith("b2-")) delete info.metadata[key];
+      else info.metadata[key] = decode(value);
+    return info;
   }
 
   // Detect from the extension like every other provider; fall back to B2's
@@ -147,7 +143,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   }
 
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(options.signal);
     const headers: Record<string, string> = {
       // B2 requires the name and the info percent-encoded.
       "X-Bz-File-Name": encodeKey(this.path),
@@ -174,12 +170,12 @@ export class B2File extends BaseFile<B2Context, string, null> {
       // B2's recommendedPartSize is ~100 MB, far too much to buffer per part,
       // so use our own 8 MiB and only defer to B2 when its minimum is higher.
       partSize: async () => {
-        const auth = await this.ctx.session.get();
+        const auth = await this.#auth(options.signal);
         return Math.max(auth.absoluteMinimumPartSize, 8 * 1024 * 1024);
       },
       single: (data) => this.put(data, options),
       start: async () => {
-        const auth = await this.ctx.session.get();
+        const auth = await this.#auth(options.signal);
         const res = await this.#api(
           "b2_start_large_file",
           {
@@ -229,7 +225,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   }
 
   protected async delete(opts?: ReadOptions): Promise<void> {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth(opts?.signal);
     // Hide, never delete: B2 is always versioned, and deleting the newest
     // version would both destroy it and uncover the one before it. Hiding
     // stops the path resolving and keeps the history for lifecycle rules.
@@ -252,14 +248,14 @@ export class B2File extends BaseFile<B2Context, string, null> {
   }
 
   protected async canonicalUrl() {
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth();
     return publicUrlFrom(`${auth.base}file/${auth.bucketName}`, this.path);
   }
 
   protected async sign(method: "GET" | "PUT", seconds: number) {
     // B2 uploads need auth headers, so a standalone upload URL cannot exist.
     if (method === "PUT") return null;
-    const auth = await this.ctx.session.get();
+    const auth = await this.#auth();
     const res = await this.#api("b2_get_download_authorization", {
       bucketId: auth.bucketId,
       fileNamePrefix: this.path,

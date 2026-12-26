@@ -4,8 +4,8 @@ import {
   canonicalRequest,
   scopeOf,
   signature,
-} from "./sigv4.ts";
-import type { S3Auth } from "./types.ts";
+} from "../lib/sigv4.ts";
+import type { S3Auth } from "../lib/types.ts";
 
 export async function presignS3(
   url: string,

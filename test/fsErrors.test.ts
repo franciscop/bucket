@@ -136,6 +136,26 @@ describe("FileSystem copies", () => {
   });
 });
 
+// Windows only has a read-only flag.
+describe.skipIf(process.platform === "win32")("FileSystem permissions", () => {
+  it("keeps the ones of the file that it replaces", async () => {
+    const file = bucket.file("private.txt");
+    const path = join(root, "private.txt");
+    for (const mode of [0o600, 0o666])
+      for (const write of [
+        () => file.write("new"),
+        () => file.write(new Blob(["new"]).stream()),
+        () => bucket.file("a.txt").copyTo("private.txt"),
+      ]) {
+        await file.write("old");
+        await promises.chmod(path, mode);
+        await write();
+        expect((await promises.stat(path)).mode & 0o777).toBe(mode);
+      }
+    await file.remove();
+  });
+});
+
 describe("FileSystem temporary files", () => {
   it("lists files that only look temporary", async () => {
     const names = ["x.tmp-1a", ".bucket-mine.tmp", "y.tmp"];

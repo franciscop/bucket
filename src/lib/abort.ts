@@ -53,3 +53,20 @@ export async function withAbort<T>(
     rethrow(err, signal);
   }
 }
+
+/** Stops waiting for `work` on an abort. The work itself goes on, for the ones
+ * who share it, like a login. */
+export function abortable<T>(
+  work: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(abortError(signal));
+    if (signal.aborted) abort();
+    signal.addEventListener("abort", abort, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}

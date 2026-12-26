@@ -1,5 +1,5 @@
-import { encodeKey } from "./encodeKey.ts";
-import { hmacSha256, base64ToBytes, toBase64 } from "./webcrypto.ts";
+import { encodeKey } from "../lib/urls.ts";
+import { hmacSha256, base64ToBytes, toBase64 } from "../lib/webcrypto.ts";
 
 export interface AzureAuth {
   account: string;
@@ -104,9 +104,8 @@ export async function presignAzure({
   const start = format(now);
   const end = format(expiry);
 
-  const blob = path.replace(/^\//, "");
   // The resource names the blob unencoded; only the returned URL is encoded.
-  const canonicalizedResource = `/blob/${account}/${container}/${blob}`;
+  const canonicalizedResource = `/blob/${account}/${container}/${path}`;
   // An http endpoint (Azurite) cannot serve an https-only SAS.
   const protocol = url.startsWith("https:") ? "https" : "https,http";
 
@@ -142,5 +141,5 @@ export async function presignAzure({
     sig: signature,
   });
 
-  return `${url.replace(/\/+$/, "")}/${container}/${encodeKey(blob)}?${params}`;
+  return `${url.replace(/\/+$/, "")}/${container}/${encodeKey(path)}?${params}`;
 }

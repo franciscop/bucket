@@ -1,9 +1,9 @@
 // The S3 bulk delete, which S3, R2 and Backblaze all answer.
-import BucketError, { type FailedFile } from "./BucketError.ts";
-import type { Http } from "./http.ts";
-import type { BucketFile } from "./types.ts";
-import { sha256base64 } from "./webcrypto.ts";
-import { escapeXml, extractTags, getTag, unescapeXml } from "./xml.ts";
+import BucketError, { type FailedFile } from "../lib/BucketError.ts";
+import type { Http } from "../lib/http.ts";
+import type { BucketFile } from "../lib/types.ts";
+import { sha256base64 } from "../lib/webcrypto.ts";
+import { escapeXml, extractTags, getTag, unescapeXml } from "../lib/xml.ts";
 
 /** The most files that one request can delete. */
 export const MAX_DELETE = 1000;

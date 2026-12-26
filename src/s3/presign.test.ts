@@ -11,8 +11,8 @@ import {
   beforeAll,
   afterAll,
 } from "bun:test";
-import { presignS3 } from "./presignS3.ts";
-import type { S3Auth } from "./types.ts";
+import { presignS3 } from "./presign.ts";
+import type { S3Auth } from "../lib/types.ts";
 
 const DATE_ISO = "2015-08-30T12:36:00.000Z";
 const DATE = "20150830T123600Z";

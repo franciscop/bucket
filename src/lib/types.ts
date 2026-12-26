@@ -21,7 +21,7 @@ export interface FileInfo {
 
 /** Metadata returned by `bucket.info()`. Every provider returns the same shape. */
 export interface BucketInfo {
-  /** Provider type, e.g. "S3", "R2", "GCS", "AZURE", "BACKBLAZE", "FILESYSTEM" */
+  /** Provider type, e.g. "S3", "R2", "GCS", "Azure", "B2", "FS" */
   type: string;
   /** Bucket, container, or folder name */
   name: string;
@@ -107,7 +107,8 @@ export interface BucketFile {
 
   /**
    * A read-only view of a byte range of this file, like `Blob.slice()`:
-   * `end` is exclusive and defaults to the end of the file. Every read method
+   * `end` is exclusive and defaults to the end of the file, and negative numbers
+   * count from the end. Every read method
    * (`text`, `bytes`, `arrayBuffer`, `blob`, `stream`, ...) honours the range,
    * and `info().size` reports the clamped slice length. Ranges compose.
    * Methods that change the file or give a URL to it throw on a slice.
@@ -137,8 +138,9 @@ export interface BucketFile {
 
 /** A bucket (or container) that holds files */
 export interface Bucket {
-  /** Provider type: "S3", "R2", "GCS", "AZURE", "BACKBLAZE", "FILESYSTEM"
-   * or "MEMORY". Always set, and always equal to `info().type`. */
+  /** Provider type: "S3", "R2", "GCS", "Azure", "B2", "FS"
+   * or "Memory". Always set, and always equal to `info().type`
+   * and to the name that the library exports the provider with. */
   type: string;
 
   /** Returns metadata about the bucket */

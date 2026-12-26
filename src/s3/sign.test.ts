@@ -2,12 +2,12 @@
 // the battle-tested reference signer. No credentials or network needed; both
 // sign the same fully-specified request and the resulting signature must match
 // byte-for-byte. This is what proves the S3 and R2 request signer is correct
-// (they share lib/signS3.ts), which the mocked suites cannot validate.
+// (they share s3/sign.ts), which the mocked suites cannot validate.
 
 import aws4 from "aws4";
 import { createHash } from "node:crypto";
-import signS3 from "./signS3.ts";
-import type { S3Auth } from "./types.ts";
+import signS3 from "./sign.ts";
+import type { S3Auth } from "../lib/types.ts";
 
 const DATE = "20150830T123600Z";
 const ID = "AKIDEXAMPLE";

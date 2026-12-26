@@ -5,8 +5,8 @@
 //
 //   bun --env-file=.env.emulators test/setup-emulators.ts
 
-import signS3 from "../src/lib/signS3.ts";
-import { signAzure } from "../src/lib/signAzure.ts";
+import signS3 from "../src/s3/sign.ts";
+import { signAzure } from "../src/azure/sign.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

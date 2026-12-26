@@ -53,6 +53,48 @@ for (const [name, file] of Object.entries(files)) {
   });
 }
 
+describe("slice() from the end", () => {
+  restoreFetch();
+
+  const read = async (name: keyof typeof files, supported: boolean) => {
+    const sent: string[] = [];
+    mockFetch(async (url, init) => {
+      if (url.includes("b2_authorize_account"))
+        return makeResponse(JSON.stringify(B2_AUTH));
+      if (init?.method === "HEAD") {
+        sent.push("size");
+        return new Response(null, { headers: { "content-length": "10" } });
+      }
+      if (name === "GCS" && !url.includes("alt=media")) {
+        sent.push("size");
+        return makeResponse('{"size":"10"}');
+      }
+      const headers = new Headers(init?.headers);
+      const range = headers.get("range") ?? headers.get("x-ms-range") ?? "";
+      sent.push(range);
+      return range === "bytes=-3" && !supported
+        ? makeResponse("0123456789")
+        : makeResponse("789", 206);
+    });
+    expect(await files[name]().slice(-3).text()).toBe("789");
+    return sent;
+  };
+
+  for (const name of ["S3", "R2", "GCS"] as const)
+    it(`takes one request on ${name}`, async () => {
+      expect(await read(name, true)).toEqual(["bytes=-3"]);
+    });
+
+  for (const name of ["Azure", "B2"] as const)
+    it(`asks for the size first on ${name}`, async () => {
+      expect(await read(name, false)).toEqual(["size", "bytes=7-9"]);
+    });
+
+  it("does not trust a service that ignores the range", async () => {
+    expect(await read("S3", false)).toEqual(["bytes=-3", "size", "bytes=7-9"]);
+  });
+});
+
 describe("copyTo() on a remote slice", () => {
   restoreFetch();
 

@@ -18,7 +18,7 @@ export interface FSConfig {
 }
 
 class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
-  readonly type = "FILESYSTEM";
+  readonly type = "FS";
 
   // OS directory of the current scope (the root plus the folder prefix).
   get path(): string {
@@ -105,7 +105,7 @@ export default function FileSystem(
   if (typeof path !== "string" || !path)
     invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
   const ctx: FSContext = {
-    provider: "FILESYSTEM",
+    provider: "FS",
     prefix: "",
     publicUrl: publicOrigin(
       "FileSystem publicUrl",

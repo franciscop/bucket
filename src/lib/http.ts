@@ -3,7 +3,7 @@
 // `authorize` (SigV4, Azure SharedKey, a bearer token, a B2 session), so the
 // abort handling, the retry policy and the error shape are written once.
 import BucketError from "./BucketError.ts";
-import { rethrow, throwIfAborted } from "./abort.ts";
+import { abortable, rethrow, throwIfAborted } from "./abort.ts";
 
 export interface HttpRequest {
   method: string;
@@ -198,7 +198,10 @@ export class Http {
         headers: { ...options.headers },
         body: options.body,
       };
-      const req = options.auth === false ? plain : await authorize(plain);
+      const req =
+        options.auth === false
+          ? plain
+          : await abortable(Promise.resolve(authorize(plain)), options.signal);
       // Cloudflare leaves the size out of a response that it compresses. Added
       // after signing, since proxies can change this header.
       const headers =
@@ -228,7 +231,7 @@ export class Http {
         !refreshed
       ) {
         refreshed = true;
-        await refresh(req);
+        await abortable(refresh(req), options.signal);
         continue;
       }
       if (RETRIABLE.has(res.status) && ++attempt < attempts) continue;

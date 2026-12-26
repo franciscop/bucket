@@ -11,7 +11,7 @@
 //   Azurite          no versioning (PUT returns no x-ms-version-id)
 //   B2               no emulator exists; the hide path is covered by the
 //                    request-level tests in b2/index.test.ts
-import signS3 from "../src/lib/signS3.ts";
+import signS3 from "../src/s3/sign.ts";
 import type { S3Auth } from "../src/lib/types.ts";
 import S3 from "../src/s3/index.ts";
 import GCS from "../src/gcs/index.ts";

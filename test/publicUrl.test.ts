@@ -12,7 +12,7 @@ import S3 from "../src/s3/index.ts";
 import R2 from "../src/r2/index.ts";
 import GCS from "../src/gcs/index.ts";
 import Azure from "../src/azure/index.ts";
-import { encodePublicPath, publicUrlFrom } from "../src/lib/publicUrl.ts";
+import { encodePublicPath, publicUrlFrom } from "../src/lib/urls.ts";
 
 const CDN = "https://cdn.example.com";
 

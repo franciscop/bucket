@@ -433,7 +433,7 @@ describe("B2 bucket.info()", () => {
     const info = await bucket.info();
     expect(info.id).toBe("test-bucket-id");
     expect(info.name).toBe("test-bucket");
-    expect(info.type).toBe("BACKBLAZE");
+    expect(info.type).toBe("B2");
     expect(info.url).toBe("https://f001.backblazeb2.com/");
   });
 });

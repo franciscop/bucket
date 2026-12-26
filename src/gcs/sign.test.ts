@@ -10,7 +10,8 @@ import {
   createVerify,
   type KeyObject,
 } from "node:crypto";
-import { presignGCS, type GCSAuth } from "./signGCS.ts";
+import { presignGCS } from "./sign.ts";
+import type { GCSAuth } from "./auth.ts";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
   modulusLength: 2048,

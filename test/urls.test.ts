@@ -33,6 +33,17 @@ for (const [name, bucket] of Object.entries(buckets)) {
         }
     });
 
+    if (["S3", "R2", "GCS"].includes(name))
+      it("refuses to last more than 7 days", async () => {
+        const file = bucket.file("a.txt");
+        for (const method of ["signedUrl", "uploadUrl"] as const) {
+          const err = await caught(() => file[method]({ expires: "8d" }));
+          expect(err?.code).toBe("INVALID_CONFIG");
+          expect(err.message).toContain("7 days");
+          await file[method]({ expires: "7d" });
+        }
+      });
+
     it("refuses a slice, since the URL would be for the whole file", async () => {
       const slice = bucket.file("a.txt").slice(0, 10);
       for (const [method, url] of [

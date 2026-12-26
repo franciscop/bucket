@@ -1,14 +1,9 @@
-import {
-  sha256hex,
-  importRsaPkcs8,
-  rsaSha256,
-  toHex,
-  toBase64Url,
-} from "./webcrypto.ts";
-import BucketError from "./BucketError.ts";
-import { encodeKey } from "./encodeKey.ts";
-import { request } from "./http.ts";
-import { basicDate, canonicalRequest } from "./sigv4.ts";
+import BucketError from "../lib/BucketError.ts";
+import { invalidConfig } from "../lib/config.ts";
+import { env } from "../lib/env.ts";
+import { request } from "../lib/http.ts";
+import { fs } from "../lib/node.ts";
+import { importRsaPkcs8, rsaSha256, toBase64Url } from "../lib/webcrypto.ts";
 
 export interface GCSAuth {
   clientEmail: string;
@@ -86,58 +81,54 @@ export async function getMetadataToken(): Promise<[string, number]> {
   return withExpiry((await res.json()) as TokenResponse);
 }
 
-export interface PresignGCSOptions {
-  /** API origin, e.g. `https://storage.googleapis.com` or an emulator. */
-  url: string;
-  bucket: string;
-  /** Object key. */
-  path: string;
-  auth: GCSAuth;
-  method: "GET" | "PUT";
-  /** Seconds until the URL expires. */
-  expires: number;
+function readServiceAccount(path: string): GCSAuth {
+  if (!fs)
+    return invalidConfig(
+      "GOOGLE_APPLICATION_CREDENTIALS needs Node's fs module to read the file",
+    );
+  let json: { client_email?: string; private_key?: string } | null = null;
+  try {
+    json = JSON.parse(fs.readFileSync(path, "utf-8"));
+  } catch (err) {
+    // Not the parser's message, which can quote the key.
+    const code = (err as NodeJS.ErrnoException).code ?? "it is not valid JSON";
+    invalidConfig(
+      `GOOGLE_APPLICATION_CREDENTIALS could not be read from "${path}": ${code}`,
+    );
+  }
+  if (!json?.client_email || !json.private_key)
+    return invalidConfig(
+      `GOOGLE_APPLICATION_CREDENTIALS must be a service account file, with a "client_email" and "private_key"; "${path}" is not`,
+    );
+  return {
+    clientEmail: json.client_email,
+    privateKey: lineBreaks(json.private_key),
+  };
 }
 
-// GCS V4 presigned URL
-export async function presignGCS({
-  url,
-  bucket,
-  path: key,
-  auth,
-  method,
-  expires,
-}: PresignGCSOptions): Promise<string> {
-  const timestamp = basicDate();
-  const scope = `${timestamp.slice(0, 8)}/auto/storage/goog4_request`;
-  const host = new URL(url).host;
-  const path = `/${bucket}/${encodeKey(key.replace(/^\//, ""))}`;
+const lineBreaks = (key: string) => key.replace(/\\n/g, "\n");
 
-  const params = new URLSearchParams({
-    "X-Goog-Algorithm": "GOOG4-RSA-SHA256",
-    "X-Goog-Credential": `${auth.clientEmail}/${scope}`,
-    "X-Goog-Date": timestamp,
-    "X-Goog-Expires": String(expires),
-    "X-Goog-SignedHeaders": "host",
-  });
-  params.sort();
-
-  const canonical = canonicalRequest(
-    method,
-    path,
-    params.toString(),
-    { host },
-    "UNSIGNED-PAYLOAD",
-  );
-  const stringToSign = [
-    "GOOG4-RSA-SHA256",
-    timestamp,
-    scope,
-    await sha256hex(canonical),
-  ].join("\n");
-
-  const signer = await importRsaPkcs8(auth.privateKey);
-  const signature = toHex(await rsaSha256(signer, stringToSign));
-
-  params.set("X-Goog-Signature", signature);
-  return `${url.replace(/\/+$/, "")}${path}?${params}`;
+/** The service account to sign with, or null to use the metadata server. */
+export function loadAuth(own: Partial<GCSAuth>): GCSAuth | null {
+  if (own.clientEmail !== undefined || own.privateKey !== undefined) {
+    if (!own.clientEmail || !own.privateKey)
+      return invalidConfig(
+        'GCS needs both "clientEmail" and "privateKey" when passing any of them. ' +
+          "Pass neither to read them from the environment.",
+      );
+    return {
+      clientEmail: own.clientEmail,
+      privateKey: lineBreaks(own.privateKey),
+    };
+  }
+  const credPath = env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (credPath) return readServiceAccount(credPath);
+  // Individual environment variables, for some platforms (Vercel, Railway, etc.)
+  const { GCS_CLIENT_EMAIL: clientEmail, GCS_PRIVATE_KEY: privateKey } = env;
+  if (clientEmail && privateKey)
+    return { clientEmail, privateKey: lineBreaks(privateKey) };
+  if (clientEmail || privateKey)
+    invalidConfig("GCS needs both GCS_CLIENT_EMAIL and GCS_PRIVATE_KEY");
+  // GCP metadata server: Cloud Run, GKE, Compute Engine, etc.
+  return null;
 }

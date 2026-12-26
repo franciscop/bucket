@@ -12,8 +12,8 @@
 // machine cleans up inline on part/finish failure; the sink abort() covers
 // the other direction (an erroring source or an explicit writer.abort()).
 
-import { throwIfAborted } from "./abort.ts";
 import { chunkBytes, concat } from "./bytes.ts";
+import guardedWritable from "./guardedWritable.ts";
 
 export interface ChunkedTarget<Ctx, Part> {
   /** Bytes to accumulate before escalating to a chunked upload. A function
@@ -54,10 +54,14 @@ class Chunker<Ctx, Part> {
   }
 
   async write(chunk: Uint8Array): Promise<void> {
-    this.#pending.push(chunk);
-    this.#size += chunk.length;
     const partSize = await this.#resolvePartSize();
-    if (this.#size <= partSize) return;
+    this.#size += chunk.length;
+    if (this.#size <= partSize) {
+      // A copy, since the caller can reuse its buffer once this resolves.
+      this.#pending.push(new Uint8Array(chunk));
+      return;
+    }
+    this.#pending.push(chunk);
     try {
       if (!this.#opened) {
         this.#ctx = await this.#target.start();
@@ -121,27 +125,14 @@ export default function chunkedWritable<Ctx, Part>(
   signal?: AbortSignal,
 ): WritableStream {
   const chunker = new Chunker(target);
-  const guard = async (work: () => Promise<void>) => {
-    try {
-      await work();
-    } catch (err) {
-      await chunker.abort();
-      throw err;
-    }
-  };
-  return new WritableStream({
-    write: (chunk) =>
-      guard(() => {
-        throwIfAborted(signal);
-        return chunker.write(chunkBytes(chunk));
-      }),
-    close: () =>
-      guard(() => {
-        throwIfAborted(signal);
-        return chunker.close();
-      }),
-    abort: () => chunker.abort(),
-  });
+  return guardedWritable(
+    {
+      write: async (chunk) => chunker.write(chunkBytes(chunk)),
+      close: () => chunker.close(),
+      discard: () => chunker.abort(),
+    },
+    signal,
+  );
 }
 
 /** Run the same machine over an in-memory body of known size. */
