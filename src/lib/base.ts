@@ -9,6 +9,7 @@
 // provider needs. folder() copies the context with a new prefix, so anything
 // held by reference in there, notably an auth or token cache, is shared with
 // every folder rather than re-resolved or hand-copied.
+import type { Readable, Writable } from "node:stream";
 import { asBytes } from "./bytes.ts";
 import BucketError, { type FailedFile } from "./BucketError.ts";
 import { stream } from "./node.ts";
@@ -26,6 +27,7 @@ import { randomName } from "./nanoid.ts";
 import { destKey, fileKey, folderKey, scope } from "./prefix.ts";
 import {
   atSize,
+  clip,
   composeRange,
   isEmptyRange,
   isTail,
@@ -38,12 +40,16 @@ import type {
   BucketFile,
   BucketInfo,
   FileInfo,
+  UrlOptions,
   WriteContent,
   WriteOptions,
 } from "./types.ts";
 
 /** Files that a bulk remove() deletes at once, without a batch delete. */
 const MAX_REMOVES = 50;
+
+/** What the services store for a file without a type. */
+const UNKNOWN_TYPE = /^(application|binary)\/octet-stream$/i;
 
 /** What every provider's context carries, whatever else it adds. */
 export interface FileContext {
@@ -61,8 +67,15 @@ const hide = (target: object, key: string, value: unknown): void => {
 };
 
 /** Seconds from an `expires` option, defaulting to an hour. */
-export const expiresIn = (opts: { expires: number | string }): number => {
-  const expires = opts?.expires ?? 3600;
+export const expiresIn = (opts: UrlOptions = {}): number => {
+  // Not the default for a misspelled option, which would last too long.
+  const isOptions = typeof opts === "object" && opts !== null;
+  if (!isOptions || (!("expires" in opts) && Object.keys(opts).length))
+    throw new BucketError(
+      `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
+      { code: "INVALID_CONFIG" },
+    );
+  const { expires = 3600 } = opts;
   const seconds = parse(expires);
   // The providers only take whole seconds.
   if (seconds !== null && seconds > 0 && seconds < Infinity)
@@ -93,8 +106,8 @@ export abstract class BaseFile<
   Read extends string | null = string | null,
   Write extends string | null = Read,
 > implements BucketFile {
-  name: string;
-  path: string;
+  readonly name: string;
+  readonly path: string;
   declare protected readonly ctx: Ctx;
   declare protected range: ByteRange | null;
 
@@ -169,8 +182,8 @@ export abstract class BaseFile<
   }
 
   /** Throws a BucketError unless the response is ok or in `also`. */
-  protected check(res: Response, what: string, ...also: number[]): Response {
-    return checkStatus(res, this.provider, what, ...also);
+  protected check(res: Response, what: string, ...also: number[]) {
+    return checkStatus(res, this.provider, what, also, this.path);
   }
 
   /** The write options, resolved into the shape every provider maps from. */
@@ -210,10 +223,18 @@ export abstract class BaseFile<
       return new Response(new Uint8Array(0));
     try {
       const res = await this.fetch(opts);
-      if (!this.range?.cuts || res.status === 206) return res;
+      if (!this.range || res.status === 206) return res;
       // The service ignored the range, and sent the whole file.
-      await res.body?.cancel();
-      return (await this.fromStart(opts)).get(opts);
+      if (this.range.cuts) {
+        await res.body?.cancel();
+        return (await this.fromStart(opts)).get(opts);
+      }
+      const fail = (err: unknown) =>
+        connectionError(err, this.provider, "GET", opts?.signal);
+      const type = res.headers.get("content-type");
+      return new Response(res.body && clip(res.body, this.range, fail), {
+        headers: type ? { "content-type": type } : {},
+      });
     } catch (err) {
       // The file exists, but the slice starts at or past its end.
       if (this.range && err instanceof BucketError && err.status === 416)
@@ -225,7 +246,9 @@ export abstract class BaseFile<
   async info(opts?: ReadOptions): Promise<FileInfo | null> {
     throwIfAborted(opts?.signal);
     const info = await this.stat(opts);
-    return info && { ...info, size: rangeSize(this.range, info.size) };
+    if (!info) return null;
+    const type = info.type && !UNKNOWN_TYPE.test(info.type) ? info.type : null;
+    return { ...info, type, size: rangeSize(this.range, info.size) };
   }
 
   async exists(opts?: ReadOptions): Promise<boolean> {
@@ -237,7 +260,8 @@ export abstract class BaseFile<
   }
 
   async json(opts?: ReadOptions): Promise<unknown> {
-    return (await this.get(opts)).json();
+    // Not .json(), which returns null for an empty body on Bun.
+    return JSON.parse(await this.text(opts));
   }
 
   async arrayBuffer(opts?: ReadOptions): Promise<ArrayBuffer> {
@@ -248,7 +272,7 @@ export abstract class BaseFile<
     return (await this.get(opts)).blob();
   }
 
-  async bytes(opts?: ReadOptions): Promise<Uint8Array> {
+  async bytes(opts?: ReadOptions): Promise<Uint8Array<ArrayBuffer>> {
     return new Uint8Array(await this.arrayBuffer(opts));
   }
 
@@ -270,7 +294,11 @@ export abstract class BaseFile<
   ): Promise<WriteOptions> {
     if (!this.storesMeta) return options;
     if (file instanceof BaseFile && !file.storesMeta) return options;
-    const info = await file.info({ signal: options.signal });
+    const opts = { signal: options.signal };
+    // Its real type, or a page stored as unknown would become HTML again.
+    const info = await (file instanceof BaseFile
+      ? file.stat(opts)
+      : file.info(opts));
     // A missing file fails when it is read.
     if (!info) return options;
     return {
@@ -312,15 +340,25 @@ export abstract class BaseFile<
       const file = content as BucketFile;
       const writable = this.writable(await this.inherit(file, options));
       await file.stream().pipeTo(writable, { signal });
-    } else if (typeof (content as ReadableStream)?.pipeTo === "function")
+    } else if (typeof (content as ReadableStream)?.pipeTo === "function") {
+      if ((content as ReadableStream).locked)
+        throw new BucketError("The stream to write is already being read", {
+          code: "INVALID_CONTENT",
+        });
       await (content as ReadableStream).pipeTo(this.writable(options), {
         signal,
       });
-    else if (stream && content instanceof stream.Readable)
+    } else if (stream && content instanceof stream.Readable) {
+      // It would be stored as an empty file too.
+      if (content.readableEnded || content.destroyed)
+        throw new BucketError(
+          "The stream to write was already read or destroyed",
+          { code: "INVALID_CONTENT", cause: content.errored ?? undefined },
+        );
       await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
         signal,
       });
-    else
+    } else
       throw new BucketError(
         "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
         { code: "INVALID_CONTENT" },
@@ -345,6 +383,11 @@ export abstract class BaseFile<
   ): Promise<BucketFile> {
     throwIfAborted(opts?.signal);
     if (typeof dest !== "string") {
+      if (typeof dest?.write !== "function")
+        throw new BucketError(
+          'The destination must be a path, like "folder/", or a file',
+          { code: "INVALID_PATH" },
+        );
       if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
       await this.copy(dest.path, opts);
       return dest;
@@ -392,7 +435,7 @@ export abstract class BaseFile<
 
   async rename(name: string, opts?: ReadOptions): Promise<BucketFile> {
     this.assertWhole("rename");
-    if (!name || name === "." || name === "..")
+    if (typeof name !== "string" || ["", ".", ".."].includes(name))
       throw new BucketError(`rename() needs a file name, got "${name}"`, {
         code: "INVALID_PATH",
       });
@@ -412,9 +455,14 @@ export abstract class BaseFile<
   }
 
   stream(opts?: ReadOptions): ReadableStream {
+    const signal = opts?.signal;
     return promiseToReadable(
-      async () => (await this.get(opts)).body!,
-      (err) => connectionError(err, this.provider, "GET", opts?.signal),
+      async (cancelled) => {
+        const any = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
+        return (await this.get({ ...opts, signal: any })).body!;
+      },
+      (err) => connectionError(err, this.provider, "GET", signal),
+      signal,
     );
   }
 
@@ -427,7 +475,7 @@ export abstract class BaseFile<
     return stream;
   }
 
-  nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream {
+  nodeReadable(opts?: ReadOptions): Readable {
     return this.#node().Readable.fromWeb(
       this.stream(
         opts,
@@ -440,18 +488,41 @@ export abstract class BaseFile<
     return chunkedWritable(this.target(options), options.signal);
   }
 
-  nodeWritable(options?: WriteOptions): NodeJS.WritableStream {
-    return this.#node().Writable.fromWeb(
-      this.writable(options) as import("node:stream/web").WritableStream,
-    );
+  nodeWritable(options?: WriteOptions): Writable {
+    const { Writable } = this.#node();
+    const signal = options?.signal;
+    const canceller = new AbortController();
+    const cancel = () => canceller.abort(signal?.reason);
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+
+    const { signal: own } = canceller;
+    const writer = this.writable({ ...options, signal: own }).getWriter();
+    // Not Writable.fromWeb(): its destroy() without an error saves the file.
+    const writable = new Writable({
+      write: (chunk, _, done) =>
+        void writer.write(chunk).then(() => done(), done),
+      final: (done) => void writer.close().then(() => done(), done),
+      destroy: (err, done) => {
+        signal?.removeEventListener("abort", cancel);
+        // Node also destroys the streams that finished.
+        if (writable.writableFinished) return done(err);
+        canceller.abort();
+        const settled = () => done(err);
+        void writer.abort(err).then(settled, settled);
+      },
+    });
+    // It can also fail while nothing is being written, like on an abort.
+    writer.closed.catch((err) => writable.destroy(err));
+    return writable;
   }
 
-  async signedUrl(opts: { expires: number | string }): Promise<Read> {
+  async signedUrl(opts?: UrlOptions): Promise<Read> {
     this.assertWhole("signedUrl");
     return this.sign("GET", expiresIn(opts)) as Promise<Read>;
   }
 
-  async uploadUrl(opts: { expires: number | string }): Promise<Write> {
+  async uploadUrl(opts?: UrlOptions): Promise<Write> {
     this.assertWhole("uploadUrl");
     return this.sign("PUT", expiresIn(opts)) as Promise<Write>;
   }
@@ -496,13 +567,8 @@ export abstract class BaseBucket<
 
   // ── Derived ───────────────────────────────────────────────────────────────
 
-  /** Throws a BucketError unless the response is ok or in `also`. */
-  protected check(res: Response, what: string, ...also: number[]): Response {
-    return checkStatus(res, this.ctx.provider, what, ...also);
-  }
-
   file(name: string): F {
-    if (!name)
+    if (typeof name !== "string" || !name)
       throw new BucketError("file() needs a name", { code: "INVALID_PATH" });
     return this.make(fileKey(this.ctx.prefix, name));
   }
@@ -561,7 +627,7 @@ export abstract class BaseBucket<
   }
 
   scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F> {
-    assertFilter(filter);
+    assertFilter(filter, "scan");
     // Eager, like the filter check: an aborted scan must not wait for the
     // first iteration to reject.
     throwIfAborted(opts?.signal);
@@ -578,7 +644,7 @@ export abstract class BaseBucket<
   }
 
   async list(filter?: RegExp, opts?: ReadOptions): Promise<F[]> {
-    assertFilter(filter);
+    assertFilter(filter, "list");
     throwIfAborted(opts?.signal);
     const files: F[] = [];
     // Not push(...page): that many arguments can overflow the stack.
@@ -588,7 +654,7 @@ export abstract class BaseBucket<
   }
 
   async count(filter?: RegExp, opts?: ReadOptions): Promise<number> {
-    assertFilter(filter);
+    assertFilter(filter, "count");
     throwIfAborted(opts?.signal);
     let total = 0;
     for await (const page of this.pages(filter, opts)) total += page.length;

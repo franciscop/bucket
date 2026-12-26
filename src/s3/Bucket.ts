@@ -19,11 +19,12 @@ import signS3 from "./sign.ts";
 
 /** Builds the context a bucket and its files share. */
 export function s3Context(config: S3LikeConfig, prefix = ""): S3Context {
-  // A custom endpoint is path-style (MinIO, Spaces, Ceph, R2): append the
-  // bucket. Without one, AWS's virtual-hosted endpoint puts it in the host.
-  const url = config.endpoint
-    ? `${config.endpoint}/${config.name}`
-    : `https://${config.name}.s3.${config.region}.amazonaws.com`;
+  // A custom endpoint (MinIO, Spaces, Ceph, R2) has the bucket in the path, and
+  // AWS in the host, except that its certificate does not cover a name with dots.
+  const { name, region } = config;
+  const aws = `s3.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`;
+  const host = config.endpoint || (name.includes(".") && `https://${aws}`);
+  const url = host ? `${host}/${name}` : `https://${name}.${aws}`;
   // Static credentials never expire; resolved ones are refreshed a minute
   // before their expiry.
   const auth = new TokenCache<S3Auth>(async () => {
@@ -45,12 +46,15 @@ export function s3Context(config: S3LikeConfig, prefix = ""): S3Context {
   };
 }
 
-export class S3LikeBucket extends BaseBucket<S3Context, S3LikeFile> {
-  readonly type: string;
+export class S3LikeBucket<Type extends string> extends BaseBucket<
+  S3Context,
+  S3LikeFile
+> {
+  readonly type: Type;
 
   constructor(ctx: S3Context) {
     super(ctx);
-    this.type = ctx.provider;
+    this.type = ctx.provider as Type;
   }
 
   protected make(key: string): S3LikeFile {

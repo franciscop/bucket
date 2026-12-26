@@ -31,9 +31,18 @@ export interface ChunkedTarget<Ctx, Part> {
   abort(ctx: Ctx): Promise<void>;
 }
 
+/** What the providers use, since they need at least 5 MB per part (S3) or a
+ * multiple of 256 KB (GCS). */
+export const PART_SIZE = 8 * 1024 * 1024;
+
+const MAX_BLOCK = 64 * 1024;
+
 class Chunker<Ctx, Part> {
   #target: ChunkedTarget<Ctx, Part>;
   #pending: Uint8Array[] = [];
+  /** The last one pending, which is a view of its `#used` bytes. */
+  #block = new Uint8Array(0);
+  #used = 0;
   #size = 0;
   #ctx: Ctx | null = null;
   #opened = false;
@@ -53,30 +62,61 @@ class Chunker<Ctx, Part> {
     return this.#partSize;
   }
 
+  /** Empties what is pending, copying it only when it has to be joined. */
+  #take(): Uint8Array {
+    const chunks = this.#pending;
+    this.#pending = [];
+    this.#size = 0;
+    this.#block = new Uint8Array(0);
+    this.#used = 0;
+    return chunks.length === 1 ? chunks[0] : concat(chunks);
+  }
+
+  /** Copies a chunk, since the caller can reuse its buffer after a write.
+   * Into shared blocks, or millions of tiny chunks would use gigabytes. */
+  #keep(chunk: Uint8Array): void {
+    for (let from = 0; from < chunk.length;) {
+      if (this.#used === this.#block.length) {
+        // They grow with what is pending, so a small file has a small one.
+        const size = Math.min(MAX_BLOCK, this.#size);
+        this.#block = new Uint8Array(Math.max(chunk.length - from, size));
+        this.#used = 0;
+        this.#pending.push(this.#block);
+      }
+      const piece = chunk.subarray(
+        from,
+        from + this.#block.length - this.#used,
+      );
+      this.#block.set(piece, this.#used);
+      this.#used += piece.length;
+      this.#size += piece.length;
+      from += piece.length;
+    }
+    if (this.#pending.length)
+      this.#pending[this.#pending.length - 1] = this.#block.subarray(
+        0,
+        this.#used,
+      );
+  }
+
   async write(chunk: Uint8Array): Promise<void> {
     const partSize = await this.#resolvePartSize();
-    this.#size += chunk.length;
-    if (this.#size <= partSize) {
-      // A copy, since the caller can reuse its buffer once this resolves.
-      this.#pending.push(new Uint8Array(chunk));
-      return;
-    }
+    if (this.#size + chunk.length <= partSize) return this.#keep(chunk);
     this.#pending.push(chunk);
     try {
       if (!this.#opened) {
         this.#ctx = await this.#target.start();
         this.#opened = true;
       }
-      while (this.#size > partSize) {
-        const all = concat(this.#pending);
-        const rest = all.subarray(partSize);
-        this.#pending = [rest];
-        this.#size = rest.length;
-        const head = all.slice(0, partSize);
+      const all = this.#take();
+      let sent = 0;
+      for (; all.length - sent > partSize; sent += partSize) {
+        const data = all.subarray(sent, sent + partSize);
         this.#parts.push(
-          await this.#target.part(this.#ctx!, ++this.#n, head, false),
+          await this.#target.part(this.#ctx!, ++this.#n, data, false),
         );
       }
+      this.#keep(all.subarray(sent));
     } catch (err) {
       await this.#cleanup();
       throw err;
@@ -84,9 +124,7 @@ class Chunker<Ctx, Part> {
   }
 
   async close(): Promise<void> {
-    const data = concat(this.#pending);
-    this.#pending = [];
-    this.#size = 0;
+    const data = this.#take();
     if (!this.#opened) return this.#target.single(data);
     try {
       this.#parts.push(
@@ -102,8 +140,7 @@ class Chunker<Ctx, Part> {
   async abort(): Promise<void> {
     // An aborted body uploads nothing: no single(), and any open session is
     // cancelled so no partial object (or billed orphaned parts) remains.
-    this.#pending = [];
-    this.#size = 0;
+    this.#take();
     await this.#cleanup();
   }
 

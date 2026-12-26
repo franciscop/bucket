@@ -15,7 +15,7 @@ const invalid = (path: string): never => {
 // root, and on backslashes (URL parsers treat "\" as "/", so "..\" would be a
 // hidden traversal on path-style endpoints).
 export const resolvePath = (base: string, path: string): string => {
-  if (path.includes("\\")) invalid(path);
+  if (typeof path !== "string" || path.includes("\\")) invalid(path);
   const out = !path.startsWith("/") && base ? base.split("/") : [];
   for (const segment of path.split("/")) {
     if (!segment || segment === ".") continue;
@@ -47,6 +47,8 @@ export const folderKey = resolvePath;
 // Key for a copyTo()/moveTo() string destination: navigates like folder(),
 // and a trailing "/" means "into that folder, keeping the file name".
 export const destKey = (prefix: string, dest: string, name: string): string => {
+  // Without the "/" these would make a file with the name of a folder.
+  if (["", ".", ".."].includes(dest) || /\/\.\.?$/.test(dest)) invalid(dest);
   const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
   if (!key) invalid(dest);
   return key;

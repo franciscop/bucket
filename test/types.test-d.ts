@@ -2,8 +2,14 @@
 // the public `Bucket`/`BucketFile` contract drifts from what the providers
 // actually accept. Every method that does I/O takes a signal, and it has to be
 // reachable through the declared interface, not just the concrete class.
-import Memory from "../src/memory/index.ts";
-import type { Bucket, BucketFile } from "../src/lib/types.ts";
+import { Azure, B2, FS, GCS, Memory, R2, S3 } from "../src/index.ts";
+import type {
+  Bucket,
+  BucketFile,
+  B2Bucket,
+  FSBucket,
+  S3Bucket,
+} from "../src/index.ts";
 
 const bucket: Bucket = Memory();
 const file: BucketFile = bucket.file("a.txt");
@@ -53,3 +59,41 @@ void bucket.list();
 // ── Internals ───────────────────────────────────────────────────────────────
 // @ts-expect-error The folder prefix is not public
 void Memory().PREFIX;
+
+// ── Providers ───────────────────────────────────────────────────────────────
+// Never called, since some of these need credentials.
+export async function providers() {
+  const s3: S3Bucket = S3("b");
+  const b2: B2Bucket = B2("b");
+  const fs: FSBucket = FS(".");
+  const any: Bucket[] = [s3, R2("b"), GCS("b"), Azure("b"), b2, fs, Memory()];
+  const names: ("S3" | "FS")[] = [s3.type, fs.type];
+
+  const opts = { expires: "1h" };
+  const always: string = await s3.file("a").signedUrl(opts);
+  const never: null = await b2.folder("a").file("a").uploadUrl(opts);
+  const kept: string = await (await s3.create("x")).slice(0, 1).signedUrl(opts);
+  const [listed] = await b2.list();
+  const path: string = fs.folder("a").path;
+  // @ts-expect-error GCS has no key to sign with under the metadata server
+  const maybe: string = await GCS("b").file("a").signedUrl(opts);
+  // @ts-expect-error Only the filesystem has it
+  void s3.path;
+  // @ts-expect-error The internals are not public
+  void s3.ctx;
+  return [any, names, always, never, kept, listed.path, path, maybe];
+}
+
+// Changing them would point the handle to another file.
+// @ts-expect-error read-only
+file.path = "b.txt";
+// @ts-expect-error read-only
+file.name = "b.txt";
+
+// The bytes fit wherever the web takes a body.
+new Response(await S3("b").file("a.bin").bytes());
+new Blob([await S3("b").file("a.bin").bytes()]);
+
+// The Node streams are the real ones, not only their shared interface.
+S3("b").file("a.bin").nodeReadable().destroy();
+S3("b").file("a.bin").nodeWritable().destroy();

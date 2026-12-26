@@ -21,7 +21,7 @@ const bucket = S3("bucket-name", { id, secret });
 const local = FS("./public/");
 
 // A native File, e.g. an upload from FormData
-await bucket.file("avatar.png").write(form.get("avatar"));
+await bucket.file("avatar.png").write(avatar);
 
 // A fetch() download, streamed without buffering
 const res = await fetch("https://example.com/report.pdf");
@@ -57,6 +57,8 @@ AWS_ENDPOINT_URL=
 AWS_PUBLIC_URL=
 ```
 
+Bun loads that file by itself. On Node.js, start your app with `node --env-file=.env index.js`.
+
 Finally, you can import and initialize the library:
 
 ```ts
@@ -64,8 +66,11 @@ import { S3 } from "bucket";
 
 // Read the variables automatically
 const bucket = S3("bucket-name");
+```
 
-// Or inject them manually
+Or pass them yourself:
+
+```ts
 const bucket = S3("bucket-name", {
   id: "...",
   secret: "...",
@@ -93,7 +98,7 @@ S3(); // bucket name and credentials from env vars
 
 The first argument is always the bucket name; the second is a config object with credentials. Every option falls back to an environment variable, so in most setups you can omit them entirely. See [Services](#services) for the env var names and options of each provider.
 
-The keys are read as a group: pass them all, or pass none and they all come from the environment. The other options, like `region` or `url`, fall back one by one:
+The keys are read as a group: pass them all, or pass none and they all come from the environment. The other options, like `region` or `url`, fall back one by one. The environment is read when you create the bucket, so load a `.env` file before that:
 
 ```js
 S3("my-bucket"); // everything from the environment
@@ -125,14 +130,14 @@ const local = FS("./uploads");
 const fake = Memory(); // for tests
 ```
 
-The three abbreviated names are also exported spelled out, if you prefer reading them: `FS` is `FileSystem`, `R2` is `CloudflareR2`, and `B2` is `BackBlaze`. They are the same function, so pick whichever reads better.
+The three abbreviated names are also exported spelled out, if you prefer reading them: `FS` is `FileSystem`, `R2` is `CloudflareR2`, and `B2` is `Backblaze`. They are the same function, so pick whichever reads better.
 
 The default export is the same set as one object, for code that picks a backend at runtime:
 
-```js
+```ts
 import bucket from "bucket";
 
-const engine = process.env.STORAGE ?? "FS";
+const engine = (process.env.STORAGE ?? "FS") as keyof typeof bucket;
 const files = bucket[engine]("my-bucket");
 ```
 
@@ -178,7 +183,7 @@ await bucket.list(/\.jpe?g$/);
 
 Only files are listed, not folders. That includes the empty objects ending in `/` that some services and dashboards create for a folder, which `.scan()`, `.count()` and `.remove()` skip as well.
 
-Accepts an optional `RegExp` to filter by pattern; to scope to a path prefix, use [`.folder()`](#folder), whose filters match below the folder.
+Accepts an optional `RegExp` to filter by pattern; to scope to a path prefix, use [`.folder()`](#folder), whose filters match below the folder. The `path` of each file always starts at the root of the bucket, so to find it again use `bucket.file(path)`, not the `.file()` of the folder.
 
 ```js
 const logs = await bucket.folder("logs").list(/\.log$/);
@@ -205,8 +210,9 @@ for await (const file of bucket) {
 Lazily yields the files in the bucket, fetching provider pages as they are consumed:
 
 ```js
-for await (const file of bucket.scan()) { ... }
-for await (const file of bucket.scan(/\.log$/)) { ... }
+for await (const file of bucket.scan()) {
+  console.log(file.path);
+}
 ```
 
 Unlike the bare `for await (const f of bucket)` form it accepts an optional `RegExp` filter, so you can filter while streaming. That is ideal for very large buckets or when you may stop early; `list()` is simply `scan()` collected into an array, and the bare iteration delegates to it.
@@ -269,6 +275,7 @@ When it resolves, every file it matched is gone, including any that someone else
 try {
   await bucket.folder("cache").remove(/./);
 } catch (err) {
+  if (!(err instanceof BucketError)) throw err;
   err.message; // "S3 could not remove 2 of 40 files: cache/a.txt (FORBIDDEN), ..."
   err.removed; // the files that are gone: BucketFile[]
   err.failed; // the ones that are not: { file, error }[]
@@ -310,6 +317,13 @@ It behaves like any other bucket, but every operation is confined to that folder
 const assets = bucket.folder("public");
 await assets.file("favicon.ico").write(icon); // stored at "public/favicon.ico"
 const styles = await assets.folder("css").list(); // only files under "public/css/"
+```
+
+Since `folder()` can navigate anywhere in the bucket, check any name that comes from a user before passing it. Otherwise `"../admin"` opens another folder, and an empty name opens the parent one:
+
+```js
+if (!/^[\w-]+$/.test(username)) throw new Error("Invalid username");
+const files = await bucket.folder("users").folder(username).list();
 ```
 
 File paths are always the full path from the bucket root, on every provider including the filesystem, so `assets.file("favicon.ico").path` is `"public/favicon.ico"`. A `RegExp` passed to a folder's `.list()` is matched against the path below the folder, so `assets.list(/^favicon/)` matches `public/favicon.ico`.
@@ -411,8 +425,8 @@ The file handle, returned by [`bucket.file()`](#file) and as every item of [`lis
 
 - **URLs**
   - `.publicUrl()`: the permanent public URL of the file (or `null`).
-  - `.signedUrl(opts)`: a time-limited download URL.
-  - `.uploadUrl(opts)`: a time-limited upload URL.
+  - `.signedUrl(opts?)`: a time-limited download URL.
+  - `.uploadUrl(opts?)`: a time-limited upload URL.
 
 URL availability per provider:
 
@@ -448,7 +462,7 @@ await bucket.file("photo.jpg").info();
 // }
 ```
 
-Only a missing file resolves to `null`; other failures, like permissions or network errors, still throw. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
+Only a missing file resolves to `null`; other failures, like permissions or network errors, still throw. The `type` is `null` when it is unknown, which is also how `application/octet-stream` reads, since the services store it for the files without a type. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
 
 Everything `write()` accepts round-trips through `info()` on every provider except the local filesystem, which has no metadata store and so reports `metadata: {}`, no `cacheControl` and no `disposition` whatever you wrote.
 
@@ -474,7 +488,7 @@ Shorthand for `(await file.info()) !== null`.
 
 ```js
 const photo = bucket.file("photo.jpg");
-if (await photo.exists()) { ... }
+if (await photo.exists()) console.log("It is there");
 ```
 
 #### Related methods
@@ -569,24 +583,44 @@ await bucket.file("big.csv").slice(0, 1024).copyTo("preview.csv");
 `info().size` on a slice reports the **clamped slice length** (the bytes this view yields), while every other field (`type`, `modified`, `version`, `metadata`) still describes the underlying file:
 
 ```js
-(await bucket.file("data.txt").slice(0, 4).info()).size; // 4
+const info = await bucket.file("data.txt").slice(0, 4).info();
+info?.size; // 4
 ```
 
-This makes range serving a one-liner, e.g. answering an HTTP `Range` request:
+Use it to answer HTTP `Range` requests, which browsers send to seek in a video or resume a download:
 
 ```js
-const [start, end] = parseRange(req.headers.get("range")); // inclusive
-const info = await file.info();
-if (!info) return new Response("Not Found", { status: 404 });
-const { size, type } = info;
-return new Response(file.slice(start, end + 1).stream(), {
-  status: 206,
-  headers: {
-    "Content-Type": type,
-    "Content-Range": `bytes ${start}-${end}/${size}`,
-    "Content-Length": String(end - start + 1),
+export default {
+  async fetch(req) {
+    const file = bucket.file("video.mp4");
+    const info = await file.info();
+    if (!info) return new Response("Not found", { status: 404 });
+    const headers = {
+      "accept-ranges": "bytes",
+      "content-type": info.type ?? "application/octet-stream",
+    };
+
+    // "bytes=0-1023", or "bytes=1024-" for the rest of the file
+    const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") ?? "");
+    if (!range) return new Response(file.stream(), { headers });
+
+    const start = Number(range[1]);
+    const end = Math.min(Number(range[2] || Infinity), info.size - 1); // inclusive
+    if (start > end)
+      return new Response(null, {
+        status: 416,
+        headers: { "content-range": `bytes */${info.size}` },
+      });
+    return new Response(file.slice(start, end + 1).stream(), {
+      status: 206,
+      headers: {
+        ...headers,
+        "content-range": `bytes ${start}-${end}/${info.size}`,
+        "content-length": String(end - start + 1),
+      },
+    });
   },
-});
+};
 ```
 
 ### file.write(body, options?)
@@ -604,6 +638,8 @@ await file.write(bucket.file("original.txt")); // another BucketFile (copies it)
 
 Streams can contain bytes or strings, which are stored as UTF-8. Anything else, whether in a stream or as the content itself, throws a `BucketError` with code `"INVALID_CONTENT"`. Call `JSON.stringify()` on objects first.
 
+A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file.
+
 Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent):
 
 | Option         | Type                     | Description                                                                |
@@ -611,7 +647,8 @@ Intermediate directories are created automatically. **Content-type** is inferred
 | `type`         | `string`                 | MIME type or extension (overrides auto-detection)                          |
 | `cacheControl` | `string`                 | `Cache-Control` header value, e.g. `"public, max-age=31536000"`            |
 | `disposition`  | `string`                 | `Content-Disposition` header value, e.g. `"attachment; filename=file.pdf"` |
-| `metadata`     | `Record<string, string>` | Provider-specific key/value metadata                                       |
+| `metadata`     | `Record<string, string>` | Your own keys and values, only as text                                     |
+| `signal`       | `AbortSignal`            | [Cancels the write](#can-i-cancel-an-operation)                            |
 
 ```js
 await bucket.file("image.jpg").write(data, {
@@ -622,7 +659,7 @@ await bucket.file("image.jpg").write(data, {
 });
 ```
 
-> **Note:** The filesystem has no metadata store, so it ignores every option here except the content itself. Use the [Memory provider](#memory) when developing against metadata: it is the one provider that ignores nothing.
+> **Note:** The filesystem has no metadata store, so it ignores every option here except `signal`. Use the [Memory provider](#memory) when developing against metadata: it is the one provider that ignores nothing.
 
 Size is not something you have to think about: anything past ~8 MiB is chunked internally, in bounded memory. See [Large file uploads](#large-file-uploads).
 
@@ -649,7 +686,11 @@ await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 
 The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
 
-Within the same bucket, S3, R2, GCS and Azure copy the file on their side, without downloading it.
+Within the same bucket, S3, R2, GCS and Azure copy the file on their side, without downloading it. S3 only does this for files up to 5 GB, which also applies to `moveTo()` and `rename()`. For a larger one, write the file into the new one, which downloads and uploads it in chunks:
+
+```js
+await bucket.file("copy.mp4").write(bucket.file("huge.mp4"));
+```
 
 The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, [write the file](#filewritebody-options) into the new one instead:
 
@@ -851,18 +892,21 @@ const src =
 
 #### Related methods
 
-- [`.signedUrl(opts)`](#filesignedurlopts): a time-limited URL for private files.
+- [`.signedUrl(opts?)`](#filesignedurlopts): a time-limited URL for private files.
 
 ### file.signedUrl(opts)
 
 Creates a time-limited signed URL to download the file:
 
 ```js
-await file.signedUrl({ expires: 3600 }); // seconds
-await file.signedUrl({ expires: "15min" }); // or a duration string
+await file.signedUrl(); // lasts 1 hour
+await file.signedUrl({ expires: "15min" }); // a duration
+await file.signedUrl({ expires: 900 }); // or seconds
 ```
 
-An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2 and GCS, which is the most they allow.
+An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2, GCS and Backblaze, which is the most they allow.
+
+On S3, a URL signed with temporary credentials stops working when they expire, which can be well before `expires`. That is the case for the roles of Lambda, ECS and EC2, so use the keys of an IAM user for the URLs that have to last.
 
 The URL is cryptographically signed with your credentials and grants anyone holding it read access until it expires, so a private object can be shared without opening the bucket. Returns `null` when the credentials cannot sign: on GCS without a [service-account private key](#google-cloud-storage), on Azure when authenticating with managed identity instead of an account key, and always on the filesystem and in-memory providers, which have nothing to sign for. On Backblaze the URL can also open [files with a longer version of the same name](#backblaze-b2).
 
@@ -873,7 +917,7 @@ await sendEmail({ to: user.email, link: url });
 
 #### Related methods
 
-- [`.uploadUrl(opts)`](#fileuploadurlopts): the same for uploads.
+- [`.uploadUrl(opts?)`](#fileuploadurlopts): the same for uploads.
 - [`.publicUrl()`](#filepublicurl): the permanent address of public files.
 
 ### file.uploadUrl(opts)
@@ -881,8 +925,9 @@ await sendEmail({ to: user.email, link: url });
 Creates a time-limited signed URL that accepts a `PUT` upload to this path:
 
 ```js
-await file.uploadUrl({ expires: 300 }); // seconds
-await file.uploadUrl({ expires: "5min" }); // or a duration string
+await file.uploadUrl(); // lasts 1 hour
+await file.uploadUrl({ expires: "5min" }); // a duration
+await file.uploadUrl({ expires: 300 }); // or seconds
 ```
 
 It lets a browser upload directly to the bucket without ever seeing your credentials. Same `expires` and `null` rules as `signedUrl()`, plus `null` on Backblaze, whose API has no standalone upload URLs (use `.write()` instead).
@@ -909,7 +954,7 @@ await fetch(url, {
 
 #### Related methods
 
-- [`.signedUrl(opts)`](#filesignedurlopts): the same for downloads.
+- [`.signedUrl(opts?)`](#filesignedurlopts): the same for downloads.
 - [`.write(body)`](#filewritebody-options): upload through your server instead.
 
 ## Services
@@ -934,7 +979,13 @@ It takes one option, `publicUrl` (or `FS_PUBLIC_URL`): the origin whatever serve
 FS("./public", { publicUrl: "http://localhost:3000/static" });
 ```
 
-Paths are bucket-relative, exactly like the remote providers: a leading `/` means the bucket root (the folder above), never the filesystem root, and `file.path` is the path within the bucket. The real location on disk is `join(root, file.path)`. Nothing ever resolves outside the root folder; escapes throw a `BucketError` with code `"INVALID_PATH"`. The check is lexical: a symlink inside the folder that points outside is not caught.
+Paths are bucket-relative, exactly like the remote providers: a leading `/` means the bucket root (the folder above), never the filesystem root, and `file.path` is the path within the bucket. The real location on disk is `join(root, file.path)`. Nothing ever resolves outside the root folder; escapes throw a `BucketError` with code `"INVALID_PATH"`.
+
+Symlinks inside the folder are followed when you read them by name, even to outside of it, so do not let users create them there. Writing to a linked file replaces the link, not the file it points to.
+
+Upper and lower case follow the rules of the disk. On macOS and Windows `a.txt` and `A.txt` are usually the same file, while on Linux and on the remote providers they are two.
+
+`list()` skips linked files. It also skips linked folders on Node.js, but Bun lists the files inside them, so there `bucket.remove()` can delete them too.
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
@@ -961,7 +1012,8 @@ const file = await bucket.file("report.txt").write("a,b", {
   metadata: { owner: "ana" },
 });
 
-(await file.info()).type; // "text/csv", not "text/plain"
+const info = await file.info();
+info?.type; // "text/csv", not "text/plain"
 ```
 
 Everything else matches the remote providers exactly: folders and path resolution, the error codes, `AbortSignal` support, both stream flavours, and `publicUrl` (which returns `null` unless you set the option, since nothing serves these bytes). `signedUrl()` and `uploadUrl()` are always `null`: there is no endpoint to sign for. Nothing is versioned, so `remove()` deletes.
@@ -973,7 +1025,7 @@ Everything else matches the remote providers exactly: folders and path resolutio
 ### Backblaze B2
 
 ```js
-import { B2 } from "bucket"; // also exported as BackBlaze
+import { B2 } from "bucket"; // also exported as Backblaze
 
 const bucket = B2("my-bucket-name", {
   id: "...", // Application Key ID
@@ -1030,7 +1082,7 @@ Environment variable fallbacks:
 | `url`          | `AWS_ENDPOINT_URL`      |
 | `publicUrl`    | `AWS_PUBLIC_URL`        |
 
-`sessionToken` is the third part of a temporary STS credential. If you pass temporary keys by hand, pass it with them, since `AWS_SESSION_TOKEN` is only read together with the other two variables. You rarely need to: leave all three unset and the credentials are resolved for you, from the environment variables on Lambda, from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2.
+`sessionToken` is the third part of a temporary STS credential. If you pass temporary keys by hand, pass it with them, since `AWS_SESSION_TOKEN` is only read together with the other two variables. You rarely need to: leave all three unset and the credentials are resolved for you, from the environment variables on Lambda, from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2. The roles that EKS gives to each pod are not supported, so pass the keys there.
 
 The `url` option is the endpoint **without** the bucket, which lets you point at any S3-compatible service:
 
@@ -1071,7 +1123,7 @@ const bucket = R2("my-bucket", {
 });
 ```
 
-The endpoint is derived from `account`: `https://<account>.r2.cloudflarestorage.com/my-bucket`. Pass `url` instead for a custom endpoint or an emulator, without the bucket name, which gets appended. Giving both is fine if they agree; if they disagree, or if neither is set, the constructor throws a `BucketError` with code `"INVALID_CONFIG"`.
+The endpoint is derived from `account`: `https://<account>.r2.cloudflarestorage.com/my-bucket`. Pass `url` instead for a custom endpoint or an emulator, without the bucket name, which gets appended. For a bucket with a jurisdiction the `url` is `https://<account>.eu.r2.cloudflarestorage.com`. Giving both is fine if they agree; if they disagree, or if neither is set, the constructor throws a `BucketError` with code `"INVALID_CONFIG"`.
 
 R2's storage endpoint is never publicly readable, so `file.publicUrl()` returns `null` unless you set `publicUrl` to the bucket's public domain (the `r2.dev` subdomain or a custom domain configured in Cloudflare):
 
@@ -1142,17 +1194,28 @@ const bucket = Azure("my-container", {
 });
 ```
 
-You can also pass a full connection string, or omit the key to use Managed Identity on Azure-hosted infrastructure (virtual machines, AKS, App Service, Functions and Container Apps):
+You can also pass a full connection string, or omit the key to use Managed Identity on Azure-hosted infrastructure (virtual machines, App Service, Functions and Container Apps). On Kubernetes (AKS) that is the identity of the node, since Workload Identity is not supported.
 
 ```js
-// Connection string (its BlobEndpoint is honoured automatically)
+// Connection string, including the ones for the China and US Government clouds
 const bucket = Azure("my-container", {
   connectionString:
     "DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;",
 });
+```
 
+```js
 // Managed Identity, no key needed
 const bucket = Azure("my-container", { account: "my-account" });
+```
+
+That is the system-assigned identity. For a user-assigned one, add its client id:
+
+```js
+const bucket = Azure("my-container", {
+  account: "my-account",
+  clientId: "00000000-0000-0000-0000-000000000000",
+});
 ```
 
 | Option             | Env var                   |
@@ -1160,6 +1223,7 @@ const bucket = Azure("my-container", { account: "my-account" });
 | container name     | `AZURE_CONTAINER`         |
 | `account`          | `AZURE_ACCOUNT`           |
 | `key`              | `AZURE_KEY`               |
+| `clientId`         | `AZURE_CLIENT_ID`         |
 | `url`              | `AZURE_URL`               |
 | `connectionString` | `AZURE_CONNECTION_STRING` |
 | `publicUrl`        | `AZURE_PUBLIC_URL`        |
@@ -1199,22 +1263,24 @@ export default {
 Hardcoding the type only works when you already know it. [`info()`](#fileinfo) returns the real one along with the size, and doubles as the existence check:
 
 ```js
-async fetch(req) {
-  const file = bucket.file(new URL(req.url).pathname.slice(1));
-  const info = await file.info();
-  if (!info) return new Response("Not found", { status: 404 });
+export default {
+  async fetch(req) {
+    const file = bucket.file(new URL(req.url).pathname.slice(1));
+    const info = await file.info();
+    if (!info) return new Response("Not found", { status: 404 });
 
-  return new Response(file.stream(), {
-    headers: {
-      "content-type": info.type ?? "application/octet-stream",
-      "content-length": String(info.size),
-      "last-modified": info.modified.toUTCString(),
-    },
-  });
-}
+    return new Response(file.stream(), {
+      headers: {
+        "content-type": info.type ?? "application/octet-stream",
+        "content-length": String(info.size),
+        "last-modified": info.modified.toUTCString(),
+      },
+    });
+  },
+};
 ```
 
-That costs one extra round trip to the provider, so skip it when the type is known and a missing file can simply throw. To answer `Range` requests (video scrubbing, resumable downloads) serve [`file.slice()`](#fileslice) with a `206` instead.
+That costs one extra round trip to the provider, so skip it when the type is known and a missing file can simply throw. To answer `Range` requests (video scrubbing, resumable downloads) see [`file.slice()`](#fileslice).
 
 Proxying spends your server's bandwidth on every byte. When the client can talk to the provider directly, redirect to a [`signedUrl()`](#filesignedurlopts) and let it do the transfer:
 
@@ -1262,31 +1328,45 @@ Since the length is not known up front the request is sent chunked, with no `Con
 const res = await fetch("https://example.com/image.png");
 if (!res.ok) throw new Error(`Download failed: ${res.status}`);
 await bucket.file("image.png").write(res);
+```
 
-// Straight from an inbound upload in a server handler
-async fetch(req) {
-  await bucket.file("upload.bin").write(req.body); // req.body is a ReadableStream
-  return new Response("ok");
-}
+The body of a request in your server works the same way, since it is also a stream:
+
+```js
+export default {
+  async fetch(req) {
+    if (!req.body) return new Response("Empty", { status: 400 });
+    await bucket.file("upload.bin").write(req.body);
+    return new Response("ok");
+  },
+};
 ```
 
 ### Accept an upload
 
-An upload's file name is chosen by whoever is uploading, so it should never become a path. [`create()`](#create) writes the body under a generated name and hands back the file to store a reference to. What you pass it depends on what the framework parsed for you:
+Whoever uploads a file chooses its name and its type, so trust neither. An HTML page called `x.html` can say that it is an `image/png`, and would run its scripts in your domain if you serve it as HTML.
 
-- a `File` or `Blob`: pass it straight through, the extension comes along with it.
-- a stream: pass it with `{ type }`, since a stream carries no name.
-
-Frameworks built on web standards (Hono, Next.js, Elysia, Bun, Deno, SvelteKit) give you a `File` from `FormData`:
+Check the type against your own list and pass it to [`create()`](#create). It writes the file under a random name, with the extension and the type that you allowed, whatever the original name says. Frameworks built on web standards (Hono, Next.js, Elysia, Bun, Deno, SvelteKit) give you a `File` from `FormData`:
 
 ```js
+const IMAGES = ["image/png", "image/jpeg", "image/webp"];
+
 // Bun.serve, Hono, Next.js route handlers, Elysia, ...
-async fetch(req) {
-  const form = await req.formData();
-  const file = await bucket.folder("avatars").create(form.get("avatar"));
-  return Response.json({ path: file.path }); // "avatars/V1StGXR8Z5jdHi6BmyT2a.png"
-}
+export default {
+  async fetch(req) {
+    const form = await req.formData();
+    const avatar = form.get("avatar");
+    if (!(avatar instanceof File) || !IMAGES.includes(avatar.type))
+      return new Response("Not an image", { status: 400 });
+
+    const { type } = avatar;
+    const file = await bucket.folder("avatars").create(avatar, { type });
+    return Response.json({ path: file.path }); // "avatars/V1StGXR8Z5jdHi6BmyT2a.png"
+  },
+};
 ```
+
+Leave SVG out of the list, since it can contain scripts too. The content can still be something else, but browsers will not run it as a page.
 
 ### Fastify uploads
 
@@ -1311,7 +1391,7 @@ app.post("/upload", async (req) => {
 });
 ```
 
-`part.mimetype` comes from the client's own headers, so validate it against an allowlist if you will serve the file back.
+`part.mimetype` comes from the client, so check it against your own list first, as in [Accept an upload](#accept-an-upload).
 
 ### Express and Multer
 
@@ -1320,6 +1400,10 @@ Multer takes a storage engine, which is where the upload goes. This one streams 
 ```js
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import express from "express";
+import multer from "multer";
+
+const app = express();
 
 function bucketStorage(bucket) {
   return {
@@ -1572,6 +1656,25 @@ declare namespace Bun {
 }
 ```
 
+### File types
+
+`mimes` is the table of extensions and types that [`write()`](#filewritebody-options) uses. You can also use it in your own code:
+
+```js
+import { mimes } from "bucket";
+
+mimes.png; // "image/png"
+mimes.xyz; // undefined
+```
+
+The extensions are in lowercase and without the dot. If yours is missing, add it when your app starts, and every bucket will use it:
+
+```js
+mimes.glb = "model/gltf-binary";
+
+await bucket.file("chair.glb").write(model); // stored as model/gltf-binary
+```
+
 ### Zip files
 
 ```js
@@ -1589,16 +1692,25 @@ await pipeline(
 
 ### Does this library ship TypeScript types?
 
-Yes. The library is written in TypeScript and ships types for all methods. No `@types/` package needed.
+Yes, for all methods. `Bucket` and `BucketFile` fit any provider, so use them for code that should work with all of them:
 
 ```ts
 import { S3 } from "bucket";
-import type { Bucket, BucketFile, FileInfo } from "bucket";
+import type { Bucket, FileInfo } from "bucket";
 
-const bucket: Bucket = S3("my-bucket");
-const file: BucketFile = bucket.file("photo.jpg");
-const info: FileInfo | null = await file.info();
+export const photos = S3("my-bucket");
+
+async function describe(
+  bucket: Bucket,
+  path: string,
+): Promise<FileInfo | null> {
+  return bucket.file(path).info();
+}
+
+await describe(photos, "photo.jpg");
 ```
+
+Each provider also has its own type: `S3Bucket`, `R2Bucket`, `GCSBucket`, `AzureBucket`, `B2Bucket`, `FSBucket` and `MemoryBucket`. They know which URLs can be `null`. For example, `signedUrl()` always gives a `string` in an `S3Bucket`.
 
 ### Which runtimes are supported?
 
@@ -1612,7 +1724,7 @@ Everything else is Web standards: request signing uses **WebCrypto** (`crypto.su
 
 ### What happens on a network or auth error?
 
-Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-readable `message` it carries structured fields you can branch on:
+Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the file and the reason that the provider gave, like `S3 GET error: 403 for "data.txt": AccessDenied, Access Denied`. It also carries structured fields you can branch on:
 
 - `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
@@ -1620,7 +1732,9 @@ Methods throw a `BucketError` (a subclass of `Error`). Alongside the human-reada
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Failed connections and `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, and starting or finishing a large upload on S3, R2 and Backblaze.
+Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, starting a large upload on S3, R2 and Backblaze, and finishing one on Backblaze.
+
+Finishing a large upload on S3 and R2 is tried up to 5 times, since failing there would discard everything already sent.
 
 Uploads and removals on Backblaze are the exception: they are safe to repeat, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. Logging in to get a token, and a connection that fails while you are reading a file, are not retried.
 
@@ -1681,6 +1795,7 @@ The error suits both idioms. It is a `BucketError` with `code: "ABORTED"`, and i
 try {
   await bucket.file("big.csv").text({ signal: AbortSignal.timeout(5000) });
 } catch (err) {
+  if (!(err instanceof BucketError)) throw err;
   err.code; // "ABORTED", the same across every provider
   err.name; // "TimeoutError" here, "AbortError" for controller.abort()
   err.cause; // the signal's own reason
@@ -1700,7 +1815,9 @@ The two are not directly compatible. Which one you need depends on what you're c
 // Web streams: pipe directly into a fetch response body
 const stream = bucket.file("video.mp4").stream();
 return new Response(stream);
+```
 
+```js
 // Node streams: pipe through sharp (which uses Node streams)
 import { pipeline } from "node:stream/promises";
 import sharp from "sharp";

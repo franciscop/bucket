@@ -674,6 +674,18 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       });
     });
 
+    it("reads an unknown type as null", async () => {
+      for (const [ext, options] of [
+        ["zzz", {}],
+        ["bin", {}],
+        ["zzz", { type: "application/octet-stream" }],
+      ] as const) {
+        const file = await bucket.file(testFile(ext)).write("x", options);
+        expect((await file.info())!.type).toBeNull();
+        await file.remove();
+      }
+    });
+
     // ── Large / chunked uploads ───────────────────────────────────────────────
 
     describe("large uploads (chunked)", () => {
@@ -685,7 +697,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const chunk = 256 * 1024;
         const data = Buffer.alloc(size);
         for (let i = 0; i < size; i += 4) data.writeUInt32LE(i, i);
-        const name = testFile("bin");
+        const name = testFile("zip");
 
         let offset = 0;
         const source = new ReadableStream<Uint8Array>({
@@ -703,7 +715,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         // a different request than the single-shot PUT, so assert them here.
         const info = await bucket.file(name).info();
         expect(info!.size).toBe(size);
-        expect(info!.type).toBe("application/octet-stream");
+        expect(info!.type).toBe("application/zip");
         if (bucket.type !== "FS") {
           expect(info!.metadata.check).toBe("chunked");
         }

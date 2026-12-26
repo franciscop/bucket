@@ -71,18 +71,19 @@ describe("Http.send", () => {
 describe("Http retries", () => {
   restoreFetch();
 
-  it("retries a 503 and succeeds", async () => {
-    let calls = 0;
-    mockFetch(() => {
-      calls++;
-      return Promise.resolve(
-        calls < 3 ? makeResponse("busy", 503) : makeResponse("ok"),
-      );
+  for (const status of [408, 503])
+    it(`retries a ${status} and succeeds`, async () => {
+      let calls = 0;
+      mockFetch(() => {
+        calls++;
+        return Promise.resolve(
+          calls < 3 ? makeResponse("busy", status) : makeResponse("ok"),
+        );
+      });
+      const res = await http().send("GET", "https://example.com/a");
+      expect(await res.text()).toBe("ok");
+      expect(calls).toBe(3);
     });
-    const res = await http().send("GET", "https://example.com/a");
-    expect(await res.text()).toBe("ok");
-    expect(calls).toBe(3);
-  });
 
   it("gives up after the configured attempts, surfacing the last status", async () => {
     let calls = 0;
@@ -146,14 +147,14 @@ describe("Http retries", () => {
 });
 
 describe("checkStatus", () => {
-  it("passes 2xx and the allowed statuses through", () => {
+  it("passes 2xx and the allowed statuses through", async () => {
     const ok = makeResponse("a", 204);
-    expect(checkStatus(ok, "TEST", "GET")).toBe(ok);
+    expect(await checkStatus(ok, "TEST", "GET")).toBe(ok);
     const gone = makeResponse(null, 404);
-    expect(checkStatus(gone, "TEST", "DELETE", 404)).toBe(gone);
+    expect(await checkStatus(gone, "TEST", "DELETE", [404])).toBe(gone);
   });
 
-  it("maps the status onto a code", () => {
+  it("maps the status onto a code", async () => {
     for (const [status, code] of [
       [404, "NOT_FOUND"],
       [401, "UNAUTHORIZED"],
@@ -161,7 +162,7 @@ describe("checkStatus", () => {
       [409, "CONFLICT"],
     ] as const) {
       try {
-        checkStatus(makeResponse(null, status), "TEST", "GET");
+        await checkStatus(makeResponse(null, status), "TEST", "GET");
         throw new Error("should have thrown");
       } catch (err) {
         expect(`${status}: ${(err as BucketError).code}`).toBe(

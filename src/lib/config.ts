@@ -1,6 +1,7 @@
 // Shared by every provider factory while it resolves its options and env
 // into a config.
 import BucketError from "./BucketError.ts";
+import { env } from "./env.ts";
 
 export const invalidConfig = (message: string): never => {
   throw new BucketError(message, { code: "INVALID_CONFIG" });
@@ -41,14 +42,20 @@ export interface Keys {
   sessionToken?: string;
 }
 
-/** Keys only work together, so they all come from the options or all from env.
- * Without any it throws, unless they are `optional`. */
+/** Keys only work together, so they all come from the options or all from env,
+ * where `vars` are their names. Without any it throws, unless `optional`. */
 export const resolveKeys = (
   name: string,
   own: Keys,
-  fromEnv: Keys,
+  vars: Keys & { id: string; secret: string },
   optional = false,
 ) => {
+  const fromEnv: Keys = {
+    id: env[vars.id],
+    secret: env[vars.secret],
+    sessionToken: vars.sessionToken && env[vars.sessionToken],
+  };
+  const names = `${vars.id} and ${vars.secret}`;
   const passed = [own.id, own.secret, own.sessionToken].some(
     (key) => key !== undefined,
   );
@@ -56,15 +63,15 @@ export const resolveKeys = (
   if (passed && !(id && secret))
     invalidConfig(
       `${name} needs both "id" and "secret" when passing any of its keys. ` +
-        "Pass none of them to read them all from the environment.",
+        `Pass none of them to read ${names} from the environment.`,
     );
   if (!passed && !!id !== !!secret)
     invalidConfig(
-      `${name} has only one of its id and secret in the environment`,
+      `${name} needs both ${names} in the environment, and only one is set`,
     );
   if (!id && !optional)
     invalidConfig(
-      `${name} needs an "id" and "secret", as options or in the environment`,
+      `${name} needs an "id" and "secret" as options, or ${names} in the environment`,
     );
   // They are sent as headers, and often read from files with a line break.
   for (const [key, value] of Object.entries({ id, secret, sessionToken }))

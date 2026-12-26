@@ -38,6 +38,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
       ? entry.data.subarray(this.range.start, this.range.end)
       : entry.data;
     return new Response(new Uint8Array(data), {
+      status: this.range ? 206 : 200,
       headers: entry.type ? { "content-type": entry.type } : {},
     });
   }
@@ -48,7 +49,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
     return {
       size: entry.data.length,
       type: entry.type,
-      modified: entry.modified,
+      modified: new Date(entry.modified),
       // Nothing is versioned here: remove() deletes.
       version: null,
       metadata: { ...entry.metadata },

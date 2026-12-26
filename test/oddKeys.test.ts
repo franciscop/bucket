@@ -99,7 +99,7 @@ for (const [name, make] of Object.entries(buckets)) {
 
 describe("provider names", () => {
   it("are the ones that the library exports", () => {
-    const made = [
+    const made: lib.Bucket[] = [
       ...Object.values(buckets).map((make) => make()),
       lib.R2("b", { ...keys, account: "a", url: "" }),
       lib.FS("./test/scratch/names"),

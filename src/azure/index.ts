@@ -5,7 +5,7 @@ import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
-import type { BucketInfo } from "../lib/types.ts";
+import type { AzureBucket, BucketInfo } from "../lib/types.ts";
 import { AzureFile, type AzureContext } from "./File.ts";
 import { env } from "../lib/env.ts";
 import { fetchIdentityToken } from "./auth.ts";
@@ -15,11 +15,9 @@ import {
   type AzureResolved,
 } from "./config.ts";
 
-const { AZURE_CONTAINER: ENV_CONTAINER } = env;
-
 function azureContext(config: AzureResolved): AzureContext {
-  const { account, container, key, publicUrl } = config;
-  const token = new TokenCache(fetchIdentityToken);
+  const { account, container, key, clientId, publicUrl } = config;
+  const token = new TokenCache(() => fetchIdentityToken(clientId));
   // Default to the public cloud host; an explicit url (emulator, custom
   // or sovereign cloud) overrides it and already includes the account path.
   const host = config.url || `https://${account}.blob.core.windows.net`;
@@ -70,7 +68,7 @@ function azureContext(config: AzureResolved): AzureContext {
   };
 }
 
-class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
+class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
   readonly type = "Azure";
 
   protected make(key: string): AzureFile {
@@ -114,11 +112,13 @@ class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
  * @param config.account - Storage account name (falls back to `AZURE_ACCOUNT`)
  * @param config.key - Base64-encoded storage account key (falls back to `AZURE_KEY`).
  *   Omit to use Managed Identity (Azure VMs, App Service, Container Apps, etc.)
+ * @param config.clientId - Client id of a user-assigned Managed Identity (falls
+ *   back to `AZURE_CLIENT_ID`)
  * @param config.url - Override the blob host (falls back to `AZURE_URL`). Use for
  *   the Azurite emulator or sovereign clouds, e.g.
  *   `http://127.0.0.1:10000/devstoreaccount1`.
  * @param config.connectionString - Full Azure connection string (falls back to
- *   `AZURE_CONNECTION_STRING`). Its account, key, and BlobEndpoint are used.
+ *   `AZURE_CONNECTION_STRING`). Its account, key, and BlobEndpoint or EndpointSuffix are used.
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AZURE_PUBLIC_URL`)
  *
  * `account`, `key` and `connectionString` come all from the config or all from
@@ -128,10 +128,10 @@ class AzureBucket extends BaseBucket<AzureContext, AzureFile> {
  * const bucket = Azure("mycontainer", { account: "myaccount", key: "base64key==" });
  */
 export default function Azure(
-  container: string = ENV_CONTAINER || "",
+  container: string = env.AZURE_CONTAINER || "",
   config: AzureConfig = {},
 ): AzureBucket {
   const resolved = resolveConfig(container, config);
   const ctx = azureContext(resolved);
-  return new AzureBucket(ctx);
+  return new AzureInstance(ctx);
 }

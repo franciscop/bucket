@@ -13,11 +13,12 @@ export { FS, S3, R2, GCS, Azure, B2, Memory };
 // Spelled-out aliases for the three whose short name is an abbreviation. The
 // docs use the short names throughout; these exist so the full name works if
 // you prefer reading it.
-export { FS as FileSystem, R2 as CloudflareR2, B2 as BackBlaze };
+export { FS as FileSystem, R2 as CloudflareR2, B2 as Backblaze };
 
 export { default as BucketError } from "./lib/BucketError.ts";
 
-/** Extension to MIME type, the table `write()` detects content types with. */
+/** The MIME type of each extension, like `mimes.png`. `write()` uses it to
+ * detect the type of a file, including the ones that you add. */
 export { default as mimes } from "./lib/mimes.ts";
 
 // The same providers as one object, for code that picks a backend at runtime.
@@ -26,10 +27,18 @@ export default { FS, S3, R2, GCS, Azure, B2, Memory };
 export type { BucketErrorCode } from "./lib/BucketError.ts";
 export type {
   Bucket,
+  S3Bucket,
+  R2Bucket,
+  GCSBucket,
+  AzureBucket,
+  B2Bucket,
+  FSBucket,
+  MemoryBucket,
   BucketFile,
   FileInfo,
   BucketInfo,
   ReadOptions,
   WriteContent,
   WriteOptions,
+  UrlOptions,
 } from "./lib/types.ts";

@@ -5,19 +5,10 @@ import {
   resolveKeys,
 } from "../lib/config.ts";
 import { S3LikeBucket, s3Context } from "./Bucket.ts";
+import type { S3Bucket } from "../lib/types.ts";
 import type { S3LikeConfig } from "./File.ts";
 import { fetchInstanceCredentials } from "./auth.ts";
 import { env } from "../lib/env.ts";
-
-const {
-  AWS_BUCKET: ENV_BUCKET,
-  AWS_ACCESS_KEY_ID: ENV_ID,
-  AWS_SECRET_ACCESS_KEY: ENV_KEY,
-  AWS_SESSION_TOKEN: ENV_SESSION_TOKEN,
-  AWS_REGION: ENV_REGION,
-  AWS_ENDPOINT_URL: ENV_ENDPOINT,
-  AWS_PUBLIC_URL: ENV_PUBLIC_URL,
-} = env;
 
 export interface S3Config {
   id?: string;
@@ -53,34 +44,38 @@ export interface S3Config {
  * await bucket.file("hello.txt").write("hello");
  */
 export default function S3(
-  bucket: string = ENV_BUCKET || "",
+  bucket: string = env.AWS_BUCKET || "",
   {
     id,
     secret,
     sessionToken,
-    region = ENV_REGION || "us-east-1",
+    region = env.AWS_REGION || "us-east-1",
     url,
-    publicUrl = ENV_PUBLIC_URL || "",
+    publicUrl = env.AWS_PUBLIC_URL || "",
   }: S3Config = {},
-): S3LikeBucket {
+): S3Bucket {
   assertName("S3 bucket name", bucket, "pass it first or set AWS_BUCKET");
   assertName("S3 region", region);
   const keys = resolveKeys(
     "S3",
     { id, secret, sessionToken },
-    { id: ENV_ID, secret: ENV_KEY, sessionToken: ENV_SESSION_TOKEN },
+    {
+      id: "AWS_ACCESS_KEY_ID",
+      secret: "AWS_SECRET_ACCESS_KEY",
+      sessionToken: "AWS_SESSION_TOKEN",
+    },
     true,
   );
   const config: S3LikeConfig = {
     type: "S3",
     name: bucket,
     region,
-    endpoint: origin("S3 url", url ?? ENV_ENDPOINT),
+    endpoint: origin("S3 url", url ?? env.AWS_ENDPOINT_URL),
     publicUrl: publicOrigin("S3 publicUrl", publicUrl),
     auth: keys.id && keys.secret ? { ...keys, region } : null,
     resolveAuth: fetchInstanceCredentials,
     canonicalPublic: true,
   };
   const ctx = s3Context(config);
-  return new S3LikeBucket(ctx);
+  return new S3LikeBucket<"S3">(ctx);
 }

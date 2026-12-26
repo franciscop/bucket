@@ -1,24 +1,34 @@
+import { throwIfAborted } from "./abort.ts";
+
 // A stream over a body that `work` opens on the first read. It pulls one chunk
-// per consumer read, so a slow reader never makes it buffer the body. `fail`
-// translates an error found while reading.
+// per consumer read, so a slow reader never makes it buffer the body. Its signal
+// aborts when cancelled before it opens. `fail` translates a reading error.
 export default function promiseToReadable(
-  work: () => Promise<ReadableStream>,
+  work: (signal: AbortSignal) => Promise<ReadableStream>,
   fail = (err: unknown): never => {
     throw err;
   },
+  signal?: AbortSignal,
 ): ReadableStream {
+  const canceller = new AbortController();
   let reader: Promise<ReadableStreamDefaultReader> | undefined;
+  let opened = false;
   return new ReadableStream(
     {
       async pull(controller) {
-        reader ??= work().then((body) => body.getReader());
+        // A body that is already in memory does not know of the signal.
+        throwIfAborted(signal);
+        reader ??= work(canceller.signal).then((body) => body.getReader());
         const body = await reader;
+        opened = true;
         const { done, value } = await body.read().catch(fail);
         if (done) controller.close();
         else controller.enqueue(value);
       },
       async cancel(reason) {
-        await (await reader)?.cancel(reason);
+        if (opened) return (await reader)?.cancel(reason);
+        canceller.abort();
+        await (await reader?.catch(() => null))?.cancel(reason);
       },
     },
     // The default of 1 pulls on creation, before anyone reads.

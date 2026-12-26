@@ -7,7 +7,7 @@ import S3 from "./s3/index.ts";
 import CloudflareR2 from "./r2/index.ts";
 import GCS from "./gcs/index.ts";
 import Azure from "./azure/index.ts";
-import BackBlaze from "./b2/index.ts";
+import Backblaze from "./b2/index.ts";
 
 describe("default export namespace", () => {
   it("exposes every provider under its service name", () => {
@@ -16,7 +16,7 @@ describe("default export namespace", () => {
     expect(bucket.R2).toBe(CloudflareR2);
     expect(bucket.GCS).toBe(GCS);
     expect(bucket.Azure).toBe(Azure);
-    expect(bucket.B2).toBe(BackBlaze);
+    expect(bucket.B2).toBe(Backblaze);
   });
 
   it("has exactly the seven services", () => {

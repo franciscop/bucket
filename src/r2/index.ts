@@ -6,19 +6,9 @@ import {
   resolveKeys,
 } from "../lib/config.ts";
 import { S3LikeBucket, s3Context } from "../s3/Bucket.ts";
+import type { R2Bucket } from "../lib/types.ts";
 import type { S3LikeConfig } from "../s3/File.ts";
 import { env } from "../lib/env.ts";
-
-const {
-  R2_BUCKET: ENV_BUCKET,
-  R2_URL: ENV_URL,
-  R2_ACCOUNT_ID: ENV_ACCOUNT,
-  R2_ACCESS_KEY_ID: ENV_ID,
-  R2_SECRET_ACCESS_KEY: ENV_KEY,
-  R2_SESSION_TOKEN: ENV_SESSION_TOKEN,
-  R2_REGION: ENV_REGION,
-  R2_PUBLIC_URL: ENV_PUBLIC_URL,
-} = env;
 
 export interface R2Config {
   id?: string;
@@ -66,22 +56,26 @@ const endpointFor = (account: string) =>
  * await bucket.file("hello.txt").write("hello");
  */
 export default function CloudflareR2(
-  name: string = ENV_BUCKET || "",
+  name: string = env.R2_BUCKET || "",
   {
     id,
     secret,
     sessionToken,
-    region = ENV_REGION || "auto",
-    account = ENV_ACCOUNT || "",
-    url = ENV_URL || "",
-    publicUrl = ENV_PUBLIC_URL || "",
+    region = env.R2_REGION || "auto",
+    account = env.R2_ACCOUNT_ID || "",
+    url = env.R2_URL || "",
+    publicUrl = env.R2_PUBLIC_URL || "",
   }: R2Config = {},
-): S3LikeBucket {
+): R2Bucket {
   assertName("R2 bucket name", name, "pass it first or set R2_BUCKET");
   assertName("R2 region", region);
   if (account) assertName("R2 account", account);
   const custom = origin("R2 url", url);
-  if (account && custom && custom !== endpointFor(account))
+  // A jurisdiction goes in the middle, like "<account>.eu.r2...".
+  const agrees =
+    custom.startsWith(`https://${account}.`) &&
+    custom.endsWith(".r2.cloudflarestorage.com");
+  if (account && custom && !agrees)
     invalidConfig(
       `R2 account "${account}" implies the endpoint ${endpointFor(account)}, ` +
         `which does not match url "${custom}". Pass one or the other.`,
@@ -94,7 +88,11 @@ export default function CloudflareR2(
   const keys = resolveKeys(
     "R2",
     { id, secret, sessionToken },
-    { id: ENV_ID, secret: ENV_KEY, sessionToken: ENV_SESSION_TOKEN },
+    {
+      id: "R2_ACCESS_KEY_ID",
+      secret: "R2_SECRET_ACCESS_KEY",
+      sessionToken: "R2_SESSION_TOKEN",
+    },
   );
   const config: S3LikeConfig = {
     type: "R2",
@@ -106,5 +104,5 @@ export default function CloudflareR2(
     canonicalPublic: false,
   };
   const ctx = s3Context(config);
-  return new S3LikeBucket(ctx);
+  return new S3LikeBucket<"R2">(ctx);
 }

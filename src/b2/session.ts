@@ -97,7 +97,7 @@ async function authorize(
   // the listBuckets capability.
   if (!name)
     authError(
-      "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to BackBlaze() or set B2_BUCKET",
+      "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET",
     );
   if (data.allowed?.capabilities?.includes("listBuckets") === false)
     authError(

@@ -20,7 +20,7 @@ const ENV = {
   AZURE_KEY: "ZW52",
 };
 
-// The environment is read on import, so each case runs in its own process. It
+// Each case runs in its own process, with only its own environment. It
 // prints the first request that the bucket sends, or the code it throws.
 function request(bucket: string, env: Record<string, string> = ENV) {
   const code = `

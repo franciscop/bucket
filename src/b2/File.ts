@@ -1,11 +1,12 @@
 import { sha1hex } from "../lib/webcrypto.ts";
 import { encodeKey, publicUrlFrom } from "../lib/urls.ts";
+import { assertWeek } from "../lib/sigv4.ts";
 import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { abortable, type ReadOptions } from "../lib/abort.ts";
 import { retry, type Http, type SendOptions } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
-import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
+import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 import type { B2Auth, B2Session } from "./session.ts";
 
@@ -33,6 +34,10 @@ const decode = (value: string): string => {
 };
 
 export class B2File extends BaseFile<B2Context, string, null> {
+  get #http(): Http {
+    return this.ctx.http.for(this.path);
+  }
+
   #auth(signal?: AbortSignal): Promise<B2Auth> {
     return abortable(this.ctx.session.get(), signal);
   }
@@ -46,7 +51,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   // A JSON API call; `name` is the B2 operation, e.g. "b2_hide_file".
   async #api(name: string, body: unknown, options: SendOptions = {}) {
     const auth = await this.#auth(options.signal);
-    return this.ctx.http.post(auth.apiBase + name, {
+    return this.#http.post(auth.apiBase + name, {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       what: name,
@@ -60,7 +65,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     signal?: AbortSignal,
   ): Promise<B2UploadAuth> {
     const auth = await this.#auth(signal);
-    const res = await this.ctx.http.get(auth.apiBase + query, {
+    const res = await this.#http.get(auth.apiBase + query, {
       signal,
       what: "upload url",
     });
@@ -78,7 +83,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     const sha1 = await sha1hex(data);
     await retry(async () => {
       const auth = await this.#uploadAuth(query, signal);
-      const res = await this.ctx.http.post(auth.uploadUrl, {
+      const res = await this.#http.post(auth.uploadUrl, {
         // The URL's own token replaces the account's.
         auth: false,
         body: data,
@@ -97,7 +102,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   }
 
   protected async fetch(opts?: ReadOptions): Promise<Response> {
-    return this.ctx.http.get(await this.#downloadUrl(opts?.signal), {
+    return this.#http.get(await this.#downloadUrl(opts?.signal), {
       headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET",
@@ -107,14 +112,11 @@ export class B2File extends BaseFile<B2Context, string, null> {
   protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
     // B2 has no metadata-by-name endpoint, but a HEAD on the download-by-name
     // URL returns it in headers.
-    const res = await this.ctx.http.head(
-      await this.#downloadUrl(opts?.signal),
-      {
-        signal: opts?.signal,
-        ok: [404],
-        what: "HEAD",
-      },
-    );
+    const res = await this.#http.head(await this.#downloadUrl(opts?.signal), {
+      signal: opts?.signal,
+      ok: [404],
+      what: "HEAD",
+    });
     if (res.status === 404) return null;
     const info = infoFromHeaders(res.headers, "x-bz-info-", "x-bz-file-id");
     const time = res.headers.get("x-bz-upload-timestamp");
@@ -171,7 +173,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
       // so use our own 8 MiB and only defer to B2 when its minimum is higher.
       partSize: async () => {
         const auth = await this.#auth(options.signal);
-        return Math.max(auth.absoluteMinimumPartSize, 8 * 1024 * 1024);
+        return Math.max(auth.absoluteMinimumPartSize, PART_SIZE);
       },
       single: (data) => this.put(data, options),
       start: async () => {
@@ -239,11 +241,14 @@ export class B2File extends BaseFile<B2Context, string, null> {
       );
       if (res.ok) return;
       // Already hidden, or never there: a no-op, and no second hide marker
-      const { code } = (await res.json().catch(() => ({}))) as {
+      const { code } = (await res
+        .clone()
+        .json()
+        .catch(() => ({}))) as {
         code?: string;
       };
       if (!/already_hidden|file_not_present|no_such_file/.test(code ?? ""))
-        this.check(res, "b2_hide_file");
+        await this.check(res, "b2_hide_file");
     }, opts?.signal);
   }
 
@@ -253,6 +258,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   }
 
   protected async sign(method: "GET" | "PUT", seconds: number) {
+    assertWeek(this.provider, seconds);
     // B2 uploads need auth headers, so a standalone upload URL cannot exist.
     if (method === "PUT") return null;
     const auth = await this.#auth();

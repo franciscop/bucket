@@ -1,3 +1,4 @@
+import type { Readable } from "node:stream";
 import { getContentType } from "../lib/contentType.ts";
 import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
 import nanoid from "../lib/nanoid.ts";
@@ -10,6 +11,7 @@ import {
 } from "../lib/abort.ts";
 import { chunkBytes } from "../lib/bytes.ts";
 import guardedWritable from "../lib/guardedWritable.ts";
+import promiseToReadable from "../lib/promiseToReadable.ts";
 import { atSize, isEmptyRange } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import assertNotOsPath from "./osPathGuard.ts";
@@ -70,6 +72,7 @@ export class FSFile extends BaseFile<FSContext, null> {
   protected async fetch(opts?: ReadOptions): Promise<Response> {
     const type = getContentType(this.path);
     return new Response(new Uint8Array(await this.#read(opts?.signal)), {
+      status: this.range ? 206 : 200,
       headers: type ? { "content-type": type } : {},
     });
   }
@@ -235,9 +238,15 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   protected async delete(): Promise<void> {
-    await node.fsp.unlink(this.#abs).catch((err: NodeJS.ErrnoException) => {
-      if (err.code !== "ENOENT" && err.code !== "ENOTDIR") fsError(err);
-    });
+    try {
+      await node.fsp.unlink(this.#abs);
+    } catch (err) {
+      const { code } = err as NodeJS.ErrnoException;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      // A folder is not a file, so there is nothing to delete.
+      const stat = await node.fsp.lstat(this.#abs).catch(() => null);
+      if (!stat?.isDirectory()) fsError(err);
+    }
   }
 
   protected async sign() {
@@ -246,12 +255,15 @@ export class FSFile extends BaseFile<FSContext, null> {
 
   // Streams straight from disk instead of buffering the whole file.
   stream(opts?: ReadOptions): ReadableStream {
-    return node.stream!.Readable.toWeb(
-      this.nodeReadable(opts) as import("node:stream").Readable,
-    ) as unknown as ReadableStream;
+    return promiseToReadable(
+      async () =>
+        node.stream!.Readable.toWeb(
+          this.nodeReadable(opts),
+        ) as unknown as ReadableStream,
+    );
   }
 
-  nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream {
+  nodeReadable(opts?: ReadOptions): Readable {
     const readable = node.stream!.Readable.from(this.#chunks(), {
       objectMode: false,
     });

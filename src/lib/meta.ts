@@ -20,6 +20,12 @@ export function writeMeta(
   options: WriteOptions = {},
   content?: Blob | Response,
 ): WriteMeta {
+  for (const [key, value] of Object.entries(options.metadata ?? {}))
+    if (typeof value !== "string")
+      throw new BucketError(
+        `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
+        { code: "INVALID_CONTENT" },
+      );
   return {
     type: resolveContentType(path, content, options) ?? null,
     cacheControl: options.cacheControl,

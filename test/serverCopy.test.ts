@@ -16,7 +16,7 @@ describe("copyTo() a file", () => {
     const sent: string[] = [];
     mockFetch(async (_, init) => {
       sent.push(init?.method ?? "GET");
-      return new Response(init?.method === "HEAD" ? null : "{}");
+      return new Response(init?.method === "HEAD" ? null : `{"done":true}`);
     });
     return sent;
   };
@@ -29,6 +29,30 @@ describe("copyTo() a file", () => {
       expect(await bucket.file("a.txt").copyTo(dest)).toBe(dest);
       expect(sent).toEqual([name === "GCS" ? "POST" : "PUT"]);
     });
+
+  it("continues a large one on GCS until it is done", async () => {
+    const tokens: (string | null)[] = [];
+    mockFetch(async (url) => {
+      tokens.push(new URL(url).searchParams.get("rewriteToken"));
+      return tokens.length < 3
+        ? Response.json({ done: false, rewriteToken: `t+${tokens.length}` })
+        : Response.json({ done: true });
+    });
+    await buckets.GCS().file("a.txt").copyTo("b.txt");
+    expect(tokens).toEqual([null, "t+1", "t+2"]);
+  });
+
+  it("keeps the source on GCS when a move is not completed", async () => {
+    const sent = requests();
+    mockFetch(async (_, init) => {
+      sent.push(init!.method!);
+      return Response.json({ done: false });
+    });
+    const file = buckets.GCS().file("a.txt");
+    const err = await caught(() => file.moveTo("b.txt"));
+    expect(err.message).toContain("not completed");
+    expect(sent).not.toContain("DELETE");
+  });
 
   it("goes through the library for a slice or another bucket", async () => {
     const bucket = s3();

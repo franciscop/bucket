@@ -135,6 +135,23 @@ describe("Azure account/url validation", () => {
     );
   });
 
+  it("uses the EndpointSuffix of a connection string", async () => {
+    const cs = `DefaultEndpointsProtocol=https;AccountName=${TEST_ACCOUNT};AccountKey=${TEST_KEY};EndpointSuffix=core.chinacloudapi.cn`;
+    const url = `https://${TEST_ACCOUNT}.blob.core.chinacloudapi.cn/${TEST_CONTAINER}`;
+    const bucket = Azure(TEST_CONTAINER, { connectionString: cs });
+    expect((await bucket.info()).url).toBe(url);
+  });
+
+  it("refuses a clientId together with a key", () => {
+    expect(() =>
+      Azure(TEST_CONTAINER, {
+        account: TEST_ACCOUNT,
+        key: TEST_KEY,
+        clientId: "my-id",
+      }),
+    ).toThrow("clientId");
+  });
+
   it("throws when an explicit account contradicts the connection string", () => {
     const cs = `DefaultEndpointsProtocol=https;AccountName=${TEST_ACCOUNT};AccountKey=${TEST_KEY}`;
     expect(() =>

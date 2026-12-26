@@ -46,6 +46,14 @@ describe("copies into another bucket", () => {
     }
   });
 
+  it("does not turn an unknown type into the one of the name", async () => {
+    const type = "application/octet-stream";
+    const page = await Memory().file("a.html").write("<b>", { type });
+    const copy = await page.copyTo(Memory().file("b.html"));
+    expect((await copy.info())!.type).toBeNull();
+    expect((await copy.blob()).type).toBe(type);
+  });
+
   it("is still NOT_FOUND without a source, writing nothing", async () => {
     const dest = Memory().file("b.txt");
     const err = await caught(() => Memory().file("no.txt").copyTo(dest));

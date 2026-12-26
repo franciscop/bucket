@@ -65,6 +65,10 @@ function abortable(work, signal) {
   });
 }
 
+// src/lib/env.ts
+var runtime = globalThis;
+var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
+
 // src/lib/config.ts
 var invalidConfig = (message) => {
   throw new BucketError(message, { code: "INVALID_CONFIG" });
@@ -88,22 +92,28 @@ var origin = (what, url = "") => {
   return url.replace(/\/+$/, "");
 };
 var publicOrigin = (what, url = "") => /^\/[^\s?#]*$/.test(url) ? url.replace(/\/+$/, "") : origin(what, url);
-var resolveKeys = (name, own, fromEnv, optional = false) => {
+var resolveKeys = (name, own, vars, optional = false) => {
+  const fromEnv = {
+    id: env[vars.id],
+    secret: env[vars.secret],
+    sessionToken: vars.sessionToken && env[vars.sessionToken]
+  };
+  const names = `${vars.id} and ${vars.secret}`;
   const passed = [own.id, own.secret, own.sessionToken].some(
     (key) => key !== void 0
   );
   const { id = "", secret = "", sessionToken } = passed ? own : fromEnv;
   if (passed && !(id && secret))
     invalidConfig(
-      `${name} needs both "id" and "secret" when passing any of its keys. Pass none of them to read them all from the environment.`
+      `${name} needs both "id" and "secret" when passing any of its keys. Pass none of them to read ${names} from the environment.`
     );
   if (!passed && !!id !== !!secret)
     invalidConfig(
-      `${name} has only one of its id and secret in the environment`
+      `${name} needs both ${names} in the environment, and only one is set`
     );
   if (!id && !optional)
     invalidConfig(
-      `${name} needs an "id" and "secret", as options or in the environment`
+      `${name} needs an "id" and "secret" as options, or ${names} in the environment`
     );
   for (const [key, value] of Object.entries({ id, secret, sessionToken }))
     if (value && !/^[\x21-\x7e]+$/.test(value))
@@ -193,9 +203,14 @@ function guardedWritable(sink, signal) {
 }
 
 // src/lib/chunkedWritable.ts
+var PART_SIZE = 8 * 1024 * 1024;
+var MAX_BLOCK = 64 * 1024;
 var Chunker = class {
   #target;
   #pending = [];
+  /** The last one pending, which is a view of its `#used` bytes. */
+  #block = new Uint8Array(0);
+  #used = 0;
   #size = 0;
   #ctx = null;
   #opened = false;
@@ -212,38 +227,65 @@ var Chunker = class {
     }
     return this.#partSize;
   }
+  /** Empties what is pending, copying it only when it has to be joined. */
+  #take() {
+    const chunks = this.#pending;
+    this.#pending = [];
+    this.#size = 0;
+    this.#block = new Uint8Array(0);
+    this.#used = 0;
+    return chunks.length === 1 ? chunks[0] : concat(chunks);
+  }
+  /** Copies a chunk, since the caller can reuse its buffer after a write.
+   * Into shared blocks, or millions of tiny chunks would use gigabytes. */
+  #keep(chunk) {
+    for (let from = 0; from < chunk.length; ) {
+      if (this.#used === this.#block.length) {
+        const size = Math.min(MAX_BLOCK, this.#size);
+        this.#block = new Uint8Array(Math.max(chunk.length - from, size));
+        this.#used = 0;
+        this.#pending.push(this.#block);
+      }
+      const piece = chunk.subarray(
+        from,
+        from + this.#block.length - this.#used
+      );
+      this.#block.set(piece, this.#used);
+      this.#used += piece.length;
+      this.#size += piece.length;
+      from += piece.length;
+    }
+    if (this.#pending.length)
+      this.#pending[this.#pending.length - 1] = this.#block.subarray(
+        0,
+        this.#used
+      );
+  }
   async write(chunk) {
     const partSize = await this.#resolvePartSize();
-    this.#size += chunk.length;
-    if (this.#size <= partSize) {
-      this.#pending.push(new Uint8Array(chunk));
-      return;
-    }
+    if (this.#size + chunk.length <= partSize) return this.#keep(chunk);
     this.#pending.push(chunk);
     try {
       if (!this.#opened) {
         this.#ctx = await this.#target.start();
         this.#opened = true;
       }
-      while (this.#size > partSize) {
-        const all = concat(this.#pending);
-        const rest = all.subarray(partSize);
-        this.#pending = [rest];
-        this.#size = rest.length;
-        const head = all.slice(0, partSize);
+      const all = this.#take();
+      let sent = 0;
+      for (; all.length - sent > partSize; sent += partSize) {
+        const data = all.subarray(sent, sent + partSize);
         this.#parts.push(
-          await this.#target.part(this.#ctx, ++this.#n, head, false)
+          await this.#target.part(this.#ctx, ++this.#n, data, false)
         );
       }
+      this.#keep(all.subarray(sent));
     } catch (err) {
       await this.#cleanup();
       throw err;
     }
   }
   async close() {
-    const data = concat(this.#pending);
-    this.#pending = [];
-    this.#size = 0;
+    const data = this.#take();
     if (!this.#opened) return this.#target.single(data);
     try {
       this.#parts.push(
@@ -256,8 +298,7 @@ var Chunker = class {
     }
   }
   async abort() {
-    this.#pending = [];
-    this.#size = 0;
+    this.#take();
     await this.#cleanup();
   }
   async #cleanup() {
@@ -288,10 +329,44 @@ async function writeChunked(target, data) {
   await chunker.close();
 }
 
+// src/lib/xml.ts
+var ESCAPES = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;"
+};
+var ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'"
+};
+var escapeXml = (text) => text.replace(/[&<>"']/g, (c) => ESCAPES[c]);
+function extractTags(xmlStr, tag) {
+  const results = [];
+  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g");
+  let match;
+  while ((match = regex.exec(xmlStr)) !== null) results.push(match[1]);
+  return results;
+}
+function getTag(xmlStr, tag) {
+  return extractTags(xmlStr, tag)[0] ?? "";
+}
+var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all, entity) => {
+  if (entity[0] === "#") {
+    const code = entity[1] === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+    return String.fromCodePoint(code);
+  }
+  return ENTITIES[entity] ?? all;
+});
+
 // src/lib/http.ts
-var RETRIABLE = /* @__PURE__ */ new Set([429, 500, 502, 503, 504]);
+var RETRIABLE = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
 var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
-var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || err.status === 408 || RETRIABLE.has(err.status ?? 0));
+var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
 var backoff = (attempt, signal) => new Promise((resolve) => {
   const done = () => {
     clearTimeout(timer);
@@ -332,7 +407,7 @@ async function request(provider, what, url, init = {}) {
   const signal = init.signal ?? void 0;
   const fail = (err) => connectionError(err, provider, what, signal);
   throwIfAborted(signal);
-  const res = await fetch(url, init).catch(fail);
+  const res = await fetch(url, { redirect: "manual", ...init }).catch(fail);
   for (const method of ["text", "json", "arrayBuffer", "blob"]) {
     const read = res[method].bind(res);
     Object.defineProperty(res, method, {
@@ -344,17 +419,56 @@ async function request(provider, what, url, init = {}) {
   }
   return res;
 }
-function checkStatus(res, provider, what, ...ok) {
-  if (res.ok || ok.includes(res.status)) return res;
-  throw new BucketError(`${provider} ${what} error: ${res.status}`, {
-    provider,
-    status: res.status
-  });
+function redirection(res) {
+  const location = res.headers.get("location");
+  if (!location || res.status < 300 || res.status > 399) return "";
+  const { origin: origin2, pathname } = new URL(location, res.url || "http://unknown");
+  return `, a redirect to ${origin2}${pathname}. Redirects are not followed, so change the "url" option to match`;
 }
-var Http = class {
+var parseJson = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+async function reasonOf(res) {
+  const body = await res.text().catch((err) => {
+    if (err instanceof BucketError && err.code === "ABORTED") throw err;
+    return "";
+  });
+  const json = parseJson(body);
+  const { code, message } = json ? {
+    code: json.error?.errors?.[0]?.reason ?? json.code,
+    message: json.error?.message ?? json.message
+  } : {
+    // A HEAD has no body, and only Azure repeats the code in a header.
+    code: getTag(body, "Code") || res.headers.get("x-ms-error-code"),
+    message: unescapeXml(getTag(body, "Message"))
+  };
+  const text = String(message || "").split("\n")[0];
+  const reason = [code, text].filter(Boolean).join(", ");
+  return reason && `: ${reason}`;
+}
+async function checkStatus(res, provider, what, ok = [], path2) {
+  if (res.ok || ok.includes(res.status)) return res;
+  const file = path2 ? ` for "${path2}"` : "";
+  const reason = redirection(res) || await reasonOf(res);
+  throw new BucketError(
+    `${provider} ${what} error: ${res.status}${file}${reason}`,
+    { provider, status: res.status }
+  );
+}
+var Http = class _Http {
   #opts;
-  constructor(opts) {
+  #path;
+  constructor(opts, path2) {
     this.#opts = opts;
+    this.#path = path2;
+  }
+  /** The same one, with the file that its errors name. */
+  for(path2) {
+    return new _Http(this.#opts, path2);
   }
   get(url, options) {
     return this.send("GET", url, options);
@@ -411,7 +525,8 @@ var Http = class {
         res,
         provider,
         options.what ?? method,
-        ...options.ok ?? []
+        options.ok,
+        this.#path
       );
     }
   }
@@ -445,19 +560,25 @@ function parse(str) {
 // src/lib/promiseToReadable.ts
 function promiseToReadable(work, fail = (err) => {
   throw err;
-}) {
+}, signal) {
+  const canceller = new AbortController();
   let reader;
+  let opened = false;
   return new ReadableStream(
     {
       async pull(controller) {
-        reader ??= work().then((body2) => body2.getReader());
+        throwIfAborted(signal);
+        reader ??= work(canceller.signal).then((body2) => body2.getReader());
         const body = await reader;
+        opened = true;
         const { done, value } = await body.read().catch(fail);
         if (done) controller.close();
         else controller.enqueue(value);
       },
       async cancel(reason) {
-        await (await reader)?.cancel(reason);
+        if (opened) return (await reader)?.cancel(reason);
+        canceller.abort();
+        await (await reader?.catch(() => null))?.cancel(reason);
       }
     },
     // The default of 1 pulls on creation, before anyone reads.
@@ -492,20 +613,22 @@ function publicUrlFrom(base, path2) {
 }
 
 // src/lib/filter.ts
-var invalid = (got, required) => {
+var invalid = (got, method) => {
   const describe = got === void 0 ? "no filter" : got === null ? "null" : typeof got === "string" ? `the string ${JSON.stringify(got)}` : `a ${typeof got}`;
+  const byName = "a RegExp like /\\.tmp$/ to match by name";
+  const hint = got && typeof got === "object" ? "The filter goes first, and the options second." : method === "remove" ? `Use .remove(/./) to empty it, .folder(path) to scope it, or ${byName}.` : `Use .folder(path) to scope it, or ${byName}.`;
   throw new BucketError(
-    `${required ? "remove() needs" : "expected"} a RegExp filter, got ${describe}. Use .remove(/./) to empty it, .folder(path) to scope it, or a RegExp like .remove(/\\.tmp$/) to match by name.`,
+    `${method}() ${method === "remove" ? "needs" : "takes"} a RegExp filter, got ${describe}. ${hint}`,
     { code: "INVALID_FILTER" }
   );
 };
-function assertFilter(filter) {
+function assertFilter(filter, method) {
   if (filter === void 0 || filter instanceof RegExp) return;
-  invalid(filter, false);
+  invalid(filter, method);
 }
 function requireFilter(filter) {
   if (filter instanceof RegExp) return;
-  invalid(filter, true);
+  invalid(filter, "remove");
 }
 
 // src/lib/mimes.ts
@@ -657,7 +780,7 @@ var invalid2 = (path2) => {
   throw new BucketError(`Invalid path: "${path2}"`, { code: "INVALID_PATH" });
 };
 var resolvePath = (base, path2) => {
-  if (path2.includes("\\")) invalid2(path2);
+  if (typeof path2 !== "string" || path2.includes("\\")) invalid2(path2);
   const out = !path2.startsWith("/") && base ? base.split("/") : [];
   for (const segment of path2.split("/")) {
     if (!segment || segment === ".") continue;
@@ -678,6 +801,7 @@ var fileKey = (prefix, name) => {
 };
 var folderKey = resolvePath;
 var destKey = (prefix, dest, name) => {
+  if (["", ".", ".."].includes(dest) || /\/\.\.?$/.test(dest)) invalid2(dest);
   const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
   if (!key) invalid2(dest);
   return key;
@@ -742,9 +866,35 @@ function rangeSize(range, total) {
   const { start, end } = atSize(range, total);
   return end - start;
 }
+function clip(body, { start, end = Infinity }, fail) {
+  const reader = body.getReader();
+  let at = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      while (at < end) {
+        const { done, value } = await reader.read().catch(fail);
+        if (done) break;
+        const piece = value.subarray(Math.max(start - at, 0), end - at);
+        at += value.length;
+        if (!piece.length) continue;
+        controller.enqueue(piece);
+        if (at < end) return;
+      }
+      controller.close();
+      await reader.cancel();
+    },
+    cancel: (reason) => reader.cancel(reason)
+  });
+}
 
 // src/lib/meta.ts
 function writeMeta(path2, options = {}, content) {
+  for (const [key, value] of Object.entries(options.metadata ?? {}))
+    if (typeof value !== "string")
+      throw new BucketError(
+        `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
+        { code: "INVALID_CONTENT" }
+      );
   return {
     type: resolveContentType(path2, content, options) ?? null,
     cacheControl: options.cacheControl,
@@ -818,11 +968,18 @@ function infoFromHeaders(headers, metaPrefix, version) {
 
 // src/lib/base.ts
 var MAX_REMOVES = 50;
+var UNKNOWN_TYPE = /^(application|binary)\/octet-stream$/i;
 var hide = (target, key, value) => {
   Object.defineProperty(target, key, { value, writable: true });
 };
-var expiresIn = (opts) => {
-  const expires = opts?.expires ?? 3600;
+var expiresIn = (opts = {}) => {
+  const isOptions = typeof opts === "object" && opts !== null;
+  if (!isOptions || !("expires" in opts) && Object.keys(opts).length)
+    throw new BucketError(
+      `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
+      { code: "INVALID_CONFIG" }
+    );
+  const { expires = 3600 } = opts;
   const seconds = parse(expires);
   if (seconds !== null && seconds > 0 && seconds < Infinity)
     return Math.ceil(seconds);
@@ -886,7 +1043,7 @@ var BaseFile = class _BaseFile {
   }
   /** Throws a BucketError unless the response is ok or in `also`. */
   check(res, what, ...also) {
-    return checkStatus(res, this.provider, what, ...also);
+    return checkStatus(res, this.provider, what, also, this.path);
   }
   /** The write options, resolved into the shape every provider maps from. */
   meta(options, content) {
@@ -920,9 +1077,16 @@ var BaseFile = class _BaseFile {
       return new Response(new Uint8Array(0));
     try {
       const res = await this.fetch(opts);
-      if (!this.range?.cuts || res.status === 206) return res;
-      await res.body?.cancel();
-      return (await this.fromStart(opts)).get(opts);
+      if (!this.range || res.status === 206) return res;
+      if (this.range.cuts) {
+        await res.body?.cancel();
+        return (await this.fromStart(opts)).get(opts);
+      }
+      const fail = (err) => connectionError(err, this.provider, "GET", opts?.signal);
+      const type = res.headers.get("content-type");
+      return new Response(res.body && clip(res.body, this.range, fail), {
+        headers: type ? { "content-type": type } : {}
+      });
     } catch (err) {
       if (this.range && err instanceof BucketError && err.status === 416)
         return new Response(new Uint8Array(0));
@@ -932,7 +1096,9 @@ var BaseFile = class _BaseFile {
   async info(opts) {
     throwIfAborted(opts?.signal);
     const info = await this.stat(opts);
-    return info && { ...info, size: rangeSize(this.range, info.size) };
+    if (!info) return null;
+    const type = info.type && !UNKNOWN_TYPE.test(info.type) ? info.type : null;
+    return { ...info, type, size: rangeSize(this.range, info.size) };
   }
   async exists(opts) {
     return await this.info(opts) !== null;
@@ -941,7 +1107,7 @@ var BaseFile = class _BaseFile {
     return (await this.get(opts)).text();
   }
   async json(opts) {
-    return (await this.get(opts)).json();
+    return JSON.parse(await this.text(opts));
   }
   async arrayBuffer(opts) {
     return (await this.get(opts)).arrayBuffer();
@@ -961,7 +1127,8 @@ var BaseFile = class _BaseFile {
   async inherit(file, options) {
     if (!this.storesMeta) return options;
     if (file instanceof _BaseFile && !file.storesMeta) return options;
-    const info = await file.info({ signal: options.signal });
+    const opts = { signal: options.signal };
+    const info = await (file instanceof _BaseFile ? file.stat(opts) : file.info(opts));
     if (!info) return options;
     return {
       ...options,
@@ -995,15 +1162,24 @@ var BaseFile = class _BaseFile {
       const file = content;
       const writable = this.writable(await this.inherit(file, options));
       await file.stream().pipeTo(writable, { signal });
-    } else if (typeof content?.pipeTo === "function")
+    } else if (typeof content?.pipeTo === "function") {
+      if (content.locked)
+        throw new BucketError("The stream to write is already being read", {
+          code: "INVALID_CONTENT"
+        });
       await content.pipeTo(this.writable(options), {
         signal
       });
-    else if (stream && content instanceof stream.Readable)
+    } else if (stream && content instanceof stream.Readable) {
+      if (content.readableEnded || content.destroyed)
+        throw new BucketError(
+          "The stream to write was already read or destroyed",
+          { code: "INVALID_CONTENT", cause: content.errored ?? void 0 }
+        );
       await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
         signal
       });
-    else
+    } else
       throw new BucketError(
         "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
         { code: "INVALID_CONTENT" }
@@ -1019,6 +1195,11 @@ var BaseFile = class _BaseFile {
   async copyTo(dest, opts) {
     throwIfAborted(opts?.signal);
     if (typeof dest !== "string") {
+      if (typeof dest?.write !== "function")
+        throw new BucketError(
+          'The destination must be a path, like "folder/", or a file',
+          { code: "INVALID_PATH" }
+        );
       if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
       await this.copy(dest.path, opts);
       return dest;
@@ -1051,7 +1232,7 @@ var BaseFile = class _BaseFile {
   }
   async rename(name, opts) {
     this.assertWhole("rename");
-    if (!name || name === "." || name === "..")
+    if (typeof name !== "string" || ["", ".", ".."].includes(name))
       throw new BucketError(`rename() needs a file name, got "${name}"`, {
         code: "INVALID_PATH"
       });
@@ -1068,9 +1249,14 @@ var BaseFile = class _BaseFile {
     return this.remove(opts);
   }
   stream(opts) {
+    const signal = opts?.signal;
     return promiseToReadable(
-      async () => (await this.get(opts)).body,
-      (err) => connectionError(err, this.provider, "GET", opts?.signal)
+      async (cancelled) => {
+        const any = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
+        return (await this.get({ ...opts, signal: any })).body;
+      },
+      (err) => connectionError(err, this.provider, "GET", signal),
+      signal
     );
   }
   // The node* methods are the one place a missing Node runtime is an error.
@@ -1093,9 +1279,27 @@ var BaseFile = class _BaseFile {
     return chunkedWritable(this.target(options), options.signal);
   }
   nodeWritable(options) {
-    return this.#node().Writable.fromWeb(
-      this.writable(options)
-    );
+    const { Writable } = this.#node();
+    const signal = options?.signal;
+    const canceller = new AbortController();
+    const cancel = () => canceller.abort(signal?.reason);
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const { signal: own } = canceller;
+    const writer = this.writable({ ...options, signal: own }).getWriter();
+    const writable = new Writable({
+      write: (chunk, _, done) => void writer.write(chunk).then(() => done(), done),
+      final: (done) => void writer.close().then(() => done(), done),
+      destroy: (err, done) => {
+        signal?.removeEventListener("abort", cancel);
+        if (writable.writableFinished) return done(err);
+        canceller.abort();
+        const settled = () => done(err);
+        void writer.abort(err).then(settled, settled);
+      }
+    });
+    writer.closed.catch((err) => writable.destroy(err));
+    return writable;
   }
   async signedUrl(opts) {
     this.assertWhole("signedUrl");
@@ -1115,12 +1319,8 @@ var BaseBucket = class {
     hide(this, "ctx", ctx);
   }
   // ── Derived ───────────────────────────────────────────────────────────────
-  /** Throws a BucketError unless the response is ok or in `also`. */
-  check(res, what, ...also) {
-    return checkStatus(res, this.ctx.provider, what, ...also);
-  }
   file(name) {
-    if (!name)
+    if (typeof name !== "string" || !name)
       throw new BucketError("file() needs a name", { code: "INVALID_PATH" });
     return this.make(fileKey(this.ctx.prefix, name));
   }
@@ -1165,7 +1365,7 @@ var BaseBucket = class {
     } while (cursor);
   }
   scan(filter, opts) {
-    assertFilter(filter);
+    assertFilter(filter, "scan");
     throwIfAborted(opts?.signal);
     return this.iterate(filter, opts);
   }
@@ -1178,7 +1378,7 @@ var BaseBucket = class {
     }
   }
   async list(filter, opts) {
-    assertFilter(filter);
+    assertFilter(filter, "list");
     throwIfAborted(opts?.signal);
     const files = [];
     for await (const page of this.pages(filter, opts))
@@ -1186,7 +1386,7 @@ var BaseBucket = class {
     return files;
   }
   async count(filter, opts) {
-    assertFilter(filter);
+    assertFilter(filter, "count");
     throwIfAborted(opts?.signal);
     let total = 0;
     for await (const page of this.pages(filter, opts)) total += page.length;
@@ -1231,6 +1431,7 @@ var BaseBucket = class {
 
 // src/fs/osPathGuard.ts
 function assertNotOsPath(root, path2) {
+  if (typeof path2 !== "string") return;
   if (path2 !== root && !path2.startsWith(root + "/")) return;
   const rest = path2.slice(root.length).replace(/^\/+/, "");
   throw new BucketError(
@@ -1278,6 +1479,7 @@ var FSFile = class _FSFile extends BaseFile {
   async fetch(opts) {
     const type = getContentType(this.path);
     return new Response(new Uint8Array(await this.#read(opts?.signal)), {
+      status: this.range ? 206 : 200,
       headers: type ? { "content-type": type } : {}
     });
   }
@@ -1424,17 +1626,24 @@ var FSFile = class _FSFile extends BaseFile {
     return dst;
   }
   async delete() {
-    await fsp.unlink(this.#abs).catch((err) => {
-      if (err.code !== "ENOENT" && err.code !== "ENOTDIR") fsError(err);
-    });
+    try {
+      await fsp.unlink(this.#abs);
+    } catch (err) {
+      const { code } = err;
+      if (code === "ENOENT" || code === "ENOTDIR") return;
+      const stat = await fsp.lstat(this.#abs).catch(() => null);
+      if (!stat?.isDirectory()) fsError(err);
+    }
   }
   async sign() {
     return null;
   }
   // Streams straight from disk instead of buffering the whole file.
   stream(opts) {
-    return stream.Readable.toWeb(
-      this.nodeReadable(opts)
+    return promiseToReadable(
+      async () => stream.Readable.toWeb(
+        this.nodeReadable(opts)
+      )
     );
   }
   nodeReadable(opts) {
@@ -1530,12 +1739,7 @@ var FSFile = class _FSFile extends BaseFile {
   }
 };
 
-// src/lib/env.ts
-var runtime = globalThis;
-var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
-
 // src/fs/index.ts
-var { FS_PUBLIC_URL: ENV_PUBLIC_URL } = env;
 var FileSystemBucket = class extends BaseBucket {
   type = "FS";
   // OS directory of the current scope (the root plus the folder prefix).
@@ -1562,25 +1766,32 @@ var FileSystemBucket = class extends BaseBucket {
       id: os.userInfo().username
     };
   }
-  // The filesystem has no pagination: readdir returns everything at once.
-  async page(prefix) {
-    let raw;
+  // Null when the folder does not exist, or is a file.
+  async #entries(attempt = 1) {
     try {
-      raw = await fsp.readdir(this.path, {
+      return await fsp.readdir(this.path, {
         recursive: true,
         withFileTypes: true
       });
     } catch (err) {
       const { code } = err;
-      if (code === "ENOENT" || code === "ENOTDIR") return { keys: [] };
-      return fsError(err);
+      if (code !== "ENOENT" && code !== "ENOTDIR") return fsError(err);
+      const stat = await fsp.stat(this.path).catch(() => null);
+      if (!stat?.isDirectory()) return null;
+      if (attempt >= 5) return fsError(err);
+      return this.#entries(attempt + 1);
     }
+  }
+  // The filesystem has no pagination: readdir returns everything at once.
+  async page(prefix) {
+    const raw = await this.#entries();
+    if (!raw) return { keys: [] };
     const keys = raw.filter((d) => d.isFile() && !TMP_FILE.test(d.name)).map((d) => {
       const dir = d.parentPath ?? d.path;
       const rel = path.relative(this.path, path.join(dir, d.name));
       return prefix + rel.split(path.sep).join("/");
     });
-    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
+    return { keys: keys.sort() };
   }
 };
 function FileSystem(path2, config = {}) {
@@ -1596,7 +1807,7 @@ function FileSystem(path2, config = {}) {
     prefix: "",
     publicUrl: publicOrigin(
       "FileSystem publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL
+      config.publicUrl ?? env.FS_PUBLIC_URL
     ),
     root: path.resolve(path2)
   };
@@ -1627,40 +1838,6 @@ var TokenCache = class {
     return value;
   }
 };
-
-// src/lib/xml.ts
-var ESCAPES = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&apos;"
-};
-var ENTITIES = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'"
-};
-var escapeXml = (text) => text.replace(/[&<>"']/g, (c) => ESCAPES[c]);
-function extractTags(xmlStr, tag) {
-  const results = [];
-  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g");
-  let match;
-  while ((match = regex.exec(xmlStr)) !== null) results.push(match[1]);
-  return results;
-}
-function getTag(xmlStr, tag) {
-  return extractTags(xmlStr, tag)[0] ?? "";
-}
-var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all, entity) => {
-  if (entity[0] === "#") {
-    const code = entity[1] === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
-    return String.fromCodePoint(code);
-  }
-  return ENTITIES[entity] ?? all;
-});
 
 // src/lib/webcrypto.ts
 var enc = new TextEncoder();
@@ -1797,7 +1974,6 @@ async function signature(secret, timestamp, region, canonical) {
 }
 
 // src/s3/multipart.ts
-var S3_PART_SIZE = 8 * 1024 * 1024;
 function request2(o, method, query, body, headers = {}) {
   const url = new URL(o.url);
   for (const [key, value] of Object.entries(query))
@@ -1809,16 +1985,27 @@ function request2(o, method, query, body, headers = {}) {
     what: "multipart"
   });
 }
+var TEMPORARY = {
+  InternalError: 500,
+  ServiceUnavailable: 503,
+  SlowDown: 503
+};
 function assertDone(xml, provider, what) {
   if (!extractTags(xml, "Error").length) return;
+  const code = getTag(xml, "Code");
   throw new BucketError(
-    `${provider} ${what} error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
-    { provider }
+    `${provider} ${what} error: ${getTag(xml, "Message") || code}`,
+    { provider, status: TEMPORARY[code] }
   );
 }
 function multipartS3(o) {
+  let size = 0;
+  const isStored = async () => {
+    const res = await o.http.head(o.url, { signal: o.signal });
+    return Number(res.headers.get("content-length")) === size;
+  };
   return {
-    partSize: S3_PART_SIZE,
+    partSize: PART_SIZE,
     single: o.single,
     async start() {
       const res = await request2(
@@ -1844,14 +2031,25 @@ function multipartS3(o) {
       );
       const etag = res.headers.get("etag") ?? "";
       await res.text();
+      size += data.length;
       return etag;
     },
     async finish(uploadId, etags) {
       const body = "<CompleteMultipartUpload>" + etags.map(
         (etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`
       ).join("") + "</CompleteMultipartUpload>";
-      const res = await request2(o, "POST", { uploadId }, body);
-      assertDone(await res.text(), o.provider, "multipart complete");
+      let retrying = false;
+      await retry(async () => {
+        try {
+          const res = await request2(o, "POST", { uploadId }, body);
+          assertDone(await res.text(), o.provider, "multipart complete");
+        } catch (err) {
+          const gone = err instanceof BucketError && err.status === 404;
+          if (retrying && gone && await isStored().catch(() => false)) return;
+          retrying = true;
+          throw err;
+        }
+      }, o.signal);
     },
     async abort(uploadId) {
       await request2({ ...o, signal: void 0 }, "DELETE", { uploadId });
@@ -1891,11 +2089,16 @@ async function presignS3(url, method, auth, expiresSeconds) {
 
 // src/s3/File.ts
 var bucketId = ({ url, config }) => {
-  if (!new URL(url).host.endsWith(".amazonaws.com")) return address(url);
+  const { host } = new URL(url);
+  if (host.endsWith(".amazonaws.com.cn")) return `aws-cn/${config.name}`;
+  if (!host.endsWith(".amazonaws.com")) return address(url);
   return `${config.region.startsWith("us-gov-") ? "aws-gov" : "aws"}/${config.name}`;
 };
 var makeUrl = (ctx, path2 = "") => path2 ? `${ctx.url}/${encodeKey(path2)}` : ctx.url;
 var S3LikeFile = class extends BaseFile {
+  get #http() {
+    return this.ctx.http.for(this.path);
+  }
   #url(path2) {
     return makeUrl(this.ctx, path2);
   }
@@ -1903,13 +2106,13 @@ var S3LikeFile = class extends BaseFile {
     return true;
   }
   async fetch(opts) {
-    return this.ctx.http.get(this.#url(this.path), {
+    return this.#http.get(this.#url(this.path), {
       headers: rangeHeaders(this.range),
       signal: opts?.signal
     });
   }
   async stat(opts) {
-    const res = await this.ctx.http.head(this.#url(this.path), {
+    const res = await this.#http.head(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404],
       what: "HEAD"
@@ -1927,7 +2130,7 @@ var S3LikeFile = class extends BaseFile {
     });
   }
   async put(data, options) {
-    await this.ctx.http.put(this.#url(this.path), {
+    await this.#http.put(this.#url(this.path), {
       body: data,
       headers: this.#putHeaders(options),
       signal: options.signal,
@@ -1938,14 +2141,15 @@ var S3LikeFile = class extends BaseFile {
     return multipartS3({
       provider: this.provider,
       url: makeUrl(this.ctx, this.path),
-      http: this.ctx.http,
+      http: this.#http,
       headers: this.#putHeaders(options),
       single: (data) => this.put(data, options),
       signal: options.signal
     });
   }
   async copy(key, opts) {
-    const res = await this.ctx.http.put(this.#url(key), {
+    if (key === this.path) return super.copy(key, opts);
+    const res = await this.#http.put(this.#url(key), {
       headers: {
         "x-amz-copy-source": `/${this.ctx.config.name}/${encodeKey(this.path)}`
       },
@@ -1958,7 +2162,7 @@ var S3LikeFile = class extends BaseFile {
     return this.path === other.path && bucketId(this.ctx) === bucketId(other.ctx);
   }
   async delete(opts) {
-    await this.ctx.http.delete(this.#url(this.path), {
+    await this.#http.delete(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404, 204],
       what: "DELETE"
@@ -2015,7 +2219,10 @@ async function signS3(req, auth) {
 
 // src/s3/Bucket.ts
 function s3Context(config, prefix = "") {
-  const url = config.endpoint ? `${config.endpoint}/${config.name}` : `https://${config.name}.s3.${config.region}.amazonaws.com`;
+  const { name, region } = config;
+  const aws = `s3.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`;
+  const host = config.endpoint || name.includes(".") && `https://${aws}`;
+  const url = host ? `${host}/${name}` : `https://${name}.${aws}`;
   const auth = new TokenCache(async () => {
     if (config.auth) return [config.auth, Infinity];
     const resolved = await config.resolveAuth(config.region);
@@ -2105,7 +2312,16 @@ async function fetchInstanceCredentials(region) {
         status: res.status,
         code: "UNAUTHORIZED"
       });
-    return toCache(await res.json());
+    const data = await res.json().catch((err) => {
+      if (err instanceof BucketError) throw err;
+      return null;
+    });
+    if (!data?.AccessKeyId || !data.SecretAccessKey)
+      throw new BucketError(`S3 got invalid ${what} credentials`, {
+        provider: "S3",
+        code: "UNAUTHORIZED"
+      });
+    return toCache(data);
   };
   const get = (url, init) => request("S3", "credentials", url, init);
   const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
@@ -2129,6 +2345,11 @@ async function fetchInstanceCredentials(region) {
   }
   const roleRes = await get(`${imds}/meta-data/iam/security-credentials/`, {
     headers
+  }).catch((err) => {
+    throw new BucketError(
+      'S3 needs an "id" and "secret" as options, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment, or a role when it runs on AWS',
+      { provider: "S3", code: err.code, cause: err }
+    );
   });
   if (!roleRes.ok)
     throw new BucketError(
@@ -2145,36 +2366,31 @@ async function fetchInstanceCredentials(region) {
 }
 
 // src/s3/index.ts
-var {
-  AWS_BUCKET: ENV_BUCKET,
-  AWS_ACCESS_KEY_ID: ENV_ID,
-  AWS_SECRET_ACCESS_KEY: ENV_KEY,
-  AWS_SESSION_TOKEN: ENV_SESSION_TOKEN,
-  AWS_REGION: ENV_REGION,
-  AWS_ENDPOINT_URL: ENV_ENDPOINT,
-  AWS_PUBLIC_URL: ENV_PUBLIC_URL2
-} = env;
-function S3(bucket = ENV_BUCKET || "", {
+function S3(bucket = env.AWS_BUCKET || "", {
   id,
   secret,
   sessionToken,
-  region = ENV_REGION || "us-east-1",
+  region = env.AWS_REGION || "us-east-1",
   url,
-  publicUrl = ENV_PUBLIC_URL2 || ""
+  publicUrl = env.AWS_PUBLIC_URL || ""
 } = {}) {
   assertName("S3 bucket name", bucket, "pass it first or set AWS_BUCKET");
   assertName("S3 region", region);
   const keys = resolveKeys(
     "S3",
     { id, secret, sessionToken },
-    { id: ENV_ID, secret: ENV_KEY, sessionToken: ENV_SESSION_TOKEN },
+    {
+      id: "AWS_ACCESS_KEY_ID",
+      secret: "AWS_SECRET_ACCESS_KEY",
+      sessionToken: "AWS_SESSION_TOKEN"
+    },
     true
   );
   const config = {
     type: "S3",
     name: bucket,
     region,
-    endpoint: origin("S3 url", url ?? ENV_ENDPOINT),
+    endpoint: origin("S3 url", url ?? env.AWS_ENDPOINT_URL),
     publicUrl: publicOrigin("S3 publicUrl", publicUrl),
     auth: keys.id && keys.secret ? { ...keys, region } : null,
     resolveAuth: fetchInstanceCredentials,
@@ -2185,31 +2401,22 @@ function S3(bucket = ENV_BUCKET || "", {
 }
 
 // src/r2/index.ts
-var {
-  R2_BUCKET: ENV_BUCKET2,
-  R2_URL: ENV_URL,
-  R2_ACCOUNT_ID: ENV_ACCOUNT,
-  R2_ACCESS_KEY_ID: ENV_ID2,
-  R2_SECRET_ACCESS_KEY: ENV_KEY2,
-  R2_SESSION_TOKEN: ENV_SESSION_TOKEN2,
-  R2_REGION: ENV_REGION2,
-  R2_PUBLIC_URL: ENV_PUBLIC_URL3
-} = env;
 var endpointFor = (account) => `https://${account}.r2.cloudflarestorage.com`;
-function CloudflareR2(name = ENV_BUCKET2 || "", {
+function CloudflareR2(name = env.R2_BUCKET || "", {
   id,
   secret,
   sessionToken,
-  region = ENV_REGION2 || "auto",
-  account = ENV_ACCOUNT || "",
-  url = ENV_URL || "",
-  publicUrl = ENV_PUBLIC_URL3 || ""
+  region = env.R2_REGION || "auto",
+  account = env.R2_ACCOUNT_ID || "",
+  url = env.R2_URL || "",
+  publicUrl = env.R2_PUBLIC_URL || ""
 } = {}) {
   assertName("R2 bucket name", name, "pass it first or set R2_BUCKET");
   assertName("R2 region", region);
   if (account) assertName("R2 account", account);
   const custom = origin("R2 url", url);
-  if (account && custom && custom !== endpointFor(account))
+  const agrees = custom.startsWith(`https://${account}.`) && custom.endsWith(".r2.cloudflarestorage.com");
+  if (account && custom && !agrees)
     invalidConfig(
       `R2 account "${account}" implies the endpoint ${endpointFor(account)}, which does not match url "${custom}". Pass one or the other.`
     );
@@ -2220,7 +2427,11 @@ function CloudflareR2(name = ENV_BUCKET2 || "", {
   const keys = resolveKeys(
     "R2",
     { id, secret, sessionToken },
-    { id: ENV_ID2, secret: ENV_KEY2, sessionToken: ENV_SESSION_TOKEN2 }
+    {
+      id: "R2_ACCESS_KEY_ID",
+      secret: "R2_SECRET_ACCESS_KEY",
+      sessionToken: "R2_SESSION_TOKEN"
+    }
   );
   const config = {
     type: "R2",
@@ -2378,6 +2589,9 @@ async function presignGCS({
 
 // src/gcs/File.ts
 var GCSFile = class extends BaseFile {
+  get #http() {
+    return this.ctx.http.for(this.path);
+  }
   #apiUrl(path2 = this.path) {
     return `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o/${encodeSegment(path2)}`;
   }
@@ -2388,14 +2602,14 @@ var GCSFile = class extends BaseFile {
     return true;
   }
   async fetch(opts) {
-    return this.ctx.http.get(`${this.#apiUrl()}?alt=media`, {
+    return this.#http.get(`${this.#apiUrl()}?alt=media`, {
       headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET"
     });
   }
   async stat(opts) {
-    const res = await this.ctx.http.get(this.#apiUrl(), {
+    const res = await this.#http.get(this.#apiUrl(), {
       signal: opts?.signal,
       ok: [404],
       what: "info"
@@ -2425,7 +2639,7 @@ var GCSFile = class extends BaseFile {
     const { type, cacheControl, disposition, metadata } = this.meta(options);
     const hasMeta = cacheControl || disposition || Object.keys(metadata).length > 0;
     if (!hasMeta) {
-      await this.ctx.http.post(
+      await this.#http.post(
         this.#uploadUrl(
           `uploadType=media&name=${encodeURIComponent(this.path)}`
         ),
@@ -2454,23 +2668,22 @@ Content-Type: ${type ?? "application/octet-stream"}\r
       toBytes(`\r
 --${boundary}--`)
     ]);
-    await this.ctx.http.post(this.#uploadUrl("uploadType=multipart"), {
+    await this.#http.post(this.#uploadUrl("uploadType=multipart"), {
       headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
       body,
       signal: options.signal,
       what: "PUT"
     });
   }
-  // GCS resumable upload: open a session (the URI is a capability, no auth
-  // needed on the chunks), then PUT sequential ranges. The final chunk
-  // carries the total size in Content-Range, which completes the object, so
-  // finish() is a no-op. Chunks must be 256 KiB multiples; 8 MiB is.
+  // GCS resumable upload: open a session, then PUT sequential ranges. The final
+  // one has the total size in Content-Range, which completes the file, so
+  // finish() is a no-op.
   target(options) {
     return {
-      partSize: 8 * 1024 * 1024,
+      partSize: PART_SIZE,
       single: (data) => this.put(data, options),
       start: async () => {
-        const res = await this.ctx.http.post(
+        const res = await this.#http.post(
           this.#uploadUrl(
             `uploadType=resumable&name=${encodeURIComponent(this.path)}`
           ),
@@ -2490,38 +2703,73 @@ Content-Type: ${type ?? "application/octet-stream"}\r
         return { uri, offset: 0 };
       },
       part: async (ctx, n, data, isLast) => {
-        const to = ctx.offset + data.length - 1;
-        const total = isLast ? String(ctx.offset + data.length) : "*";
-        const res = await this.ctx.http.put(ctx.uri, {
-          headers: { "Content-Range": `bytes ${ctx.offset}-${to}/${total}` },
-          body: data,
-          signal: options.signal,
-          ok: [308],
-          what: "resumable part"
-        });
-        await res.text();
-        ctx.offset += data.length;
+        const { signal } = options;
+        const end = ctx.offset + data.length;
+        const fail = (reason) => {
+          throw new BucketError(`GCS resumable part: ${reason}`, {
+            provider: "GCS"
+          });
+        };
+        let kept = ctx.offset;
+        for (let stalled = 0; ; ) {
+          const range = kept < end ? `${kept}-${end - 1}` : "*";
+          const res = await this.#http.put(ctx.uri, {
+            headers: {
+              "Content-Range": `bytes ${range}/${isLast ? end : "*"}`
+            },
+            body: data.subarray(kept - ctx.offset),
+            signal,
+            ok: [308],
+            what: "resumable part"
+          });
+          await res.text();
+          if (res.status !== 308) break;
+          const last = /-(\d+)$/.exec(res.headers.get("range") ?? "");
+          const now = last ? Number(last[1]) + 1 : 0;
+          if (now === end && !isLast) break;
+          if (now < ctx.offset || now > end)
+            fail(`it has ${now} bytes, after confirming ${ctx.offset}`);
+          if (now <= kept) {
+            if (++stalled >= 5) fail(`it stopped at ${now} of ${end} bytes`);
+            await backoff(stalled, signal);
+          }
+          kept = now;
+        }
+        ctx.offset = end;
         return n;
       },
       finish: async () => {
       },
       abort: async (ctx) => {
-        await fetch(ctx.uri, { method: "DELETE" }).catch(() => {
-        });
+        await fetch(ctx.uri, { method: "DELETE", redirect: "manual" }).catch(
+          () => {
+          }
+        );
       }
     };
   }
   async copy(key, opts) {
-    await this.ctx.http.post(
-      `${this.#apiUrl()}/copyTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`,
-      { signal: opts?.signal, what: "COPY" }
-    );
+    const url = `${this.#apiUrl()}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
+    let token = "";
+    do {
+      const query = token && `?rewriteToken=${encodeURIComponent(token)}`;
+      const res = await this.#http.post(url + query, {
+        signal: opts?.signal,
+        what: "COPY"
+      });
+      const data = await res.json();
+      if (data.done) return;
+      token = data.rewriteToken ?? "";
+    } while (token);
+    throw new BucketError(`GCS COPY error: "${this.path}" was not completed`, {
+      provider: this.provider
+    });
   }
   same(other) {
     return this.path === other.path && this.ctx.bucket === other.ctx.bucket && address(this.ctx.url) === address(other.ctx.url);
   }
   async delete(opts) {
-    await this.ctx.http.delete(this.#apiUrl(), {
+    await this.#http.delete(this.#apiUrl(), {
       signal: opts?.signal,
       ok: [404, 204],
       what: "DELETE"
@@ -2546,24 +2794,18 @@ Content-Type: ${type ?? "application/octet-stream"}\r
 };
 
 // src/gcs/index.ts
-var {
-  GCS_BUCKET: ENV_BUCKET3,
-  GCS_URL: ENV_URL2,
-  GCS_ANONYMOUS: ENV_ANONYMOUS,
-  GCS_PUBLIC_URL: ENV_PUBLIC_URL4
-} = env;
 function resolveConfig(bucket, config) {
   assertName("GCS bucket name", bucket, "pass it first or set GCS_BUCKET");
   return {
     bucket,
     url: origin(
       "GCS url",
-      config.url || ENV_URL2 || "https://storage.googleapis.com"
+      config.url || env.GCS_URL || "https://storage.googleapis.com"
     ),
-    anonymous: config.anonymous ?? ENV_ANONYMOUS === "true",
+    anonymous: config.anonymous ?? env.GCS_ANONYMOUS === "true",
     publicUrl: publicOrigin(
       "GCS publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL4
+      config.publicUrl ?? env.GCS_PUBLIC_URL
     )
   };
 }
@@ -2600,7 +2842,7 @@ function gcsContext(config, own) {
     })
   };
 }
-var GCSBucket = class extends BaseBucket {
+var GCSInstance = class extends BaseBucket {
   type = "GCS";
   make(key) {
     return new GCSFile(key, this.ctx);
@@ -2630,10 +2872,10 @@ var GCSBucket = class extends BaseBucket {
     };
   }
 };
-function GCS(bucket = ENV_BUCKET3 || "", config = {}) {
+function GCS(bucket = env.GCS_BUCKET || "", config = {}) {
   const resolved = resolveConfig(bucket, config);
   const ctx = gcsContext(resolved, config);
-  return new GCSBucket(ctx);
+  return new GCSInstance(ctx);
 }
 
 // src/azure/sign.ts
@@ -2698,16 +2940,14 @@ async function presignAzure({
   permission,
   expires
 }) {
-  const now = /* @__PURE__ */ new Date();
-  const expiry = new Date(now.getTime() + expires * 1e3);
-  const format = (d) => d.toISOString().replace(/\.\d+Z$/, "Z");
-  const start = format(now);
-  const end = format(expiry);
+  const expiry = new Date(Date.now() + expires * 1e3);
+  const end = expiry.toISOString().replace(/\.\d+Z$/, "Z");
   const canonicalizedResource = `/blob/${account}/${container}/${path2}`;
   const protocol = url.startsWith("https:") ? "https" : "https,http";
   const stringToSign = [
     permission,
-    start,
+    "",
+    // no start, or a clock ahead of Azure's makes a URL not valid yet
     end,
     canonicalizedResource,
     "",
@@ -2736,7 +2976,6 @@ async function presignAzure({
   );
   const params = new URLSearchParams({
     sv: "2020-10-02",
-    st: start,
     se: end,
     sr: "b",
     sp: permission,
@@ -2749,6 +2988,9 @@ async function presignAzure({
 // src/azure/File.ts
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var AzureFile = class extends BaseFile {
+  get #http() {
+    return this.ctx.http.for(this.path);
+  }
   #blobUrl(path2 = this.path) {
     return `${this.ctx.url}/${this.ctx.container}/${encodeKey(path2)}`;
   }
@@ -2757,14 +2999,14 @@ var AzureFile = class extends BaseFile {
     return params ? `${base}?${new URLSearchParams(params)}` : base;
   }
   async fetch(opts) {
-    return this.ctx.http.get(this.#url(), {
+    return this.#http.get(this.#url(), {
       headers: rangeHeaders(this.range, "x-ms-range"),
       signal: opts?.signal,
       what: "GET"
     });
   }
   async stat(opts) {
-    const res = await this.ctx.http.head(this.#url(), {
+    const res = await this.#http.head(this.#url(), {
       signal: opts?.signal,
       ok: [404],
       what: "HEAD"
@@ -2782,7 +3024,7 @@ var AzureFile = class extends BaseFile {
     });
   }
   async put(data, options) {
-    await this.ctx.http.put(this.#url(), {
+    await this.#http.put(this.#url(), {
       headers: { "x-ms-blob-type": "BlockBlob", ...this.#blobHeaders(options) },
       body: data,
       signal: options.signal,
@@ -2797,12 +3039,12 @@ var AzureFile = class extends BaseFile {
     const blockId = (n) => toBase64(new Uint8Array([...upload, n >> 8, n & 255]));
     const headers = this.#blobHeaders(options);
     return {
-      partSize: 8 * 1024 * 1024,
+      partSize: PART_SIZE,
       single: (data) => this.put(data, options),
       start: async () => [],
       part: async (ids, n, data) => {
         const id = blockId(n);
-        const res = await this.ctx.http.put(
+        const res = await this.#http.put(
           this.#url(this.path, { comp: "block", blockid: id }),
           { body: data, signal: options.signal, what: "block" }
         );
@@ -2811,7 +3053,7 @@ var AzureFile = class extends BaseFile {
         return id;
       },
       finish: async (ids) => {
-        const res = await this.ctx.http.put(
+        const res = await this.#http.put(
           this.#url(this.path, { comp: "blocklist" }),
           {
             headers,
@@ -2821,20 +3063,20 @@ var AzureFile = class extends BaseFile {
             what: "block commit"
           }
         );
-        await res.text();
         if (res.headers.get("x-ms-error-code") === "InvalidBlockList")
           throw new BucketError(
             `Another upload replaced ${this.path} during this one`,
             { provider: this.provider, status: res.status, code: "CONFLICT" }
           );
-        this.check(res, "block commit");
+        await this.check(res, "block commit");
+        await res.text();
       },
       abort: async () => {
       }
     };
   }
   async copy(key, opts) {
-    const res = await this.ctx.http.put(this.#url(key), {
+    const res = await this.#http.put(this.#url(key), {
       headers: { "x-ms-copy-source": this.#blobUrl() },
       signal: opts?.signal,
       what: "COPY"
@@ -2843,7 +3085,7 @@ var AzureFile = class extends BaseFile {
     for (let wait = 100; status === "pending"; wait = Math.min(wait * 2, 2e3)) {
       await sleep(wait);
       throwIfAborted(opts?.signal);
-      const head = await this.ctx.http.head(this.#url(key), {
+      const head = await this.#http.head(this.#url(key), {
         signal: opts?.signal,
         what: "copy status"
       });
@@ -2858,7 +3100,7 @@ var AzureFile = class extends BaseFile {
     return this.path === other.path && this.ctx.container === other.ctx.container && address(this.ctx.url) === address(other.ctx.url);
   }
   async delete(opts) {
-    await this.ctx.http.delete(this.#url(), {
+    await this.#http.delete(this.#url(), {
       headers: { "x-ms-delete-snapshots": "include" },
       signal: opts?.signal,
       ok: [404, 202],
@@ -2885,20 +3127,21 @@ var AzureFile = class extends BaseFile {
 
 // src/azure/auth.ts
 var RESOURCE = "resource=https://storage.azure.com/";
-function tokenRequest() {
+function tokenRequest(clientId) {
+  const query = RESOURCE + (clientId && `&client_id=${encodeURIComponent(clientId)}`);
   const { IDENTITY_ENDPOINT: endpoint, IDENTITY_HEADER: secret } = env;
   if (endpoint && secret)
     return [
-      `${endpoint}?api-version=2019-08-01&${RESOURCE}`,
+      `${endpoint}?api-version=2019-08-01&${query}`,
       { "X-IDENTITY-HEADER": secret }
     ];
   return [
-    `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&${RESOURCE}`,
+    `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&${query}`,
     { Metadata: "true" }
   ];
 }
-async function fetchIdentityToken() {
-  const [url, headers] = tokenRequest();
+async function fetchIdentityToken(clientId) {
+  const [url, headers] = tokenRequest(clientId);
   const res = await request("Azure", "identity token", url, { headers });
   if (!res.ok)
     throw new BucketError("Azure Managed Identity token fetch failed", {
@@ -2911,13 +3154,6 @@ async function fetchIdentityToken() {
 }
 
 // src/azure/config.ts
-var {
-  AZURE_ACCOUNT: ENV_ACCOUNT2,
-  AZURE_KEY: ENV_KEY3,
-  AZURE_URL: ENV_URL3,
-  AZURE_PUBLIC_URL: ENV_PUBLIC_URL5,
-  AZURE_CONNECTION_STRING: ENV_CONNECTION_STRING
-} = env;
 function accountFromUrl(url) {
   try {
     const u = new URL(url);
@@ -2933,12 +3169,14 @@ function parseConnectionString(cs) {
     const idx = part.indexOf("=");
     if (idx !== -1) map[part.slice(0, idx)] = part.slice(idx + 1);
   }
+  const account = map["AccountName"] ?? "";
+  const suffix = map["EndpointSuffix"];
   return {
-    account: map["AccountName"] ?? "",
+    account,
     key: map["AccountKey"] ?? "",
     // Honoured by emulators (Azurite) and custom/sovereign clouds. When present
     // it already includes the account path, e.g. http://127.0.0.1:10000/devstoreaccount1
-    url: map["BlobEndpoint"]
+    url: map["BlobEndpoint"] || (suffix ? `https://${account}.blob.${suffix}` : void 0)
   };
 }
 var isBase64 = (text) => /^[A-Za-z0-9+/]+={0,2}$/.test(text) && text.replace(/=+$/, "").length % 4 !== 1;
@@ -2951,7 +3189,7 @@ function resolveConfig2(container, config) {
   const passed = [config.account, config.key, config.connectionString].some(
     (value) => value !== void 0
   );
-  const cs = passed ? config.connectionString : ENV_CONNECTION_STRING;
+  const cs = passed ? config.connectionString : env.AZURE_CONNECTION_STRING;
   const parsed = cs ? parseConnectionString(cs) : null;
   if (parsed && !(parsed.account && parsed.key))
     invalidConfig(
@@ -2961,8 +3199,8 @@ function resolveConfig2(container, config) {
     invalidConfig(
       `Azure account "${config.account}" does not match the AccountName "${parsed.account}" in the connection string`
     );
-  const account = parsed ? parsed.account : (passed ? config.account : ENV_ACCOUNT2) ?? "";
-  const key = parsed ? parsed.key : (passed ? config.key : ENV_KEY3) ?? "";
+  const account = parsed ? parsed.account : (passed ? config.account : env.AZURE_ACCOUNT) ?? "";
+  const key = parsed ? parsed.key : (passed ? config.key : env.AZURE_KEY) ?? "";
   if (passed && !parsed && !account)
     invalidConfig(
       'Azure needs an "account" when passing a "key". Pass neither to read both from the environment.'
@@ -2973,13 +3211,17 @@ function resolveConfig2(container, config) {
     );
   const url = origin(
     "Azure url",
-    parsed ? config.url || parsed.url : config.url ?? ENV_URL3
+    parsed ? config.url || parsed.url : config.url ?? env.AZURE_URL
   );
   if (account) assertName("Azure account", account);
   else if (key || !url)
     invalidConfig('Azure needs an "account", as an option or in AZURE_ACCOUNT');
   if (key && !isBase64(key))
     invalidConfig("Azure key must be the base64 text that Azure gives you");
+  if (key && config.clientId)
+    invalidConfig(
+      'Azure "clientId" is for Managed Identity, so it cannot be used with a key'
+    );
   if (url && account) {
     const derived = accountFromUrl(url);
     if (derived && derived !== account)
@@ -2991,19 +3233,19 @@ function resolveConfig2(container, config) {
     account,
     container,
     key,
+    clientId: config.clientId ?? env.AZURE_CLIENT_ID ?? "",
     url,
     publicUrl: publicOrigin(
       "Azure publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL5
+      config.publicUrl ?? env.AZURE_PUBLIC_URL
     )
   };
 }
 
 // src/azure/index.ts
-var { AZURE_CONTAINER: ENV_CONTAINER } = env;
 function azureContext(config) {
-  const { account, container, key, publicUrl } = config;
-  const token = new TokenCache(fetchIdentityToken);
+  const { account, container, key, clientId, publicUrl } = config;
+  const token = new TokenCache(() => fetchIdentityToken(clientId));
   const host = config.url || `https://${account}.blob.core.windows.net`;
   return {
     provider: "Azure",
@@ -3050,7 +3292,7 @@ function azureContext(config) {
     })
   };
 }
-var AzureBucket = class extends BaseBucket {
+var AzureInstance = class extends BaseBucket {
   type = "Azure";
   make(key) {
     return new AzureFile(key, this.ctx);
@@ -3083,10 +3325,10 @@ var AzureBucket = class extends BaseBucket {
     };
   }
 };
-function Azure(container = ENV_CONTAINER || "", config = {}) {
+function Azure(container = env.AZURE_CONTAINER || "", config = {}) {
   const resolved = resolveConfig2(container, config);
   const ctx = azureContext(resolved);
-  return new AzureBucket(ctx);
+  return new AzureInstance(ctx);
 }
 
 // src/b2/session.ts
@@ -3130,7 +3372,7 @@ async function authorize(id, secret, name, knownBucketId = "") {
   if (knownBucketId) return done(knownBucketId, name);
   if (!name)
     authError(
-      "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to BackBlaze() or set B2_BUCKET"
+      "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET"
     );
   if (data.allowed?.capabilities?.includes("listBuckets") === false)
     authError(
@@ -3210,6 +3452,9 @@ var decode2 = (value) => {
   }
 };
 var B2File = class extends BaseFile {
+  get #http() {
+    return this.ctx.http.for(this.path);
+  }
   #auth(signal) {
     return abortable(this.ctx.session.get(), signal);
   }
@@ -3221,7 +3466,7 @@ var B2File = class extends BaseFile {
   // A JSON API call; `name` is the B2 operation, e.g. "b2_hide_file".
   async #api(name, body, options = {}) {
     const auth = await this.#auth(options.signal);
-    return this.ctx.http.post(auth.apiBase + name, {
+    return this.#http.post(auth.apiBase + name, {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       what: name,
@@ -3231,7 +3476,7 @@ var B2File = class extends BaseFile {
   // Asks for an upload URL, which comes with its own single-use token.
   async #uploadAuth(query, signal) {
     const auth = await this.#auth(signal);
-    const res = await this.ctx.http.get(auth.apiBase + query, {
+    const res = await this.#http.get(auth.apiBase + query, {
       signal,
       what: "upload url"
     });
@@ -3243,7 +3488,7 @@ var B2File = class extends BaseFile {
     const sha1 = await sha1hex(data);
     await retry(async () => {
       const auth = await this.#uploadAuth(query, signal);
-      const res = await this.ctx.http.post(auth.uploadUrl, {
+      const res = await this.#http.post(auth.uploadUrl, {
         // The URL's own token replaces the account's.
         auth: false,
         body: data,
@@ -3261,21 +3506,18 @@ var B2File = class extends BaseFile {
     return sha1;
   }
   async fetch(opts) {
-    return this.ctx.http.get(await this.#downloadUrl(opts?.signal), {
+    return this.#http.get(await this.#downloadUrl(opts?.signal), {
       headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET"
     });
   }
   async stat(opts) {
-    const res = await this.ctx.http.head(
-      await this.#downloadUrl(opts?.signal),
-      {
-        signal: opts?.signal,
-        ok: [404],
-        what: "HEAD"
-      }
-    );
+    const res = await this.#http.head(await this.#downloadUrl(opts?.signal), {
+      signal: opts?.signal,
+      ok: [404],
+      what: "HEAD"
+    });
     if (res.status === 404) return null;
     const info = infoFromHeaders(res.headers, "x-bz-info-", "x-bz-file-id");
     const time = res.headers.get("x-bz-upload-timestamp");
@@ -3324,7 +3566,7 @@ var B2File = class extends BaseFile {
       // so use our own 8 MiB and only defer to B2 when its minimum is higher.
       partSize: async () => {
         const auth = await this.#auth(options.signal);
-        return Math.max(auth.absoluteMinimumPartSize, 8 * 1024 * 1024);
+        return Math.max(auth.absoluteMinimumPartSize, PART_SIZE);
       },
       single: (data) => this.put(data, options),
       start: async () => {
@@ -3381,9 +3623,9 @@ var B2File = class extends BaseFile {
         { signal: opts?.signal, raw: true }
       );
       if (res.ok) return;
-      const { code } = await res.json().catch(() => ({}));
+      const { code } = await res.clone().json().catch(() => ({}));
       if (!/already_hidden|file_not_present|no_such_file/.test(code ?? ""))
-        this.check(res, "b2_hide_file");
+        await this.check(res, "b2_hide_file");
     }, opts?.signal);
   }
   async canonicalUrl() {
@@ -3391,6 +3633,7 @@ var B2File = class extends BaseFile {
     return publicUrlFrom(`${auth.base}file/${auth.bucketName}`, this.path);
   }
   async sign(method, seconds) {
+    assertWeek(this.provider, seconds);
     if (method === "PUT") return null;
     const auth = await this.#auth();
     const res = await this.#api("b2_get_download_authorization", {
@@ -3404,12 +3647,6 @@ var B2File = class extends BaseFile {
 };
 
 // src/b2/index.ts
-var {
-  B2_BUCKET: ENV_NAME,
-  B2_APPLICATION_KEY_ID: ENV_ID3,
-  B2_APPLICATION_KEY: ENV_KEY4,
-  B2_PUBLIC_URL: ENV_PUBLIC_URL6
-} = env;
 function b2Context(session, publicUrl, keys) {
   return {
     provider: "B2",
@@ -3435,7 +3672,7 @@ function b2Context(session, publicUrl, keys) {
     })
   };
 }
-var BackBlazeInstance = class extends BaseBucket {
+var BackblazeInstance = class extends BaseBucket {
   type = "B2";
   make(key) {
     return new B2File(key, this.ctx);
@@ -3487,16 +3724,16 @@ var BackBlazeInstance = class extends BaseBucket {
     return failed;
   }
 };
-function BackBlaze(name = ENV_NAME || "", { id, secret, publicUrl = ENV_PUBLIC_URL6 || "" } = {}) {
+function Backblaze(name = env.B2_BUCKET || "", { id, secret, publicUrl = env.B2_PUBLIC_URL || "" } = {}) {
   if (name !== "") assertName("B2 bucket name", name);
   const keys = resolveKeys(
     "B2",
     { id, secret },
-    { id: ENV_ID3, secret: ENV_KEY4 }
+    { id: "B2_APPLICATION_KEY_ID", secret: "B2_APPLICATION_KEY" }
   );
   const session = new B2Session(keys.id, keys.secret, name);
   const ctx = b2Context(session, publicOrigin("B2 publicUrl", publicUrl), keys);
-  return new BackBlazeInstance(ctx);
+  return new BackblazeInstance(ctx);
 }
 
 // src/memory/File.ts
@@ -3517,6 +3754,7 @@ var MemoryFile = class extends BaseFile {
     const entry = this.#entry();
     const data = this.range ? entry.data.subarray(this.range.start, this.range.end) : entry.data;
     return new Response(new Uint8Array(data), {
+      status: this.range ? 206 : 200,
       headers: entry.type ? { "content-type": entry.type } : {}
     });
   }
@@ -3526,7 +3764,7 @@ var MemoryFile = class extends BaseFile {
     return {
       size: entry.data.length,
       type: entry.type,
-      modified: entry.modified,
+      modified: new Date(entry.modified),
       // Nothing is versioned here: remove() deletes.
       version: null,
       metadata: { ...entry.metadata },
@@ -3565,8 +3803,7 @@ var MemoryFile = class extends BaseFile {
 };
 
 // src/memory/index.ts
-var { MEMORY_PUBLIC_URL: ENV_PUBLIC_URL7 } = env;
-var MemoryBucket = class extends BaseBucket {
+var MemoryInstance = class extends BaseBucket {
   type = "Memory";
   make(key) {
     return new MemoryFile(key, this.ctx);
@@ -3583,7 +3820,7 @@ var MemoryBucket = class extends BaseBucket {
   }
   async page() {
     const keys = [...this.ctx.files.keys()];
-    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
+    return { keys: keys.sort() };
   }
 };
 function Memory(name = "memory", config = {}) {
@@ -3594,22 +3831,22 @@ function Memory(name = "memory", config = {}) {
     prefix: "",
     publicUrl: publicOrigin(
       "Memory publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL7
+      config.publicUrl ?? env.MEMORY_PUBLIC_URL
     ),
     // A folder shares this Map; a second Memory() call gets its own, which is
     // what makes instances isolated.
     files: /* @__PURE__ */ new Map(),
     name
   };
-  return new MemoryBucket(ctx);
+  return new MemoryInstance(ctx);
 }
 
 // src/index.ts
-var index_default = { FS: FileSystem, S3, R2: CloudflareR2, GCS, Azure, B2: BackBlaze, Memory };
+var index_default = { FS: FileSystem, S3, R2: CloudflareR2, GCS, Azure, B2: Backblaze, Memory };
 export {
   Azure,
-  BackBlaze as B2,
-  BackBlaze,
+  Backblaze as B2,
+  Backblaze,
   BucketError,
   CloudflareR2,
   FileSystem as FS,

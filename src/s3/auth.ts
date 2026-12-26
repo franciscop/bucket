@@ -28,7 +28,17 @@ export async function fetchInstanceCredentials(region: string) {
         status: res.status,
         code: "UNAUTHORIZED",
       });
-    return toCache((await res.json()) as InstanceCredResponse);
+    const data = await res.json().catch((err) => {
+      // Not the parser's error, which can quote the secret.
+      if (err instanceof BucketError) throw err;
+      return null;
+    });
+    if (!data?.AccessKeyId || !data.SecretAccessKey)
+      throw new BucketError(`S3 got invalid ${what} credentials`, {
+        provider: "S3",
+        code: "UNAUTHORIZED",
+      });
+    return toCache(data as InstanceCredResponse);
   };
 
   const get = (url: string, init?: RequestInit) =>
@@ -60,6 +70,11 @@ export async function fetchInstanceCredentials(region: string) {
   } catch {}
   const roleRes = await get(`${imds}/meta-data/iam/security-credentials/`, {
     headers,
+  }).catch((err) => {
+    throw new BucketError(
+      'S3 needs an "id" and "secret" as options, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment, or a role when it runs on AWS',
+      { provider: "S3", code: err.code, cause: err },
+    );
   });
   if (!roleRes.ok)
     throw new BucketError(

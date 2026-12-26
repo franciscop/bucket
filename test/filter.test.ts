@@ -38,10 +38,12 @@ describe("filter validation", () => {
   });
 
   it("assertFilter allows undefined but nothing else odd", async () => {
-    expect(await code(() => assertFilter(undefined))).toBeUndefined();
-    expect(await code(() => assertFilter(/x/))).toBeUndefined();
+    expect(await code(() => assertFilter(undefined, "list"))).toBeUndefined();
+    expect(await code(() => assertFilter(/x/, "list"))).toBeUndefined();
     for (const bad of [null, "hello", 7, () => true]) {
-      expect(await code(() => assertFilter(bad))).toBe("INVALID_FILTER");
+      expect(await code(() => assertFilter(bad, "list"))).toBe(
+        "INVALID_FILTER",
+      );
     }
   });
 

@@ -1,6 +1,6 @@
 import FileSystem from "../src/fs/index.ts";
 import Memory from "../src/memory/index.ts";
-import BackBlaze from "../src/b2/index.ts";
+import Backblaze from "../src/b2/index.ts";
 import S3 from "../src/s3/index.ts";
 import GCS from "../src/gcs/index.ts";
 import Azure from "../src/azure/index.ts";
@@ -33,7 +33,7 @@ if (process.env.EXPENSIVE === "true") {
     process.env.B2_APPLICATION_KEY_ID &&
     process.env.B2_APPLICATION_KEY
   ) {
-    buckets["BackBlaze"] = { bucket: BackBlaze() };
+    buckets["Backblaze"] = { bucket: Backblaze() };
   }
 
   if (

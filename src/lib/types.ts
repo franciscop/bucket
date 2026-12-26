@@ -1,9 +1,10 @@
 /** Metadata returned by `file.info()`; `info()` resolves to `null` when the
  * file does not exist, so every field here is always real. */
+import type { Readable, Writable } from "node:stream";
 export interface FileInfo {
   /** File size in bytes (respects `.slice()` ranges) */
   size: number;
-  /** MIME type, or null if unknown */
+  /** MIME type, or null if unknown, also for `application/octet-stream` */
   type: string | null;
   /** When the file content was last written */
   modified: Date;
@@ -58,12 +59,23 @@ export interface WriteOptions extends ReadOptions {
   metadata?: Record<string, string>;
 }
 
-/** A handle to a single file within a bucket */
-export interface BucketFile {
+/** Options for `file.signedUrl()` and `file.uploadUrl()` */
+export interface UrlOptions {
+  /** How long the URL lasts, in seconds or as a duration like `"15min"`.
+   * One hour by default. */
+  expires?: number | string;
+}
+
+/** A handle to a single file within a bucket. `Read` and `Write` are what the
+ * signed URLs resolve to, for the providers that always or never have one. */
+export interface BucketFile<
+  Read extends string | null = string | null,
+  Write extends string | null = string | null,
+> {
   /** Filename only (no directory) */
-  name: string;
+  readonly name: string;
   /** Full path within the bucket */
-  path: string;
+  readonly path: string;
 
   /** Returns the file's metadata (size, type, modified, version, custom
    * metadata), or `null` when the file does not exist */
@@ -80,12 +92,12 @@ export interface BucketFile {
   /** Downloads and returns the file content as a `Blob` */
   blob(opts?: ReadOptions): Promise<Blob>;
   /** Downloads and returns the file content as a `Uint8Array` */
-  bytes(opts?: ReadOptions): Promise<Uint8Array>;
+  bytes(opts?: ReadOptions): Promise<Uint8Array<ArrayBuffer>>;
 
   /** Writes content to the file, replacing any existing content. Another file
    * also brings its type, cache headers and metadata, unless `options` sets them.
    * Resolves to this same file. */
-  write(content: WriteContent, options?: WriteOptions): Promise<BucketFile>;
+  write(content: WriteContent, options?: WriteOptions): Promise<this>;
 
   /** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
    * The copy keeps the type, cache headers and metadata.
@@ -101,9 +113,9 @@ export interface BucketFile {
    */
   rename(name: string, opts?: ReadOptions): Promise<BucketFile>;
   /** Deletes the file, resolving to it. Alias: `unlink()` */
-  remove(opts?: ReadOptions): Promise<BucketFile>;
+  remove(opts?: ReadOptions): Promise<this>;
   /** Alias of `remove()` (Bun `S3File.unlink()`) */
-  unlink(opts?: ReadOptions): Promise<BucketFile>;
+  unlink(opts?: ReadOptions): Promise<this>;
 
   /**
    * A read-only view of a byte range of this file, like `Blob.slice()`:
@@ -113,45 +125,45 @@ export interface BucketFile {
    * and `info().size` reports the clamped slice length. Ranges compose.
    * Methods that change the file or give a URL to it throw on a slice.
    */
-  slice(start: number, end?: number): BucketFile;
+  slice(start: number, end?: number): this;
 
   /** Returns a web `ReadableStream` of the file content. Both readers are
    * synchronous and fetch lazily, so a signal has to be given up front here
    * rather than awaited on. */
   stream(opts?: ReadOptions): ReadableStream;
-  /** Returns a Node.js `ReadableStream` of the file content */
-  nodeReadable(opts?: ReadOptions): NodeJS.ReadableStream;
+  /** Returns a Node.js `Readable` of the file content */
+  nodeReadable(opts?: ReadOptions): Readable;
   /** Returns a web `WritableStream` that writes to this file */
   writable(options?: WriteOptions): WritableStream;
-  /** Returns a Node.js `WritableStream` that writes to this file */
-  nodeWritable(options?: WriteOptions): NodeJS.WritableStream;
+  /** Returns a Node.js `Writable` that writes to this file */
+  nodeWritable(options?: WriteOptions): Writable;
 
   /** Returns the permanent public URL, or `null` when the provider has no
    * public URL for this file. The URL only answers if the bucket or object
    * is configured publicly readable. */
   publicUrl(): Promise<string | null>;
   /** Returns a time-limited signed URL for downloading the file */
-  signedUrl(opts: { expires: number | string }): Promise<string | null>;
+  signedUrl(opts?: UrlOptions): Promise<Read>;
   /** Returns a time-limited signed URL for uploading to this file path */
-  uploadUrl(opts: { expires: number | string }): Promise<string | null>;
+  uploadUrl(opts?: UrlOptions): Promise<Write>;
 }
 
 /** A bucket (or container) that holds files */
-export interface Bucket {
+export interface Bucket<F extends BucketFile = BucketFile> {
   /** Provider type: "S3", "R2", "GCS", "Azure", "B2", "FS"
    * or "Memory". Always set, and always equal to `info().type`
    * and to the name that the library exports the provider with. */
-  type: string;
+  readonly type: string;
 
   /** Returns metadata about the bucket */
   info(opts?: ReadOptions): Promise<BucketInfo>;
   /** Lists all files in the bucket, optionally filtered by a `RegExp`. */
-  list(filter?: RegExp, opts?: ReadOptions): Promise<BucketFile[]>;
+  list(filter?: RegExp, opts?: ReadOptions): Promise<F[]>;
   /**
    * Lazily iterates files, streaming provider pages as they arrive (bounded
    * memory, supports early `break`). Optionally filtered by a `RegExp`.
    */
-  scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<BucketFile>;
+  scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F>;
   /**
    * Deletes every file matching the filter, returning the deleted files.
    * The filter is required and must be a `RegExp`: use `.remove(/./)` to empty
@@ -161,21 +173,52 @@ export interface Bucket {
    * Files already gone count as removed. If any other cannot be removed, it
    * still tries the rest and then throws, with `err.removed` and `err.failed`.
    */
-  remove(filter: RegExp, opts?: ReadOptions): Promise<BucketFile[]>;
+  remove(filter: RegExp, opts?: ReadOptions): Promise<F[]>;
   /** Returns the number of files matching the optional filter */
   count(filter?: RegExp, opts?: ReadOptions): Promise<number>;
   /** Returns a file handle for the given path (does not check existence) */
-  file(name: string): BucketFile;
+  file(name: string): F;
   /**
    * Writes the content under a random file name, resolving to the new file.
    * The extension comes from `options.type`, or from a name the content
    * carries of its own (a `File`, or a file from any bucket).
    */
-  create(content: WriteContent, options?: WriteOptions): Promise<BucketFile>;
+  create(content: WriteContent, options?: WriteOptions): Promise<F>;
   /** Returns a folder: a copy of this bucket scoped to the given path prefix */
-  folder(path: string): Bucket;
+  folder(path: string): this;
   /** Iterates over all files in the bucket */
-  [Symbol.asyncIterator](): AsyncIterator<BucketFile>;
+  [Symbol.asyncIterator](): AsyncIterator<F>;
+}
+
+/** What `S3()` returns. */
+export interface S3Bucket extends Bucket<BucketFile<string, string>> {
+  readonly type: "S3";
+}
+/** What `R2()` returns. */
+export interface R2Bucket extends Bucket<BucketFile<string, string>> {
+  readonly type: "R2";
+}
+/** What `GCS()` returns. */
+export interface GCSBucket extends Bucket {
+  readonly type: "GCS";
+}
+/** What `Azure()` returns. */
+export interface AzureBucket extends Bucket {
+  readonly type: "Azure";
+}
+/** What `B2()` returns. */
+export interface B2Bucket extends Bucket<BucketFile<string, null>> {
+  readonly type: "B2";
+}
+/** What `FS()` returns. */
+export interface FSBucket extends Bucket<BucketFile<null, null>> {
+  readonly type: "FS";
+  /** The folder in the disk, including the path of any `folder()`. */
+  readonly path: string;
+}
+/** What `Memory()` returns. */
+export interface MemoryBucket extends Bucket<BucketFile<null, null>> {
+  readonly type: "Memory";
 }
 
 export interface S3Auth {

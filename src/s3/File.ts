@@ -36,9 +36,11 @@ export interface S3Context extends FileContext {
 }
 
 // AWS bucket names are unique across its regions and endpoints, except that
-// GovCloud has its own namespace. Anywhere else the endpoint is part of it.
+// GovCloud and China have their own. Anywhere else the endpoint is part of it.
 const bucketId = ({ url, config }: S3Context): string => {
-  if (!new URL(url).host.endsWith(".amazonaws.com")) return address(url);
+  const { host } = new URL(url);
+  if (host.endsWith(".amazonaws.com.cn")) return `aws-cn/${config.name}`;
+  if (!host.endsWith(".amazonaws.com")) return address(url);
   return `${config.region.startsWith("us-gov-") ? "aws-gov" : "aws"}/${config.name}`;
 };
 
@@ -46,6 +48,10 @@ export const makeUrl = (ctx: S3Context, path = ""): string =>
   path ? `${ctx.url}/${encodeKey(path)}` : ctx.url;
 
 export class S3LikeFile extends BaseFile<S3Context, string> {
+  get #http(): Http {
+    return this.ctx.http.for(this.path);
+  }
+
   #url(path: string): string {
     return makeUrl(this.ctx, path);
   }
@@ -55,14 +61,14 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   }
 
   protected async fetch(opts?: ReadOptions): Promise<Response> {
-    return this.ctx.http.get(this.#url(this.path), {
+    return this.#http.get(this.#url(this.path), {
       headers: rangeHeaders(this.range),
       signal: opts?.signal,
     });
   }
 
   protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
-    const res = await this.ctx.http.head(this.#url(this.path), {
+    const res = await this.#http.head(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404],
       what: "HEAD",
@@ -82,7 +88,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   }
 
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    await this.ctx.http.put(this.#url(this.path), {
+    await this.#http.put(this.#url(this.path), {
       body: data,
       headers: this.#putHeaders(options),
       signal: options.signal,
@@ -94,7 +100,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     return multipartS3({
       provider: this.provider,
       url: makeUrl(this.ctx, this.path),
-      http: this.ctx.http,
+      http: this.#http,
       headers: this.#putHeaders(options),
       single: (data) => this.put(data, options),
       signal: options.signal,
@@ -102,7 +108,9 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   }
 
   protected async copy(key: string, opts?: ReadOptions): Promise<void> {
-    const res = await this.ctx.http.put(this.#url(key), {
+    // S3 refuses a copy onto itself that changes nothing.
+    if (key === this.path) return super.copy(key, opts);
+    const res = await this.#http.put(this.#url(key), {
       headers: {
         "x-amz-copy-source": `/${this.ctx.config.name}/${encodeKey(this.path)}`,
       },
@@ -121,7 +129,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
 
   protected async delete(opts?: ReadOptions): Promise<void> {
     // Already gone is success: removing a path twice is a no-op
-    await this.ctx.http.delete(this.#url(this.path), {
+    await this.#http.delete(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404, 204],
       what: "DELETE",

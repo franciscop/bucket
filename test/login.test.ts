@@ -63,7 +63,7 @@ describe("aborting while it logs in", () => {
 
 describe("Azure Managed Identity", () => {
   restoreFetch();
-  const KEYS = ["IDENTITY_ENDPOINT", "IDENTITY_HEADER"];
+  const KEYS = ["IDENTITY_ENDPOINT", "IDENTITY_HEADER", "AZURE_CLIENT_ID"];
   const before = KEYS.map((key) => [key, process.env[key]] as const);
   beforeEach(() => KEYS.forEach((key) => delete process.env[key]));
   afterEach(() => {
@@ -107,5 +107,13 @@ describe("Azure Managed Identity", () => {
       "http://localhost:4141/msi/token?api-version=2019-08-01&resource=https://storage.azure.com/",
     );
     expect(headers.get("x-identity-header")).toBe("guid");
+  });
+
+  it("asks for the identity in AZURE_CLIENT_ID, on both", async () => {
+    process.env.AZURE_CLIENT_ID = "my-id";
+    expect((await login()).url).toEndWith("&client_id=my-id");
+    process.env.IDENTITY_ENDPOINT = "http://localhost:4141/msi/token";
+    process.env.IDENTITY_HEADER = "guid";
+    expect((await login()).url).toEndWith("&client_id=my-id");
   });
 });

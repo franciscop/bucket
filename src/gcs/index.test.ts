@@ -635,18 +635,18 @@ describe("GCS file().copyTo()", () => {
     globalThis.fetch = originalFetch;
   });
 
-  it("sends a POST to the copyTo endpoint", async () => {
+  it("sends a POST to the rewriteTo endpoint", async () => {
     const bucket = GCS(TEST_BUCKET);
     let capturedMethod: string | undefined;
     let capturedUrl: string | undefined;
     globalThis.fetch = withTokenMock((url, init) => {
       capturedMethod = init?.method;
       capturedUrl = url as string;
-      return Promise.resolve(makeResponse(null, 200));
+      return Promise.resolve(makeResponse(`{"done":true}`, 200));
     }) as typeof fetch;
     await bucket.file("src.txt").copyTo("dst.txt");
     expect(capturedMethod).toBe("POST");
-    expect(capturedUrl).toContain("copyTo");
+    expect(capturedUrl).toContain("rewriteTo");
     expect(capturedUrl).toContain("dst.txt");
   });
 });
@@ -665,7 +665,7 @@ describe("GCS file().moveTo()", () => {
     const methods: string[] = [];
     globalThis.fetch = withTokenMock((_, init) => {
       methods.push(init?.method ?? "GET");
-      return Promise.resolve(makeResponse(null, 204));
+      return Promise.resolve(makeResponse(`{"done":true}`, 200));
     }) as typeof fetch;
     await bucket.file("src.txt").moveTo("dst.txt");
     expect(methods).toContain("POST");
@@ -687,7 +687,7 @@ describe("GCS file().rename()", () => {
     const capturedUrls: string[] = [];
     globalThis.fetch = withTokenMock((url) => {
       capturedUrls.push(url as string);
-      return Promise.resolve(makeResponse(null, 204));
+      return Promise.resolve(makeResponse(`{"done":true}`, 200));
     }) as typeof fetch;
     await bucket.file("dir/old.txt").rename("new.txt");
     expect(

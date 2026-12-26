@@ -4,10 +4,8 @@
 
 import BucketError from "../lib/BucketError.ts";
 import { escapeXml, extractTags, getTag } from "../lib/xml.ts";
-import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
-import type { Http } from "../lib/http.ts";
-
-export const S3_PART_SIZE = 8 * 1024 * 1024;
+import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
+import { retry, type Http } from "../lib/http.ts";
 
 export interface S3MultipartOptions {
   provider: string;
@@ -41,20 +39,35 @@ function request(
   });
 }
 
+/** The ones that S3 can send after answering 200, which may work later. */
+const TEMPORARY: Record<string, number> = {
+  InternalError: 500,
+  ServiceUnavailable: 503,
+  SlowDown: 503,
+};
+
 /** S3 can answer 200 with an <Error> body, so only the body tells. */
 export function assertDone(xml: string, provider: string, what: string): void {
   if (!extractTags(xml, "Error").length) return;
+  const code = getTag(xml, "Code");
   throw new BucketError(
-    `${provider} ${what} error: ${getTag(xml, "Message") || getTag(xml, "Code")}`,
-    { provider },
+    `${provider} ${what} error: ${getTag(xml, "Message") || code}`,
+    { provider, status: TEMPORARY[code] },
   );
 }
 
 export default function multipartS3(
   o: S3MultipartOptions,
 ): ChunkedTarget<string, string> {
+  let size = 0;
+  /** Whether the file is there, with the size of this upload. */
+  const isStored = async () => {
+    const res = await o.http.head(o.url, { signal: o.signal });
+    return Number(res.headers.get("content-length")) === size;
+  };
+
   return {
-    partSize: S3_PART_SIZE,
+    partSize: PART_SIZE,
     single: o.single,
 
     async start() {
@@ -82,6 +95,7 @@ export default function multipartS3(
       );
       const etag = res.headers.get("etag") ?? "";
       await res.text();
+      size += data.length;
       return etag;
     },
 
@@ -95,8 +109,19 @@ export default function multipartS3(
           )
           .join("") +
         "</CompleteMultipartUpload>";
-      const res = await request(o, "POST", { uploadId }, body);
-      assertDone(await res.text(), o.provider, "multipart complete");
+      let retrying = false;
+      await retry(async () => {
+        try {
+          const res = await request(o, "POST", { uploadId }, body);
+          assertDone(await res.text(), o.provider, "multipart complete");
+        } catch (err) {
+          // The first try did finish it, and only its answer was lost.
+          const gone = err instanceof BucketError && err.status === 404;
+          if (retrying && gone && (await isStored().catch(() => false))) return;
+          retrying = true;
+          throw err;
+        }
+      }, o.signal);
     },
 
     async abort(uploadId) {

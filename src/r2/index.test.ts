@@ -78,6 +78,16 @@ describe("R2 endpoint config", () => {
     expect(bucket.type).toBe("R2");
   });
 
+  it("accepts an account with the url of its jurisdiction", async () => {
+    const url = `https://${TEST_ACCOUNT}.eu.r2.cloudflarestorage.com`;
+    const bucket = CloudflareR2(TEST_NAME, {
+      ...creds,
+      account: TEST_ACCOUNT,
+      url,
+    });
+    expect((await bucket.info()).url).toBe(`${url}/${TEST_NAME}`);
+  });
+
   it("throws when the account and the url disagree", () => {
     let code: string | undefined;
     try {

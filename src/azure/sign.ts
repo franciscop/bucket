@@ -98,11 +98,8 @@ export async function presignAzure({
   permission,
   expires,
 }: PresignAzureOptions): Promise<string> {
-  const now = new Date();
-  const expiry = new Date(now.getTime() + expires * 1000);
-  const format = (d: Date) => d.toISOString().replace(/\.\d+Z$/, "Z");
-  const start = format(now);
-  const end = format(expiry);
+  const expiry = new Date(Date.now() + expires * 1000);
+  const end = expiry.toISOString().replace(/\.\d+Z$/, "Z");
 
   // The resource names the blob unencoded; only the returned URL is encoded.
   const canonicalizedResource = `/blob/${account}/${container}/${path}`;
@@ -111,7 +108,7 @@ export async function presignAzure({
 
   const stringToSign = [
     permission,
-    start,
+    "", // no start, or a clock ahead of Azure's makes a URL not valid yet
     end,
     canonicalizedResource,
     "", // identifier
@@ -133,7 +130,6 @@ export async function presignAzure({
 
   const params = new URLSearchParams({
     sv: "2020-10-02",
-    st: start,
     se: end,
     sr: "b",
     sp: permission,

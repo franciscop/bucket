@@ -257,6 +257,14 @@ describe("writeChunked (buffered bodies)", () => {
     expect(Buffer.compare(Buffer.concat(t.buffers), input)).toBe(0);
   });
 
+  it("sends the parts of a large buffer without copying them", async () => {
+    const t = makeTarget();
+    const input = pattern(250);
+    await writeChunked(t.target, input);
+    expect(t.buffers[0].buffer).toBe(input.buffer);
+    expect(t.buffers[1].buffer).toBe(input.buffer);
+  });
+
   it("a failing part aborts and propagates", async () => {
     const t = makeTarget();
     t.setFailPart(1);
@@ -314,6 +322,36 @@ describe("chunkedWritable: reused buffers", () => {
       const sent = t.getSingle() ?? Buffer.concat(t.buffers);
       expect(Buffer.compare(sent, input)).toBe(0);
     }
+  });
+});
+
+describe("chunkedWritable: chunks of any size", () => {
+  it("sends the same bytes however they were split", async () => {
+    const input = pattern(300_001).map((byte, i) => byte ^ (i >> 8));
+    const sizes = [1, 2, 7, 0, 100, 3000, 65_535, 65_536, 65_537, 90_000];
+    for (const part of [100_000, 1_000_000])
+      for (const split of [() => 1, (i: number) => sizes[i % sizes.length]]) {
+        const t = makeTarget(part);
+        const writer = chunkedWritable(t.target).getWriter();
+        for (let i = 0, at = 0; at < input.length; i++) {
+          const chunk = input.slice(at, at + split(i));
+          await writer.write(chunk);
+          at += chunk.length;
+          chunk.fill(0);
+        }
+        await writer.close();
+        const sent = t.getSingle() ?? Buffer.concat(t.buffers);
+        expect(Buffer.compare(sent, input)).toBe(0);
+        expect(t.buffers.slice(0, -1).every((b) => b.length === part)).toBe(
+          true,
+        );
+      }
+  });
+
+  it("does not hold more memory than a small file needs", async () => {
+    const t = makeTarget();
+    await pump(chunkedWritable(t.target), [pattern(10)]);
+    expect(t.getSingle()!.buffer.byteLength).toBe(10);
   });
 });
 

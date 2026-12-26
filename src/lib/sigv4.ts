@@ -9,7 +9,7 @@ import { hmacSha256, sha256hex, toHex } from "./webcrypto.ts";
 export const basicDate = (): string =>
   new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
 
-/** Servers refuse a URL signed with V4 for longer than a week. */
+/** S3, R2, GCS and B2 refuse to sign a URL for longer than a week. */
 export function assertWeek(provider: string, seconds: number): void {
   if (seconds > 7 * 24 * 3600)
     throw new BucketError(

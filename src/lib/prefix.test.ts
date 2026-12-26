@@ -135,3 +135,19 @@ describe("scope (inside a folder)", () => {
     expect(s.test("outside/app.css")).toBe(false);
   });
 });
+
+describe("destKey: destinations that are a folder", () => {
+  it("needs the final slash to go into one", () => {
+    expect(destKey("docs", "./", "a.txt")).toBe("docs/a.txt");
+    expect(destKey("docs", "../", "a.txt")).toBe("a.txt");
+    expect(destKey("docs", "new/", "a.txt")).toBe("docs/new/a.txt");
+    expect(destKey("docs", "/", "a.txt")).toBe("a.txt");
+    expect(destKey("docs", ".hidden", "a.txt")).toBe("docs/.hidden");
+    expect(destKey("docs", "b..", "a.txt")).toBe("docs/b..");
+  });
+
+  it("refuses the ones that would name a file like a folder", () => {
+    for (const dest of ["", ".", "..", "sub/.", "a/b/..", "/."])
+      expect(() => destKey("docs/deep", dest, "a.txt")).toThrow("Invalid path");
+  });
+});

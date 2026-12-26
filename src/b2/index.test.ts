@@ -1,7 +1,7 @@
 // This test only covers the things specific for this bucket;
 // any shared API test is under test/index.test.ts at the root
 
-import BackBlaze from "./index.ts";
+import Backblaze from "./index.ts";
 import {
   makeResponse,
   mockFetch,
@@ -64,9 +64,9 @@ function withAuthMock(
 // Create a bucket with mocked auth, await init, then hand control to caller.
 async function makeBucket(
   handler?: FetchHandler,
-): Promise<ReturnType<typeof BackBlaze>> {
+): Promise<ReturnType<typeof Backblaze>> {
   mockFetch(withAuthMock(handler));
-  const bucket = BackBlaze("test-bucket", {
+  const bucket = Backblaze("test-bucket", {
     id: "test-id",
     secret: "test-key",
   });
@@ -159,7 +159,7 @@ describe("B2 token refresh", () => {
     // An abort rejects rather than returning 401, so the retry must not fire:
     // re-authorizing for a request nobody is waiting for is a wasted trip.
     const m = mockExpiry();
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await bucket.list();
     expect(m.counts.auths).toBe(1);
 
@@ -180,7 +180,7 @@ describe("B2 token refresh", () => {
 
   it("re-authorizes and retries, so the caller sees no error", async () => {
     const m = mockExpiry();
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await bucket.list();
     expect(m.counts.auths).toBe(1);
 
@@ -193,7 +193,7 @@ describe("B2 token refresh", () => {
 
   it("re-authorizes once for concurrent expired requests", async () => {
     const m = mockExpiry();
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await bucket.list();
     m.expire("tok-1");
     await Promise.all([
@@ -207,7 +207,7 @@ describe("B2 token refresh", () => {
 
   it("shares the refresh between a bucket and its folders", async () => {
     const m = mockExpiry();
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     const folder = bucket.folder("photos"); // cloned before any refresh
     await bucket.list();
 
@@ -252,7 +252,7 @@ describe("B2 token refresh", () => {
       }
       return Promise.resolve(makeResponse("{}"));
     });
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.file("x.txt").write("hi")).rejects.toThrow(/401/);
     expect(auths).toBe(1);
   });
@@ -288,7 +288,7 @@ describe("B2 bucket resolution at auth", () => {
       return Promise.resolve(makeResponse("{}"));
     });
 
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     const info = await bucket.info();
     expect(info.id).toBe("resolved-id");
     expect(info.name).toBe("test-bucket");
@@ -302,13 +302,13 @@ describe("B2 bucket resolution at auth", () => {
       ...UNRESTRICTED_AUTH,
       allowed: { ...UNRESTRICTED_AUTH.allowed, capabilities: ["listFiles"] },
     });
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow(/listBuckets/);
   });
 
   it("asks for a bucket name when the key does not imply one", async () => {
     withAuth(UNRESTRICTED_AUTH);
-    const bucket = BackBlaze("", CREDS);
+    const bucket = Backblaze("", CREDS);
     await expect(bucket.info()).rejects.toThrow(/needs a bucket name/);
   });
 
@@ -318,7 +318,7 @@ describe("B2 bucket resolution at auth", () => {
         return Promise.resolve(makeResponse(JSON.stringify({ buckets: [] })));
       return Promise.resolve(makeResponse("{}"));
     });
-    const bucket = BackBlaze("missing-bucket", CREDS);
+    const bucket = Backblaze("missing-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow(
       /"missing-bucket" does not exist/,
     );
@@ -328,7 +328,7 @@ describe("B2 bucket resolution at auth", () => {
     // Silently using the key's own bucket would send writes and reads to
     // different buckets, so this must fail loudly instead.
     withAuth(AUTH_RESPONSE);
-    const bucket = BackBlaze("some-other-bucket", CREDS);
+    const bucket = Backblaze("some-other-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow(
       /restricted to the bucket "test-bucket"/,
     );
@@ -336,7 +336,7 @@ describe("B2 bucket resolution at auth", () => {
 
   it("adopts the restricted key's bucket name when none is given", async () => {
     withAuth(AUTH_RESPONSE);
-    const bucket = BackBlaze("", CREDS);
+    const bucket = Backblaze("", CREDS);
     const info = await bucket.info();
     expect(info.name).toBe("test-bucket");
     expect(info.id).toBe("test-bucket-id");
@@ -351,7 +351,7 @@ describe("B2 bucket resolution at auth", () => {
       calls++;
       return Promise.resolve(makeResponse("{}"));
     });
-    BackBlaze("test-bucket", CREDS);
+    Backblaze("test-bucket", CREDS);
     expect(calls).toBe(0);
   });
 
@@ -361,14 +361,14 @@ describe("B2 bucket resolution at auth", () => {
       auths++;
       return Promise.resolve(makeResponse(JSON.stringify(AUTH_RESPONSE)));
     });
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await Promise.all([bucket.info(), bucket.folder("a").info()]);
     expect(auths).toBe(1);
   });
 
   it("logs in again after a network failure", async () => {
     mockFetch(() => Promise.reject(new TypeError("fetch failed")));
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow("fetch failed");
     withAuth(AUTH_RESPONSE);
     expect((await bucket.info()).name).toBe("test-bucket");
@@ -376,7 +376,7 @@ describe("B2 bucket resolution at auth", () => {
 
   it("logs in again after a server error", async () => {
     mockFetch(() => Promise.resolve(makeResponse("busy", 503)));
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow(/B2 authorize error: 503/);
     withAuth(AUTH_RESPONSE);
     expect((await bucket.info()).name).toBe("test-bucket");
@@ -388,7 +388,7 @@ describe("B2 bucket resolution at auth", () => {
       auths++;
       return Promise.resolve(makeResponse("nope", 401));
     });
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     for (const b of [bucket, bucket, bucket.folder("a")])
       await expect(b.info()).rejects.toThrow(/B2 authorize error: 401/);
     expect(auths).toBe(1);
@@ -406,7 +406,7 @@ describe("B2 bucket resolution at auth", () => {
           : makeResponse("nope", 401),
       );
     });
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.list()).rejects.toThrow(/401/);
     await expect(bucket.list()).rejects.toThrow(/401/);
     expect(auths).toBe(2);
@@ -414,7 +414,7 @@ describe("B2 bucket resolution at auth", () => {
 
   it("surfaces a failed authorization instead of a later confusing error", async () => {
     mockFetch(() => Promise.resolve(makeResponse("nope", 401)));
-    const bucket = BackBlaze("test-bucket", CREDS);
+    const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow(/B2 authorize error: 401/);
   });
 });
@@ -923,7 +923,7 @@ describe("B2 file().publicUrl()", () => {
 
   it("uses a configured publicUrl instead of the download base", async () => {
     mockFetch(withAuthMock());
-    const bucket = BackBlaze("test-bucket", {
+    const bucket = Backblaze("test-bucket", {
       id: "test-id",
       secret: "test-key",
       publicUrl: "https://cdn.example.com/",
@@ -1056,7 +1056,7 @@ describe("B2 file().rename()", () => {
   it("throws when given a name with a slash", async () => {
     const originalFetch = globalThis.fetch;
     mockFetch(withAuthMock());
-    const bucket = BackBlaze("test-bucket", {
+    const bucket = Backblaze("test-bucket", {
       id: "test-id",
       secret: "test-key",
     });

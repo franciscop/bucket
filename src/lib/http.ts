@@ -3,6 +3,7 @@
 // `authorize` (SigV4, Azure SharedKey, a bearer token, a B2 session), so the
 // abort handling, the retry policy and the error shape are written once.
 import BucketError from "./BucketError.ts";
+import { getTag, unescapeXml } from "./xml.ts";
 import { abortable, rethrow, throwIfAborted } from "./abort.ts";
 
 export interface HttpRequest {
@@ -33,8 +34,9 @@ export interface SendOptions {
 }
 
 // Transient by nature: the same request a moment later may well succeed.
-// A 429 or a 5xx is the server asking to be left alone briefly.
-const RETRIABLE = new Set([429, 500, 502, 503, 504]);
+// A 408 is a request that arrived too slowly, and a 429 or a 5xx is the server
+// asking to be left alone briefly.
+const RETRIABLE = new Set([408, 429, 500, 502, 503, 504]);
 // Only replayable methods. Bodies here are always strings or bytes (a
 // chunked upload sends one Uint8Array per part), so re-sending is always safe.
 const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE"]);
@@ -42,9 +44,7 @@ const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE"]);
 /** Whether the same request may work a moment later. */
 export const isTransient = (err: unknown): boolean =>
   err instanceof BucketError &&
-  (err.code === "NETWORK" ||
-    err.status === 408 ||
-    RETRIABLE.has(err.status ?? 0));
+  (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
 
 /** Waits before another attempt, or until aborted. Exponential with jitter, so
  * clients throttled together do not all come back at once. */
@@ -109,7 +109,9 @@ export async function request(
   const signal = init.signal ?? undefined;
   const fail = (err: unknown) => connectionError(err, provider, what, signal);
   throwIfAborted(signal);
-  const res = await fetch(url, init).catch(fail);
+  // Following one can turn a write into a GET with no body, which succeeds, and
+  // takes the content and the session token to another host.
+  const res = await fetch(url, { redirect: "manual", ...init }).catch(fail);
   for (const method of ["text", "json", "arrayBuffer", "blob"] as const) {
     const read = res[method].bind(res) as () => Promise<unknown>;
     Object.defineProperty(res, method, {
@@ -124,18 +126,61 @@ export async function request(
   return res;
 }
 
-/** Throws unless the response is 2xx or explicitly allowed. */
-export function checkStatus(
+/** Where a response redirects to, without the query since it can be signed. */
+function redirection(res: Response): string {
+  const location = res.headers.get("location");
+  if (!location || res.status < 300 || res.status > 399) return "";
+  const { origin, pathname } = new URL(location, res.url || "http://unknown");
+  return `, a redirect to ${origin}${pathname}. Redirects are not followed, so change the "url" option to match`;
+}
+
+const parseJson = (text: string) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+/** The code and message that the provider gave for an error. Only those, since
+ * the rest of a signature error has what was signed. */
+async function reasonOf(res: Response): Promise<string> {
+  const body = await res.text().catch((err) => {
+    if (err instanceof BucketError && err.code === "ABORTED") throw err;
+    return "";
+  });
+  const json = parseJson(body);
+  const { code, message } = json
+    ? {
+        code: json.error?.errors?.[0]?.reason ?? json.code,
+        message: json.error?.message ?? json.message,
+      }
+    : {
+        // A HEAD has no body, and only Azure repeats the code in a header.
+        code: getTag(body, "Code") || res.headers.get("x-ms-error-code"),
+        message: unescapeXml(getTag(body, "Message")),
+      };
+  // Azure adds more lines, with the id and time of the request.
+  const text = String(message || "").split("\n")[0];
+  const reason = [code, text].filter(Boolean).join(", ");
+  return reason && `: ${reason}`;
+}
+
+/** Throws unless the response is 2xx or in `ok`. */
+export async function checkStatus(
   res: Response,
   provider: string,
   what: string,
-  ...ok: number[]
-): Response {
+  ok: number[] = [],
+  path?: string,
+): Promise<Response> {
   if (res.ok || ok.includes(res.status)) return res;
-  throw new BucketError(`${provider} ${what} error: ${res.status}`, {
-    provider,
-    status: res.status,
-  });
+  const file = path ? ` for "${path}"` : "";
+  const reason = redirection(res) || (await reasonOf(res));
+  throw new BucketError(
+    `${provider} ${what} error: ${res.status}${file}${reason}`,
+    { provider, status: res.status },
+  );
 }
 
 export interface HttpOptions {
@@ -151,9 +196,16 @@ export interface HttpOptions {
 
 export class Http {
   #opts: HttpOptions;
+  #path?: string;
 
-  constructor(opts: HttpOptions) {
+  constructor(opts: HttpOptions, path?: string) {
     this.#opts = opts;
+    this.#path = path;
+  }
+
+  /** The same one, with the file that its errors name. */
+  for(path: string): Http {
+    return new Http(this.#opts, path);
   }
 
   get(url: string, options?: SendOptions): Promise<Response> {
@@ -241,7 +293,8 @@ export class Http {
             res,
             provider,
             options.what ?? method,
-            ...(options.ok ?? []),
+            options.ok,
+            this.#path,
           );
     }
   }

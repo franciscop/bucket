@@ -6,25 +6,20 @@ import {
 } from "../lib/config.ts";
 import { env } from "../lib/env.ts";
 
-const {
-  AZURE_ACCOUNT: ENV_ACCOUNT,
-  AZURE_KEY: ENV_KEY,
-  AZURE_URL: ENV_URL,
-  AZURE_PUBLIC_URL: ENV_PUBLIC_URL,
-  AZURE_CONNECTION_STRING: ENV_CONNECTION_STRING,
-} = env;
-
 export interface AzureConfig {
   /** Storage account name (falls back to `AZURE_ACCOUNT`) */
   account?: string;
   /** Base64-encoded storage account key (falls back to `AZURE_KEY`).
    * Omit to use Managed Identity (Azure VMs, App Service, Container Apps, etc.) */
   key?: string;
+  /** Client id of a user-assigned Managed Identity (falls back to
+   * `AZURE_CLIENT_ID`). Without it Azure uses the system-assigned one. */
+  clientId?: string;
   /** Override the blob host (falls back to `AZURE_URL`). Use for the Azurite
    * emulator or sovereign clouds, e.g. `http://127.0.0.1:10000/devstoreaccount1`. */
   url?: string;
   /** Full Azure connection string (falls back to `AZURE_CONNECTION_STRING`).
-   * When present, its account, key, and BlobEndpoint are used. */
+   * Its account, key, and BlobEndpoint or EndpointSuffix are used. */
   connectionString?: string;
   /** Public origin the container is served from, e.g. a Front Door domain
    * (falls back to `AZURE_PUBLIC_URL`). Used by `file.publicUrl()`. */
@@ -37,6 +32,8 @@ export interface AzureResolved {
   container: string;
   /** "" means Managed Identity. */
   key: string;
+  /** The Managed Identity to use; "" means the system-assigned one. */
+  clientId: string;
   /** Blob host including the account path; "" means the public cloud. */
   url: string;
   publicUrl: string;
@@ -62,12 +59,16 @@ function parseConnectionString(cs: string) {
     const idx = part.indexOf("=");
     if (idx !== -1) map[part.slice(0, idx)] = part.slice(idx + 1);
   }
+  const account = map["AccountName"] ?? "";
+  const suffix = map["EndpointSuffix"];
   return {
-    account: map["AccountName"] ?? "",
+    account,
     key: map["AccountKey"] ?? "",
     // Honoured by emulators (Azurite) and custom/sovereign clouds. When present
     // it already includes the account path, e.g. http://127.0.0.1:10000/devstoreaccount1
-    url: map["BlobEndpoint"],
+    url:
+      map["BlobEndpoint"] ||
+      (suffix ? `https://${account}.blob.${suffix}` : undefined),
   };
 }
 
@@ -88,7 +89,7 @@ export function resolveConfig(
   const passed = [config.account, config.key, config.connectionString].some(
     (value) => value !== undefined,
   );
-  const cs = passed ? config.connectionString : ENV_CONNECTION_STRING;
+  const cs = passed ? config.connectionString : env.AZURE_CONNECTION_STRING;
   const parsed = cs ? parseConnectionString(cs) : null;
   if (parsed && !(parsed.account && parsed.key))
     invalidConfig(
@@ -101,8 +102,10 @@ export function resolveConfig(
     );
   const account = parsed
     ? parsed.account
-    : ((passed ? config.account : ENV_ACCOUNT) ?? "");
-  const key = parsed ? parsed.key : ((passed ? config.key : ENV_KEY) ?? "");
+    : ((passed ? config.account : env.AZURE_ACCOUNT) ?? "");
+  const key = parsed
+    ? parsed.key
+    : ((passed ? config.key : env.AZURE_KEY) ?? "");
   if (passed && !parsed && !account)
     invalidConfig(
       'Azure needs an "account" when passing a "key". ' +
@@ -114,13 +117,17 @@ export function resolveConfig(
     );
   const url = origin(
     "Azure url",
-    parsed ? config.url || parsed.url : (config.url ?? ENV_URL),
+    parsed ? config.url || parsed.url : (config.url ?? env.AZURE_URL),
   );
   if (account) assertName("Azure account", account);
   else if (key || !url)
     invalidConfig('Azure needs an "account", as an option or in AZURE_ACCOUNT');
   if (key && !isBase64(key))
     invalidConfig("Azure key must be the base64 text that Azure gives you");
+  if (key && config.clientId)
+    invalidConfig(
+      'Azure "clientId" is for Managed Identity, so it cannot be used with a key',
+    );
   // A custom url embeds the account, so make sure it agrees with the account.
   if (url && account) {
     const derived = accountFromUrl(url);
@@ -133,10 +140,11 @@ export function resolveConfig(
     account,
     container,
     key,
+    clientId: config.clientId ?? env.AZURE_CLIENT_ID ?? "",
     url,
     publicUrl: publicOrigin(
       "Azure publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL,
+      config.publicUrl ?? env.AZURE_PUBLIC_URL,
     ),
   };
 }

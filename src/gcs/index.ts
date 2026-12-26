@@ -9,16 +9,9 @@ import { Http } from "../lib/http.ts";
 import { assertName, origin, publicOrigin } from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
-import type { BucketInfo } from "../lib/types.ts";
+import type { BucketInfo, GCSBucket } from "../lib/types.ts";
 import { GCSFile, type GCSContext, type GCSObjectMeta } from "./File.ts";
 import { env } from "../lib/env.ts";
-
-const {
-  GCS_BUCKET: ENV_BUCKET,
-  GCS_URL: ENV_URL,
-  GCS_ANONYMOUS: ENV_ANONYMOUS,
-  GCS_PUBLIC_URL: ENV_PUBLIC_URL,
-} = env;
 
 export interface GCSConfig {
   /** Service account email, the `client_email` in its JSON file (falls back to
@@ -52,12 +45,12 @@ function resolveConfig(bucket: string, config: GCSConfig): GCSResolved {
     bucket,
     url: origin(
       "GCS url",
-      config.url || ENV_URL || "https://storage.googleapis.com",
+      config.url || env.GCS_URL || "https://storage.googleapis.com",
     ),
-    anonymous: config.anonymous ?? ENV_ANONYMOUS === "true",
+    anonymous: config.anonymous ?? env.GCS_ANONYMOUS === "true",
     publicUrl: publicOrigin(
       "GCS publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL,
+      config.publicUrl ?? env.GCS_PUBLIC_URL,
     ),
   };
 }
@@ -100,7 +93,7 @@ function gcsContext(config: GCSResolved, own: Partial<GCSAuth>): GCSContext {
   };
 }
 
-class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
+class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
   readonly type = "GCS";
 
   protected make(key: string): GCSFile {
@@ -158,10 +151,10 @@ class GCSBucket extends BaseBucket<GCSContext, GCSFile> {
  * await bucket.file("hello.txt").write("hello");
  */
 export default function GCS(
-  bucket: string = ENV_BUCKET || "",
+  bucket: string = env.GCS_BUCKET || "",
   config: GCSConfig = {},
 ): GCSBucket {
   const resolved = resolveConfig(bucket, config);
   const ctx = gcsContext(resolved, config);
-  return new GCSBucket(ctx);
+  return new GCSInstance(ctx);
 }

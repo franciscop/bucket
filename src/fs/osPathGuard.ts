@@ -8,6 +8,8 @@ import BucketError from "../lib/BucketError.ts";
 // bucket's own root. The anchored spelling is never the only one (drop the
 // leading part, or use "../" from a folder), so nothing becomes unreachable.
 export default function assertNotOsPath(root: string, path: string): void {
+  // Left for the path validation, which has a clear error.
+  if (typeof path !== "string") return;
   if (path !== root && !path.startsWith(root + "/")) return;
   const rest = path.slice(root.length).replace(/^\/+/, "");
   throw new BucketError(

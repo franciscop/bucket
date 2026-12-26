@@ -15,7 +15,8 @@ describe("expiresIn", () => {
   });
 
   it("defaults to an hour", () => {
-    expect(expiresIn({} as { expires: string })).toBe(3600);
+    expect(expiresIn()).toBe(3600);
+    expect(expiresIn({})).toBe(3600);
   });
 
   it.each(["5 minuts", "1h30m", "", "0", "-1h", 0, -60, NaN])(

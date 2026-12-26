@@ -131,3 +131,74 @@ describe("copyTo() on a remote slice", () => {
     });
   }
 });
+
+describe("slice() when the service ignores the range", () => {
+  restoreFetch();
+
+  const text = "abcdefghijklmnopqrstuvwxyz";
+  /** Answers with the whole file, in pieces, counting the ones it sent. */
+  const whole = (size: number, end?: Error) => {
+    const sent = { pieces: 0, cancelled: false };
+    mockFetch(async (url, init) => {
+      if (url.includes("b2_authorize_account")) return Response.json(B2_AUTH);
+      const headers = {
+        "content-type": "text/plain",
+        "content-length": String(text.length),
+      };
+      if (init?.method === "HEAD") return new Response(null, { headers });
+      if (url.includes("/o/") && !url.includes("alt=media"))
+        return Response.json({ size: String(text.length) });
+      let at = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (at >= text.length && end) return controller.error(end);
+          if (at >= text.length) return controller.close();
+          sent.pieces++;
+          const piece = text.slice(at, at + size);
+          at += size;
+          controller.enqueue(new TextEncoder().encode(piece));
+        },
+        cancel: () => void (sent.cancelled = true),
+      });
+      return new Response(body, { headers });
+    });
+    return sent;
+  };
+
+  for (const [name, file] of Object.entries(files))
+    it(`still reads only the slice on ${name}`, async () => {
+      for (const size of [1, 7, 26])
+        for (const [start, end] of [
+          [0, 4],
+          [5, 9],
+          [6, 7],
+          [20],
+          [20, 99],
+          [30, 40],
+          [0],
+          [-4],
+          [-6, -2],
+        ] as [number, number?][]) {
+          whole(size);
+          const slice = file().slice(start, end);
+          const expected = text.slice(start, end);
+          expect(await slice.text()).toBe(expected);
+          expect(await new Response(slice.stream()).text()).toBe(expected);
+        }
+    });
+
+  it("keeps the type, and stops the download at the end of the slice", async () => {
+    const sent = whole(1);
+    const blob = await files.S3().slice(2, 5).blob();
+    expect(await blob.text()).toBe("cde");
+    expect(blob.type).toStartWith("text/plain");
+    expect(sent.cancelled).toBe(true);
+    expect(sent.pieces).toBeLessThan(10);
+  });
+
+  it("fails when the download does", async () => {
+    whole(5, new TypeError("connection lost"));
+    const err = await caught(() => files.S3().slice(3).text());
+    expect(err).toMatchObject({ code: "NETWORK", provider: "S3" });
+  });
+});

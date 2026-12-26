@@ -5,17 +5,10 @@ import deleteObjects, { MAX_DELETE } from "../s3/deleteObjects.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
 import { assertName, publicOrigin, resolveKeys } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
-import type { BucketInfo } from "../lib/types.ts";
+import type { B2Bucket, BucketInfo } from "../lib/types.ts";
 import { B2Session } from "./session.ts";
 import { B2File, type B2Context } from "./File.ts";
 import { env } from "../lib/env.ts";
-
-const {
-  B2_BUCKET: ENV_NAME,
-  B2_APPLICATION_KEY_ID: ENV_ID,
-  B2_APPLICATION_KEY: ENV_KEY,
-  B2_PUBLIC_URL: ENV_PUBLIC_URL,
-} = env;
 
 interface B2Config {
   id?: string;
@@ -56,7 +49,7 @@ function b2Context(
   };
 }
 
-class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
+class BackblazeInstance extends BaseBucket<B2Context, B2File> {
   readonly type = "B2";
 
   protected make(key: string): B2File {
@@ -131,21 +124,21 @@ class BackBlazeInstance extends BaseBucket<B2Context, B2File> {
  * `id` and `secret` come both from the options or both from the environment.
  *
  * @example
- * const bucket = BackBlaze("my-bucket", { id: "keyId", secret: "appKey" });
+ * const bucket = Backblaze("my-bucket", { id: "keyId", secret: "appKey" });
  * await bucket.file("hello.txt").write("hello");
  */
-export default function BackBlaze(
-  name: string = ENV_NAME || "",
-  { id, secret, publicUrl = ENV_PUBLIC_URL || "" }: B2Config = {},
-): BackBlazeInstance {
+export default function Backblaze(
+  name: string = env.B2_BUCKET || "",
+  { id, secret, publicUrl = env.B2_PUBLIC_URL || "" }: B2Config = {},
+): B2Bucket {
   // A key restricted to one bucket already knows its name.
   if (name !== "") assertName("B2 bucket name", name);
   const keys = resolveKeys(
     "B2",
     { id, secret },
-    { id: ENV_ID, secret: ENV_KEY },
+    { id: "B2_APPLICATION_KEY_ID", secret: "B2_APPLICATION_KEY" },
   );
   const session = new B2Session(keys.id, keys.secret, name);
   const ctx = b2Context(session, publicOrigin("B2 publicUrl", publicUrl), keys);
-  return new BackBlazeInstance(ctx);
+  return new BackblazeInstance(ctx);
 }

@@ -109,6 +109,11 @@ const cases: Case[] = [
     method: "put",
     headers: { "Content-Disposition": 'attachment; filename="a  b   c.txt"' },
   },
+  {
+    name: "bucket in the path",
+    url: "https://s3.eu-west-1.amazonaws.com/media.example.com/a b.txt",
+    region: "eu-west-1",
+  },
   { name: "DELETE", url: `${B}/old.txt`, method: "delete" },
   {
     name: "POST DeleteObjects",

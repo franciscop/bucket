@@ -1,11 +1,9 @@
 import { invalidConfig, publicOrigin } from "../lib/config.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/base.ts";
-import type { BucketInfo } from "../lib/types.ts";
+import type { BucketInfo, MemoryBucket } from "../lib/types.ts";
 import { MemoryFile, type MemoryContext } from "./File.ts";
 import { env } from "../lib/env.ts";
-
-const { MEMORY_PUBLIC_URL: ENV_PUBLIC_URL } = env;
 
 export interface MemoryConfig {
   /** Public origin to pretend the bucket is served from (falls back to
@@ -14,7 +12,7 @@ export interface MemoryConfig {
   publicUrl?: string;
 }
 
-class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
+class MemoryInstance extends BaseBucket<MemoryContext, MemoryFile> {
   readonly type = "Memory";
 
   protected make(key: string): MemoryFile {
@@ -36,7 +34,7 @@ class MemoryBucket extends BaseBucket<MemoryContext, MemoryFile> {
 
   protected async page() {
     const keys = [...this.ctx.files.keys()];
-    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
+    return { keys: keys.sort() };
   }
 }
 
@@ -70,12 +68,12 @@ export default function Memory(
     prefix: "",
     publicUrl: publicOrigin(
       "Memory publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL,
+      config.publicUrl ?? env.MEMORY_PUBLIC_URL,
     ),
     // A folder shares this Map; a second Memory() call gets its own, which is
     // what makes instances isolated.
     files: new Map(),
     name,
   };
-  return new MemoryBucket(ctx);
+  return new MemoryInstance(ctx);
 }

@@ -2,13 +2,11 @@ import BucketError from "../lib/BucketError.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { invalidConfig, publicOrigin } from "../lib/config.ts";
 import { BaseBucket } from "../lib/base.ts";
-import type { BucketInfo } from "../lib/types.ts";
+import type { BucketInfo, FSBucket } from "../lib/types.ts";
 import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
 import { FSFile, fsError, TMP_FILE, type FSContext } from "./File.ts";
 import { env } from "../lib/env.ts";
-
-const { FS_PUBLIC_URL: ENV_PUBLIC_URL } = env;
 
 export interface FSConfig {
   /** Public origin the directory is served from, e.g. a static mount like
@@ -49,20 +47,28 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
     };
   }
 
-  // The filesystem has no pagination: readdir returns everything at once.
-  protected async page(prefix: string) {
-    let raw: import("node:fs").Dirent[];
+  // Null when the folder does not exist, or is a file.
+  async #entries(attempt = 1): Promise<import("node:fs").Dirent[] | null> {
     try {
-      raw = await node.fsp.readdir(this.path, {
+      return await node.fsp.readdir(this.path, {
         recursive: true,
         withFileTypes: true,
       });
     } catch (err) {
       const { code } = err as NodeJS.ErrnoException;
-      // ENOTDIR: a folder whose path is a file, so nothing is under it
-      if (code === "ENOENT" || code === "ENOTDIR") return { keys: [] };
-      return fsError(err);
+      if (code !== "ENOENT" && code !== "ENOTDIR") return fsError(err);
+      const stat = await node.fsp.stat(this.path).catch(() => null);
+      if (!stat?.isDirectory()) return null;
+      // Node also fails when a subfolder is deleted while it reads.
+      if (attempt >= 5) return fsError(err);
+      return this.#entries(attempt + 1);
     }
+  }
+
+  // The filesystem has no pagination: readdir returns everything at once.
+  protected async page(prefix: string) {
+    const raw = await this.#entries();
+    if (!raw) return { keys: [] };
     const keys = raw
       .filter((d) => d.isFile() && !TMP_FILE.test(d.name))
       .map((d) => {
@@ -72,7 +78,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
         const rel = node.path.relative(this.path, node.path.join(dir, d.name));
         return prefix + rel.split(node.path.sep).join("/");
       });
-    return { keys: keys.sort((a, b) => a.localeCompare(b)) };
+    return { keys: keys.sort() };
   }
 }
 
@@ -96,7 +102,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
 export default function FileSystem(
   path: string,
   config: FSConfig = {},
-): FileSystemBucket {
+): FSBucket {
   if (!node.fs || !node.path || !node.os)
     throw new BucketError(
       "FileSystem needs Node, which this runtime does not provide",
@@ -109,7 +115,7 @@ export default function FileSystem(
     prefix: "",
     publicUrl: publicOrigin(
       "FileSystem publicUrl",
-      config.publicUrl ?? ENV_PUBLIC_URL,
+      config.publicUrl ?? env.FS_PUBLIC_URL,
     ),
     root: node.path.resolve(path),
   };

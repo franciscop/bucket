@@ -8,7 +8,7 @@ import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Http } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
-import type { ChunkedTarget } from "../lib/chunkedWritable.ts";
+import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -23,6 +23,10 @@ export interface AzureContext extends FileContext {
 }
 
 export class AzureFile extends BaseFile<AzureContext> {
+  get #http(): Http {
+    return this.ctx.http.for(this.path);
+  }
+
   #blobUrl(path = this.path): string {
     return `${this.ctx.url}/${this.ctx.container}/${encodeKey(path)}`;
   }
@@ -35,7 +39,7 @@ export class AzureFile extends BaseFile<AzureContext> {
   protected async fetch(opts?: ReadOptions): Promise<Response> {
     // Azure's SharedKey StringToSign has no slot for a standard `Range`
     // header, but it does sign every `x-ms-*` header, so use `x-ms-range`.
-    return this.ctx.http.get(this.#url(), {
+    return this.#http.get(this.#url(), {
       headers: rangeHeaders(this.range, "x-ms-range"),
       signal: opts?.signal,
       what: "GET",
@@ -43,7 +47,7 @@ export class AzureFile extends BaseFile<AzureContext> {
   }
 
   protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
-    const res = await this.ctx.http.head(this.#url(), {
+    const res = await this.#http.head(this.#url(), {
       signal: opts?.signal,
       ok: [404],
       what: "HEAD",
@@ -63,7 +67,7 @@ export class AzureFile extends BaseFile<AzureContext> {
   }
 
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    await this.ctx.http.put(this.#url(), {
+    await this.#http.put(this.#url(), {
       headers: { "x-ms-blob-type": "BlockBlob", ...this.#blobHeaders(options) },
       body: data,
       signal: options.signal,
@@ -83,12 +87,12 @@ export class AzureFile extends BaseFile<AzureContext> {
     // Built up front, so bad metadata fails before any block is sent.
     const headers = this.#blobHeaders(options);
     return {
-      partSize: 8 * 1024 * 1024,
+      partSize: PART_SIZE,
       single: (data) => this.put(data, options),
       start: async () => [],
       part: async (ids, n, data) => {
         const id = blockId(n);
-        const res = await this.ctx.http.put(
+        const res = await this.#http.put(
           this.#url(this.path, { comp: "block", blockid: id }),
           { body: data, signal: options.signal, what: "block" },
         );
@@ -97,7 +101,7 @@ export class AzureFile extends BaseFile<AzureContext> {
         return id;
       },
       finish: async (ids) => {
-        const res = await this.ctx.http.put(
+        const res = await this.#http.put(
           this.#url(this.path, { comp: "blocklist" }),
           {
             headers,
@@ -110,21 +114,21 @@ export class AzureFile extends BaseFile<AzureContext> {
             what: "block commit",
           },
         );
-        await res.text();
         // Another write of this file finished first, which drops our blocks.
         if (res.headers.get("x-ms-error-code") === "InvalidBlockList")
           throw new BucketError(
             `Another upload replaced ${this.path} during this one`,
             { provider: this.provider, status: res.status, code: "CONFLICT" },
           );
-        this.check(res, "block commit");
+        await this.check(res, "block commit");
+        await res.text();
       },
       abort: async () => {},
     };
   }
 
   protected async copy(key: string, opts?: ReadOptions): Promise<void> {
-    const res = await this.ctx.http.put(this.#url(key), {
+    const res = await this.#http.put(this.#url(key), {
       headers: { "x-ms-copy-source": this.#blobUrl() },
       signal: opts?.signal,
       what: "COPY",
@@ -139,7 +143,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     ) {
       await sleep(wait);
       throwIfAborted(opts?.signal);
-      const head = await this.ctx.http.head(this.#url(key), {
+      const head = await this.#http.head(this.#url(key), {
         signal: opts?.signal,
         what: "copy status",
       });
@@ -163,7 +167,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     // "include" deletes the blob together with its snapshots; without it a
     // blob that has any snapshot refuses to delete at all (409). Versions are
     // untouched either way: this deletes the blob, never a `versionid`.
-    await this.ctx.http.delete(this.#url(), {
+    await this.#http.delete(this.#url(), {
       headers: { "x-ms-delete-snapshots": "include" },
       signal: opts?.signal,
       ok: [404, 202],

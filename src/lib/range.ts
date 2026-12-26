@@ -88,3 +88,30 @@ export function rangeSize(range: ByteRange | null, total: number): number {
   const { start, end } = atSize(range, total);
   return end - start;
 }
+
+/** The bytes of a range out of a stream with the whole file. It stops reading
+ * at its end. */
+export function clip(
+  body: ReadableStream<Uint8Array>,
+  { start, end = Infinity }: ByteRange,
+  fail: (err: unknown) => never,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let at = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      while (at < end) {
+        const { done, value } = await reader.read().catch(fail);
+        if (done) break;
+        const piece = value.subarray(Math.max(start - at, 0), end - at);
+        at += value.length;
+        if (!piece.length) continue;
+        controller.enqueue(piece);
+        if (at < end) return;
+      }
+      controller.close();
+      await reader.cancel();
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+}
