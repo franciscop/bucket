@@ -583,9 +583,26 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await file.text()).toBe("before");
       });
 
+      it("writes plain objects and arrays as JSON", async () => {
+        const file = bucket.file(testFile("json"));
+        for (const data of [{ name: "Zoë", tags: [1, null] }, ["a", "b"]]) {
+          await file.write(data);
+          expect(await file.json()).toEqual(data);
+        }
+      });
+
       it("rejects anything else as the content", async () => {
         const file = bucket.file(testFile());
-        for (const content of [1, { a: 1 }, new Date(), null, undefined])
+        for (const content of [
+          1,
+          null,
+          undefined,
+          new Date(),
+          new Map(),
+          new FormData(),
+          new (class {})(),
+          Promise.resolve({}),
+        ])
           await expect(file.write(content as never)).rejects.toMatchObject({
             code: "INVALID_CONTENT",
           });
@@ -933,6 +950,15 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         if (bucket.type !== "FS") {
           expect(info!.metadata.from).toBe("create");
         }
+        await file.remove();
+      });
+
+      it("gives JSON a .json extension, ignoring any name in the data", async () => {
+        const data = { name: "photo.png" };
+        const file = await bucket.create(data);
+        expect(file.name).toMatch(/^[A-Za-z0-9]{21}\.json$/);
+        expect((await file.info())!.type).toBe("application/json");
+        expect(await file.json()).toEqual(data);
         await file.remove();
       });
 

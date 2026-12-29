@@ -1,3 +1,4 @@
+import { isJsonBody } from "./body.ts";
 import { getExtension } from "./contentType.ts";
 import type { WriteContent, WriteOptions } from "./types.ts";
 
@@ -18,9 +19,7 @@ export default function nanoid(size = 21): string {
   return id;
 }
 
-// The extension comes from an explicit `type` option, or else from a name the
-// body carries (a File, or another BucketFile). Anything else would be
-// guesswork, so the name stays bare.
+// An explicit type takes priority over JSON and the name of a File or BucketFile.
 export function randomName(
   content: WriteContent,
   options?: WriteOptions,
@@ -29,6 +28,8 @@ export function randomName(
     const ext = getExtension(options.type);
     if (ext) return nanoid() + ext;
   }
+  // A "name" in the data is not a filename.
+  if (isJsonBody(content)) return nanoid() + ".json";
   const named = content as { name?: unknown };
   const source = typeof named?.name === "string" ? named.name : "";
   const dot = source.lastIndexOf(".");

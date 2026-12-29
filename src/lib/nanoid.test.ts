@@ -29,7 +29,7 @@ describe("randomName", () => {
 
   it("keeps the extension of a named body", () => {
     expect(randomName(new File(["x"], "photo.PNG"))).toMatch(/\.PNG$/);
-    expect(randomName({ name: "a.tar.gz" } as never)).toMatch(/\.gz$/);
+    expect(randomName(new File([], "a.tar.gz"))).toMatch(/\.gz$/);
   });
 
   it("takes the extension from the type option, given either way", () => {
@@ -72,7 +72,7 @@ describe("randomName", () => {
       "report.2024-final",
       "a." + "z".repeat(13),
     ]) {
-      expect(randomName({ name } as never)).toMatch(/^[A-Za-z0-9]{21}$/);
+      expect(randomName(new File([], name))).toMatch(/^[A-Za-z0-9]{21}$/);
     }
   });
 });
