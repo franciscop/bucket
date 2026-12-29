@@ -71,7 +71,8 @@ describe("the environment", () => {
     process.env.AWS_BUCKET = "from-env";
     process.env.AWS_ACCESS_KEY_ID = "env-id";
     process.env.AWS_SECRET_ACCESS_KEY = "env-secret";
-    expect(await S3().info()).toMatchObject({ name: "from-env", id: "env-id" });
+    expect((await S3().info()).name).toBe("from-env");
+    expect(await S3().file("a.txt").signedUrl()).toContain("=env-id%2F");
     process.env.MEMORY_PUBLIC_URL = "https://cdn.example";
     expect(await Memory().file("a.txt").publicUrl()).toBe(
       "https://cdn.example/a.txt",

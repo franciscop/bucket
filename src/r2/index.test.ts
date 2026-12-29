@@ -36,7 +36,6 @@ describe("R2 bucket.info()", () => {
   it("returns correct bucket info", async () => {
     const bucket = CloudflareR2(TEST_NAME, TEST_CONFIG);
     const info = await bucket.info();
-    expect(info.id).toBe("test-id");
     expect(info.name).toBe("test-bucket");
     expect(info.type).toBe("R2");
     expect(info.url).toBe(`${TEST_URL}/${TEST_NAME}`);

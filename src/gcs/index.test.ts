@@ -140,7 +140,6 @@ describe("GCS bucket.info()", () => {
   it("returns correct bucket info", async () => {
     const bucket = GCS(TEST_BUCKET);
     const info = await bucket.info();
-    expect(info.id).toBe(TEST_BUCKET);
     expect(info.name).toBe(TEST_BUCKET);
     expect(info.type).toBe("GCS");
     expect(info.url).toBe(`https://storage.googleapis.com/${TEST_BUCKET}`);

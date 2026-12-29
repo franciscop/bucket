@@ -39,7 +39,6 @@ describe("S3 bucket info", () => {
   it("returns correct bucket info", async () => {
     const bucket = S3(TEST_BUCKET, TEST_CONFIG);
     const info = await bucket.info();
-    expect(info.id).toBe("test-id");
     expect(info.name).toBe(TEST_BUCKET);
     expect(info.type).toBe("S3");
     expect(info.url).toBeDefined();

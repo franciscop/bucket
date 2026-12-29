@@ -134,3 +134,33 @@ describe("listing in pages", () => {
     expect(new URL(url).searchParams.get("maxFileCount")).toBe("10000");
   });
 });
+
+describe("renaming a file with a double slash", () => {
+  restoreFetch();
+
+  for (const [name, make] of Object.entries({
+    S3: buckets.S3,
+    GCS: buckets.GCS,
+    Azure: buckets.Azure,
+  })) {
+    it(`keeps the folder on ${name}`, async () => {
+      for (const [key, renamed] of [
+        ["a//b.txt", "a//c.txt"],
+        ["/b.txt", "/c.txt"],
+      ]) {
+        const sent = serve(key);
+        const answer = globalThis.fetch;
+        mockFetch(async (url, init) =>
+          url.includes("rewriteTo")
+            ? (await answer(url, init), Response.json({ done: true }))
+            : answer(url, init),
+        );
+        const [file] = await make().list();
+        expect((await file.rename("c.txt")).path).toBe(renamed);
+        expect(decodeURIComponent(sent[0].path)).toEndWith(`/${renamed}`);
+        expect(sent.at(-1)!.method).toBe("DELETE");
+        expect(decodeURIComponent(sent.at(-1)!.path)).toEndWith(`/${key}`);
+      }
+    });
+  }
+});

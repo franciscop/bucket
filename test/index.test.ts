@@ -90,7 +90,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
     describe("Bucket", () => {
       it("can get the basic info", async () => {
         const info = await bucket.info();
-        expect(info.id).toBeDefined();
+        expect(Object.keys(info).sort()).toEqual(["name", "type", "url"]);
         expect(info.type).toBe(bucket.type);
       });
 

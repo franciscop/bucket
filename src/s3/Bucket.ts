@@ -1,7 +1,7 @@
 // One implementation of the S3 wire protocol, used by S3 and R2. The two
 // differ only in how their config resolves (see s3/index.ts and r2/index.ts)
 // and in whether the storage endpoint doubles as a public URL.
-import { abortable, throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
 import { Http, retry } from "../lib/http.ts";
@@ -67,7 +67,6 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
       type: this.type,
       name: this.ctx.config.name,
       url: this.ctx.url,
-      id: (await abortable(this.ctx.auth.get(), opts?.signal)).id,
     };
   }
 

@@ -96,7 +96,6 @@ describe("Azure bucket.info()", () => {
       key: TEST_KEY,
     });
     const info = await bucket.info();
-    expect(info.id).toBe(TEST_ACCOUNT);
     expect(info.name).toBe(TEST_CONTAINER);
     expect(info.type).toBe("Azure");
     expect(info.url).toBe(
@@ -129,7 +128,6 @@ describe("Azure account/url validation", () => {
     const cs = `DefaultEndpointsProtocol=http;AccountName=${TEST_ACCOUNT};AccountKey=${TEST_KEY};BlobEndpoint=http://127.0.0.1:10000/${TEST_ACCOUNT}`;
     const bucket = Azure(TEST_CONTAINER, { connectionString: cs });
     const info = await bucket.info();
-    expect(info.id).toBe(TEST_ACCOUNT);
     expect(info.url).toBe(
       `http://127.0.0.1:10000/${TEST_ACCOUNT}/${TEST_CONTAINER}`,
     );
@@ -828,6 +826,21 @@ describe("Azure copy that completes asynchronously", () => {
       `HEAD /${TEST_CONTAINER}/dst.txt`,
       `DELETE /${TEST_CONTAINER}/src.txt`,
     ]);
+  });
+
+  it("stops waiting for the copy as soon as it is aborted", async () => {
+    const calls = mockPendingCopy(Array(20).fill("pending"));
+    const controller = new AbortController();
+    const { signal } = controller;
+    const copying = bucket().file("src.txt").copyTo("dst.txt", { signal });
+    copying.catch(() => {});
+    // The waits double, so the one after these requests is of 800 ms.
+    while (calls.length < 4) await new Promise((done) => setTimeout(done, 5));
+    await new Promise((done) => setTimeout(done, 20));
+    const start = performance.now();
+    controller.abort();
+    await expect(copying).rejects.toMatchObject({ code: "ABORTED" });
+    expect(performance.now() - start).toBeLessThan(400);
   });
 
   it("copyTo() throws when the copy fails, and moveTo() keeps the source", async () => {

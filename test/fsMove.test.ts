@@ -69,6 +69,33 @@ describe("a move to another disk", () => {
   });
 });
 
+describe("rename()", () => {
+  // Windows has no paths that start with "/".
+  it.skipIf(process.platform === "win32")(
+    "works in a folder with the same path as the bucket",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "bucket-move-"));
+      const bucket = FS(root);
+      const folder = bucket.folder(root.slice(1));
+      const file = await folder.file("a.txt").write("a");
+      const renamed = await file.rename("b.txt");
+      expect(renamed.path).toBe(`${root.slice(1)}/b.txt`);
+      expect(await renamed.text()).toBe("a");
+      expect(await file.exists()).toBe(false);
+      rmSync(root, { recursive: true, force: true });
+    },
+  );
+
+  it("refuses a name with a backslash", async () => {
+    const root = mkdtempSync(join(tmpdir(), "bucket-move-"));
+    const file = await FS(root).file("dir/a.txt").write("a");
+    const err = await caught(() => file.rename("..\\b.txt"));
+    expect(err.code).toBe("INVALID_PATH");
+    expect(await file.text()).toBe("a");
+    rmSync(root, { recursive: true, force: true });
+  });
+});
+
 describe("a move onto itself", () => {
   it("keeps the file, and fails when there is none", async () => {
     const root = mkdtempSync(join(tmpdir(), "bucket-move-"));

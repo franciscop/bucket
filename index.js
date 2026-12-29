@@ -535,7 +535,6 @@ var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
 var stream = load("node:stream");
 var fs = load("node:fs");
 var path = load("node:path");
-var os = load("node:os");
 var fsp = fs?.promises;
 
 // src/lib/bytes.ts
@@ -1484,7 +1483,7 @@ var BaseFile = class _BaseFile {
   }
   async rename(name, opts) {
     this.assertWhole("rename");
-    if (typeof name !== "string" || ["", ".", ".."].includes(name))
+    if (typeof name !== "string" || ["", ".", ".."].includes(name) || name.includes("\\"))
       throw new BucketError(`rename() needs a file name, got "${name}"`, {
         code: "INVALID_PATH"
       });
@@ -1493,8 +1492,8 @@ var BaseFile = class _BaseFile {
         "rename() cannot change directory, use moveTo() instead",
         { code: "INVALID_PATH" }
       );
-    const dir = this.path.split("/").slice(0, -1).join("/");
-    return this.moveTo(dir ? `/${dir}/${name}` : `/${name}`, opts);
+    const folder = this.path.slice(0, -this.name.length);
+    return this.moveTo(this.at(folder + name), opts);
   }
   // Bun-style alias, so muscle memory from Bun's S3File carries over
   unlink(opts) {
@@ -1867,13 +1866,6 @@ var FSFile = class extends BaseFile {
 };
 
 // src/fs/index.ts
-function userName() {
-  try {
-    return os.userInfo().username;
-  } catch {
-    return String(process.getuid?.() ?? "");
-  }
-}
 var FileSystemBucket = class extends BaseBucket {
   type = "FS";
   // OS directory of the current scope (the root plus the folder prefix).
@@ -1897,8 +1889,7 @@ var FileSystemBucket = class extends BaseBucket {
     return {
       type: this.type,
       name: path.basename(root) || root,
-      url: root,
-      id: userName()
+      url: root
     };
   }
   // Null when the folder does not exist, or is a file.
@@ -1930,7 +1921,7 @@ var FileSystemBucket = class extends BaseBucket {
   }
 };
 function FileSystem(path2, config = {}) {
-  if (!fs || !path || !os)
+  if (!fs || !path)
     throw new BucketError(
       "FileSystem needs Node.js 20.16 or later, Bun or Deno",
       { code: "INVALID_CONFIG" }
@@ -2474,8 +2465,7 @@ var S3LikeBucket = class extends BaseBucket {
     return {
       type: this.type,
       name: this.ctx.config.name,
-      url: this.ctx.url,
-      id: (await abortable(this.ctx.auth.get(), opts?.signal)).id
+      url: this.ctx.url
     };
   }
   async page(prefix, cursor, opts) {
@@ -3203,8 +3193,7 @@ var GCSInstance = class extends BaseBucket {
     return {
       type: this.type,
       name: bucket,
-      url: `${url}/${bucket}`,
-      id: bucket
+      url: `${url}/${bucket}`
     };
   }
   async page(prefix, cursor, opts) {
@@ -3444,8 +3433,7 @@ var AzureFile = class extends BaseFile {
     });
     let status = res.headers.get("x-ms-copy-status");
     for (let wait = 100; status === "pending"; wait = Math.min(wait * 2, 2e3)) {
-      await sleep(wait);
-      throwIfAborted(opts?.signal);
+      await abortable(sleep(wait), opts?.signal);
       const head = await this.#http.head(this.#url(key), {
         signal: opts?.signal,
         what: "copy status"
@@ -3665,12 +3653,11 @@ var AzureInstance = class extends BaseBucket {
   }
   async info(opts) {
     throwIfAborted(opts?.signal);
-    const { account, container, url } = this.ctx;
+    const { container, url } = this.ctx;
     return {
       type: this.type,
       name: container,
-      url: `${url}/${container}`,
-      id: account
+      url: `${url}/${container}`
     };
   }
   async page(prefix, cursor, opts) {
@@ -4083,8 +4070,7 @@ var BackblazeInstance = class extends BaseBucket {
     return {
       type: this.type,
       name: auth.bucketName,
-      url: `${auth.base}file/${auth.bucketName}`,
-      id: auth.bucketId
+      url: `${auth.base}file/${auth.bucketName}`
     };
   }
   async page(prefix, cursor, opts) {
@@ -4212,7 +4198,7 @@ var MemoryInstance = class extends BaseBucket {
   async info(opts) {
     throwIfAborted(opts?.signal);
     const { name } = this.ctx;
-    return { type: this.type, name, url: `memory://${name}`, id: name };
+    return { type: this.type, name, url: `memory://${name}` };
   }
   async page() {
     const keys = [...this.ctx.files.keys()];

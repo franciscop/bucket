@@ -67,8 +67,6 @@ export interface BucketInfo {
 	name: string;
 	/** Base URL of the bucket (the root folder path for the filesystem) */
 	url: string;
-	/** Account or credential identifier (provider-specific) */
-	id: string;
 }
 /** Accepted input types for `file.write()` */
 export type WriteContent = string | ArrayBuffer | ArrayBufferView | Blob | Response | BucketFile | ReadableStream | NodeJS.ReadableStream;

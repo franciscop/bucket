@@ -276,6 +276,7 @@ describe("B2 bucket resolution at auth", () => {
 
   it("looks the bucket up by name when the key is not bucket-restricted", async () => {
     let listUrl = "";
+    let filesUrl = "";
     let listAuth = "";
     withAuth(UNRESTRICTED_AUTH, (url, init) => {
       if ((url as string).includes("b2_list_buckets")) {
@@ -292,12 +293,14 @@ describe("B2 bucket resolution at auth", () => {
           ),
         );
       }
-      return Promise.resolve(makeResponse("{}"));
+      filesUrl = url as string;
+      return Promise.resolve(makeResponse(JSON.stringify({ files: [] })));
     });
 
     const bucket = Backblaze("test-bucket", CREDS);
     const info = await bucket.info();
-    expect(info.id).toBe("resolved-id");
+    await bucket.list();
+    expect(filesUrl).toContain("bucketId=resolved-id");
     expect(info.name).toBe("test-bucket");
     expect(listUrl).toContain("accountId=test-account");
     expect(listUrl).toContain("bucketName=test-bucket");
@@ -345,10 +348,7 @@ describe("B2 bucket resolution at auth", () => {
       return Promise.resolve(makeResponse(JSON.stringify({ files: [] })));
     });
     const bucket = Backblaze("backups", CREDS);
-    expect(await bucket.info()).toMatchObject({
-      id: "backups-id",
-      name: "backups",
-    });
+    expect((await bucket.info()).name).toBe("backups");
     await bucket.list();
     // Without a request to look it up, which may need more permissions.
     expect(urls.length).toBe(1);
@@ -385,7 +385,6 @@ describe("B2 bucket resolution at auth", () => {
     const bucket = Backblaze("", CREDS);
     const info = await bucket.info();
     expect(info.name).toBe("test-bucket");
-    expect(info.id).toBe("test-bucket-id");
     expect(await bucket.file("a.txt").publicUrl()).toBe(
       "https://f001.backblazeb2.com/file/test-bucket/a.txt",
     );
@@ -477,7 +476,6 @@ describe("B2 bucket.info()", () => {
   it("returns correct bucket info", async () => {
     const bucket = await makeBucket();
     const info = await bucket.info();
-    expect(info.id).toBe("test-bucket-id");
     expect(info.name).toBe("test-bucket");
     expect(info.type).toBe("B2");
     expect(info.url).toBe("https://f001.backblazeb2.com/file/test-bucket");

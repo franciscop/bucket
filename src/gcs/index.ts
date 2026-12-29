@@ -113,7 +113,6 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
       type: this.type,
       name: bucket,
       url: `${url}/${bucket}`,
-      id: bucket,
     };
   }
 

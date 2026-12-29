@@ -4,7 +4,7 @@ import { address } from "../lib/config.ts";
 import { encodeKey } from "../lib/urls.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
 import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { abortable, type ReadOptions } from "../lib/abort.ts";
 import type { Authorizer, Http } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
@@ -145,8 +145,7 @@ export class AzureFile extends BaseFile<AzureContext> {
       status === "pending";
       wait = Math.min(wait * 2, 2000)
     ) {
-      await sleep(wait);
-      throwIfAborted(opts?.signal);
+      await abortable(sleep(wait), opts?.signal);
       const head = await this.#http.head(this.#url(key), {
         signal: opts?.signal,
         what: "copy status",

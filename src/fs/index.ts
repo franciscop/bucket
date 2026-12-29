@@ -15,15 +15,6 @@ export interface FSConfig {
   publicUrl?: string;
 }
 
-/** Containers can run as a user that has only a number, without a name. */
-function userName(): string {
-  try {
-    return node.os.userInfo().username;
-  } catch {
-    return String(process.getuid?.() ?? "");
-  }
-}
-
 class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
   readonly type = "FS";
 
@@ -53,7 +44,6 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
       type: this.type,
       name: node.path.basename(root) || root,
       url: root,
-      id: userName(),
     };
   }
 
@@ -113,7 +103,7 @@ export default function FileSystem(
   path: string,
   config: FSConfig = {},
 ): FSBucket {
-  if (!node.fs || !node.path || !node.os)
+  if (!node.fs || !node.path)
     throw new BucketError(
       "FileSystem needs Node.js 20.16 or later, Bun or Deno",
       { code: "INVALID_CONFIG" },

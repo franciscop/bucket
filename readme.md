@@ -160,12 +160,11 @@ Retrieves basic information about the bucket:
 await bucket.info();
 ```
 
-Every provider resolves to the same `BucketInfo` shape: the provider `type`, the bucket `name`, its base `url`, and the account or credential `id`. From a [folder](#folder) it still describes the whole bucket.
+Every provider resolves to the same `BucketInfo` shape: the provider `type`, the bucket `name` and its base `url`. From a [folder](#folder) it still describes the whole bucket.
 
 ```js
 const info = await bucket.info();
 // {
-//   id: "access-key-id",
 //   name: "my-bucket-name",
 //   type: "S3",
 //   url: "https://my-bucket-name.s3.us-east-1.amazonaws.com"
@@ -1866,7 +1865,6 @@ You are unlikely to find any of these, since they need unusual file names, a fau
 ### Unusual file names
 
 - **`bucket.remove()` can delete the wrong file when a name has a carriage return (`\r`).** On S3, R2 and Backblaze, `"a\rb.txt"` is read as `"a\nb.txt"`, so if you also have a file with that second name, it is deleted instead. Delete files like these with `file.remove()`, which is not affected.
-- **`file.rename()` changes the folder when the path has a double slash.** Renaming `a//b.txt` to `c.txt` gives `a/c.txt` instead of `a//c.txt`. Bucket never creates paths like that, but other tools can.
 - **Invalid names do not always throw a clear error.** With half an emoji, a null character or a name that is too long, you can get a `BucketError` with the code `"UNKNOWN"`, or an error that is not a `BucketError`. Check the names that come from your users, or let [`bucket.create()`](#create) choose them.
 
 ### Reading and listing

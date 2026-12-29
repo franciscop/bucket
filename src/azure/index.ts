@@ -89,12 +89,11 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
     throwIfAborted(opts?.signal);
-    const { account, container, url } = this.ctx;
+    const { container, url } = this.ctx;
     return {
       type: this.type,
       name: container,
       url: `${url}/${container}`,
-      id: account,
     };
   }
 

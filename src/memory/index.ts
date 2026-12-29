@@ -22,7 +22,7 @@ class MemoryInstance extends BaseBucket<MemoryContext, MemoryFile> {
   async info(opts?: ReadOptions): Promise<BucketInfo> {
     throwIfAborted(opts?.signal);
     const { name } = this.ctx;
-    return { type: this.type, name, url: `memory://${name}`, id: name };
+    return { type: this.type, name, url: `memory://${name}` };
   }
 
   protected async page() {

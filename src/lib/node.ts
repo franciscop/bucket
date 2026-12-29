@@ -11,5 +11,4 @@ export const stream = load("node:stream") as
 // Typed as present: FileSystem() refuses to build a bucket when they are not.
 export const fs = load("node:fs") as typeof import("node:fs");
 export const path = load("node:path") as typeof import("node:path");
-export const os = load("node:os") as typeof import("node:os");
 export const fsp = fs?.promises;

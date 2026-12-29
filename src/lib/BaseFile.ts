@@ -353,7 +353,12 @@ export abstract class BaseFile<
     opts?: ReadOptions,
   ): Promise<BucketFile<Read, Write>> {
     this.assertWhole("rename");
-    if (typeof name !== "string" || ["", ".", ".."].includes(name))
+    // Some services read a "\" as a "/", so "..\" would leave the folder.
+    if (
+      typeof name !== "string" ||
+      ["", ".", ".."].includes(name) ||
+      name.includes("\\")
+    )
       throw new BucketError(`rename() needs a file name, got "${name}"`, {
         code: "INVALID_PATH",
       });
@@ -362,9 +367,8 @@ export abstract class BaseFile<
         "rename() cannot change directory, use moveTo() instead",
         { code: "INVALID_PATH" },
       );
-    // Anchored at the root: the file may no longer sit under ctx.prefix.
-    const dir = this.path.split("/").slice(0, -1).join("/");
-    return this.moveTo(dir ? `/${dir}/${name}` : `/${name}`, opts);
+    const folder = this.path.slice(0, -this.name.length);
+    return this.moveTo(this.at(folder + name), opts);
   }
 
   // Bun-style alias, so muscle memory from Bun's S3File carries over

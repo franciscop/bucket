@@ -63,7 +63,6 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
       type: this.type,
       name: auth.bucketName,
       url: `${auth.base}file/${auth.bucketName}`,
-      id: auth.bucketId,
     };
   }
 
