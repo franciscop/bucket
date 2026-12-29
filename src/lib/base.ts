@@ -10,6 +10,7 @@
 // held by reference in there, notably an auth or token cache, is shared with
 // every folder rather than re-resolved or hand-copied.
 import type { Readable, Writable } from "node:stream";
+import { isFileBody, isJsonBody, isWebStream, jsonBytes } from "./body.ts";
 import { asBytes } from "./bytes.ts";
 import BucketError, { type FailedFile } from "./BucketError.ts";
 import { stream } from "./node.ts";
@@ -337,18 +338,15 @@ export abstract class BaseFile<
       await body.pipeTo(this.writable({ ...options, type }), { signal });
     }
     // A BucketFile from this or any other provider: stream it across
-    else if (typeof (content as BucketFile)?.info === "function") {
-      const file = content as BucketFile;
-      const writable = this.writable(await this.inherit(file, options));
-      await file.stream().pipeTo(writable, { signal });
-    } else if (typeof (content as ReadableStream)?.pipeTo === "function") {
-      if ((content as ReadableStream).locked)
+    else if (isFileBody(content)) {
+      const writable = this.writable(await this.inherit(content, options));
+      await content.stream().pipeTo(writable, { signal });
+    } else if (isWebStream(content)) {
+      if (content.locked)
         throw new BucketError("The stream to write is already being read", {
           code: "INVALID_CONTENT",
         });
-      await (content as ReadableStream).pipeTo(this.writable(options), {
-        signal,
-      });
+      await content.pipeTo(this.writable(options), { signal });
     } else if (stream && content instanceof stream.Readable) {
       // It would be stored as an empty file too.
       if (content.readableEnded || content.destroyed)
@@ -359,9 +357,13 @@ export abstract class BaseFile<
       await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
         signal,
       });
+    } else if (isJsonBody(content)) {
+      const data = jsonBytes(content);
+      const type = this.meta(options).type ?? "application/json";
+      await writeChunked(this.target({ ...options, type }), data);
     } else
       throw new BucketError(
-        "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
+        "write() needs a string, plain object, array, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
         { code: "INVALID_CONTENT" },
       );
   }

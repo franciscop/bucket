@@ -168,6 +168,35 @@ function concat(chunks) {
   return out;
 }
 
+// src/lib/body.ts
+function isFileBody(value) {
+  const file = value;
+  return typeof file?.info === "function" && typeof file.stream === "function";
+}
+function isWebStream(value) {
+  return typeof value?.pipeTo === "function";
+}
+function isJsonBody(data) {
+  if (Array.isArray(data)) return true;
+  if (data === null || typeof data !== "object") return false;
+  const proto = Object.getPrototypeOf(data);
+  if (proto !== Object.prototype && proto !== null) return false;
+  return !isFileBody(data) && !isWebStream(data);
+}
+function jsonBytes(data) {
+  try {
+    const text = JSON.stringify(data);
+    if (text === void 0)
+      throw new TypeError("JSON.stringify returned undefined");
+    return toBytes(text);
+  } catch (cause) {
+    throw new BucketError("Cannot write this value as JSON", {
+      code: "INVALID_CONTENT",
+      cause
+    });
+  }
+}
+
 // src/lib/node.ts
 var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
 var stream = load("node:stream");
@@ -807,6 +836,7 @@ function randomName(content, options) {
     const ext2 = getExtension(options.type);
     if (ext2) return nanoid() + ext2;
   }
+  if (isJsonBody(content)) return nanoid() + ".json";
   const named = content;
   const source = typeof named?.name === "string" ? named.name : "";
   const dot = source.lastIndexOf(".");
@@ -1207,18 +1237,15 @@ var BaseFile = class _BaseFile {
       const type = this.meta(options, content).type ?? void 0;
       const body = content.body ?? new Blob([]).stream();
       await body.pipeTo(this.writable({ ...options, type }), { signal });
-    } else if (typeof content?.info === "function") {
-      const file = content;
-      const writable = this.writable(await this.inherit(file, options));
-      await file.stream().pipeTo(writable, { signal });
-    } else if (typeof content?.pipeTo === "function") {
+    } else if (isFileBody(content)) {
+      const writable = this.writable(await this.inherit(content, options));
+      await content.stream().pipeTo(writable, { signal });
+    } else if (isWebStream(content)) {
       if (content.locked)
         throw new BucketError("The stream to write is already being read", {
           code: "INVALID_CONTENT"
         });
-      await content.pipeTo(this.writable(options), {
-        signal
-      });
+      await content.pipeTo(this.writable(options), { signal });
     } else if (stream && content instanceof stream.Readable) {
       if (content.readableEnded || content.destroyed)
         throw new BucketError(
@@ -1228,9 +1255,13 @@ var BaseFile = class _BaseFile {
       await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
         signal
       });
+    } else if (isJsonBody(content)) {
+      const data = jsonBytes(content);
+      const type = this.meta(options).type ?? "application/json";
+      await writeChunked(this.target({ ...options, type }), data);
     } else
       throw new BucketError(
-        "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
+        "write() needs a string, plain object, array, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
         { code: "INVALID_CONTENT" }
       );
   }

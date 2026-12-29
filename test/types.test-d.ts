@@ -36,6 +36,10 @@ void file.write(new Uint8Array(1));
 void file.write(new ArrayBuffer(1));
 void file.write(new DataView(new ArrayBuffer(1)));
 void file.write(new Response("x"));
+void file.write({ name: "Alice", tags: ["a", "b"] });
+void file.write(["a", "b"] as const);
+// @ts-expect-error Only plain objects and arrays are written as JSON
+void file.write(new Date());
 void file.copyTo("b.txt", { signal });
 void file.moveTo("c.txt", { signal });
 void file.rename("d.txt", { signal });
@@ -49,6 +53,7 @@ void bucket.scan(/./, { signal });
 void bucket.count(/./, { signal });
 void bucket.remove(/./, { signal });
 void bucket.create("x", { signal });
+void bucket.create({ name: "Alice" }, { signal });
 
 // Every reader and stream is callable with no arguments at all.
 void file.text();

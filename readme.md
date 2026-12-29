@@ -79,12 +79,12 @@ const bucket = S3("bucket-name", {
 });
 ```
 
-To use it, see the next section [Bucket API](#bucket-api), but here's a quick example reading and writing a JSON file:
+To use it, see the next section [Bucket API](#bucket-api), but here's a quick example writing and reading a JSON file:
 
 ```ts
-const data = await bucket.file("test.json").json();
-// data is a JS object here, since we're parsing it as .json()
-await bucket.file("output.json").write(JSON.stringify(data));
+const file = bucket.file("user.json");
+await file.write({ name: "Alice" });
+const data = await file.json(); // { name: "Alice" }
 ```
 
 ## Bucket API
@@ -373,6 +373,7 @@ Writes the body under a random file name, resolving to the new file:
 ```js
 await bucket.create(body);
 await bucket.create(body, { type: "image/png" });
+await bucket.create({ name: "Alice" }); // a random name ending in .json
 ```
 
 The name is a 21-character alphanumeric id, unique enough that you never need to check for collisions. Everything else works like [`file.write()`](#filewritebody-options), including the options. Combined with [`.folder()`](#folder) it is the usual way to accept an upload without trusting a client-supplied name:
@@ -383,7 +384,7 @@ file.path; // "avatars/V1StGXR8Z5jdHi6BmyT2a.png"
 await db.user.update({ avatar: file.path });
 ```
 
-The extension comes from `type` when you pass one, and otherwise from a name the body carries of its own, which means a `File` or a file from any bucket. A body with neither (a string, a `Buffer`, a bare `Blob`, a stream) gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
+The extension comes from `type` when you pass one. Otherwise, plain objects and arrays get `.json`, and a `File` or a file from any bucket keeps its own extension. A string, a `Buffer`, a bare `Blob` or a stream gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
 
 ```js
 // A multipart parser gives you the type but no name worth trusting
@@ -629,6 +630,8 @@ Writes content to the file, replacing anything already there:
 
 ```js
 await file.write("hello world"); // string
+await file.write({ name: "Alice" }); // plain object as JSON
+await file.write(["a", "b"]); // array as JSON
 await file.write(new Uint8Array([1, 2, 3])); // Buffer, ArrayBuffer, any binary type
 await file.write(blob); // Blob or File
 await file.write(await fetch(url)); // the body of a Response, streamed
@@ -636,7 +639,9 @@ await file.write(stream); // web ReadableStream or Node.js Readable
 await file.write(bucket.file("original.txt")); // another BucketFile (copies it)
 ```
 
-Streams can contain bytes or strings, which are stored as UTF-8. Anything else, whether in a stream or as the content itself, throws a `BucketError` with code `"INVALID_CONTENT"`. Call `JSON.stringify()` on objects first.
+Plain objects and arrays are stored as UTF-8 using `JSON.stringify()`. The content type defaults to `application/json` unless the file extension or the `type` option sets it. If serialization fails (for example, on a circular reference), the file stays untouched.
+
+Streams can only contain bytes or strings. Unsupported bodies (like `null`, numbers or class instances), invalid chunks and JSON serialization failures throw a `BucketError` with code `"INVALID_CONTENT"`.
 
 A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file.
 

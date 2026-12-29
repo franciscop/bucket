@@ -32,9 +32,12 @@ export interface BucketInfo {
   id: string;
 }
 
-/** Accepted input types for `file.write()` */
+/** Accepted by `file.write()` and `bucket.create()`. Plain objects and arrays
+ * are written as JSON. */
 export type WriteContent =
   | string
+  | Record<string, unknown>
+  | readonly unknown[]
   | ArrayBuffer
   | ArrayBufferView
   | Blob
@@ -180,8 +183,8 @@ export interface Bucket<F extends BucketFile = BucketFile> {
   file(name: string): F;
   /**
    * Writes the content under a random file name, resolving to the new file.
-   * The extension comes from `options.type`, or from a name the content
-   * carries of its own (a `File`, or a file from any bucket).
+   * The extension comes from `options.type`, then from the name of a `File`
+   * or bucket file, or defaults to `.json` for plain objects and arrays.
    */
   create(content: WriteContent, options?: WriteOptions): Promise<F>;
   /** Returns a folder: a copy of this bucket scoped to the given path prefix */
