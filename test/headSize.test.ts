@@ -1,6 +1,6 @@
 // Cloudflare compresses text on the fly, and then leaves out its size.
 import { Azure, B2, R2, S3 } from "../src/index.ts";
-import { makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import { b2Login, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
 
 const keys = { id: "x", secret: "y" };
 const files = {
@@ -18,15 +18,7 @@ describe("info().size", () => {
     it(`asks ${name} for the uncompressed size`, async () => {
       mockFetch(async (url, init) => {
         if (url.includes("b2_authorize_account"))
-          return makeResponse(
-            JSON.stringify({
-              accountId: "a",
-              authorizationToken: "t",
-              apiUrl: "https://api.example",
-              downloadUrl: "https://dl.example",
-              allowed: { bucketId: "id", bucketName: "b" },
-            }),
-          );
+          return makeResponse(JSON.stringify(b2Login()));
         const encoding = new Headers(init?.headers).get("accept-encoding");
         return encoding === "identity"
           ? makeResponse(null, 200, { "content-length": "5000" })

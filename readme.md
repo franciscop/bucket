@@ -1029,7 +1029,7 @@ const bucket = B2("my-bucket-name", {
 });
 ```
 
-Both a master key and a key restricted to one bucket work. A restricted key already identifies its bucket, so the name can be omitted; a key that is not restricted needs the `listBuckets` capability, since the bucket is resolved by name when authenticating.
+Master keys and keys restricted to one or several buckets work. With a key for a single bucket you can leave out the name. A key that is not restricted needs the `listBuckets` capability, since the bucket is resolved by name when authenticating.
 
 Environment variable fallbacks:
 

@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Azure, B2, BucketError, FS, GCS, R2, S3 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const keys = { id: "x", secret: "my-secret" };
 const perFile = {
@@ -39,14 +45,7 @@ function mockPerFile(
   remove: (name: string) => Response | Promise<Response>,
 ) {
   mockFetch(async (url, init) => {
-    if (url.includes("b2_authorize_account"))
-      return json({
-        accountId: "a",
-        authorizationToken: "t",
-        apiUrl: "https://api.example",
-        downloadUrl: "https://dl.example",
-        allowed: { bucketId: "id", bucketName: "b" },
-      });
+    if (url.includes("b2_authorize_account")) return json(b2Login());
     if (url.includes("b2_list_file_names"))
       return json({ files: names.map((fileName) => ({ fileName })) });
     if (url.includes("b2_hide_file"))

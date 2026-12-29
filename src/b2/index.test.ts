@@ -11,30 +11,37 @@ import {
 // All tests use mocked fetch, no real credentials needed.
 // B2 logs in on the first use of a bucket; withAuthMock() answers that request.
 
-const AUTH_RESPONSE = {
+const login = (allowed: Record<string, unknown>) => ({
   accountId: "test-account",
-  allowed: {
-    capabilities: ["listFiles", "readFiles", "writeFiles"],
-    bucketId: "test-bucket-id",
-    bucketName: "test-bucket",
-    namePrefix: null,
-  },
   authorizationToken: "test-auth-token",
-  apiUrl: "https://api.backblazeb2.com",
-  downloadUrl: "https://f001.backblazeb2.com",
-};
-
-// b2_authorize_account leaves allowed.bucketId null for master keys and any
-// key with account-wide access; the bucket then has to be looked up by name.
-const UNRESTRICTED_AUTH = {
-  ...AUTH_RESPONSE,
-  allowed: {
-    capabilities: ["listBuckets", "listFiles", "readFiles", "writeFiles"],
-    bucketId: null,
-    bucketName: null,
-    namePrefix: null,
+  apiInfo: {
+    storageApi: {
+      apiUrl: "https://api.backblazeb2.com",
+      downloadUrl: "https://f001.backblazeb2.com",
+      allowed: { namePrefix: null, ...allowed },
+    },
   },
-};
+});
+
+const AUTH_RESPONSE = login({
+  capabilities: ["listFiles", "readFiles", "writeFiles"],
+  buckets: [{ id: "test-bucket-id", name: "test-bucket" }],
+});
+
+const SEVERAL_AUTH = login({
+  capabilities: ["listFiles"],
+  buckets: [
+    { id: "photos-id", name: "photos" },
+    { id: "backups-id", name: "backups" },
+  ],
+});
+
+// Master keys, and any with access to the whole account, have no buckets here;
+// the bucket then has to be looked up by name.
+const UNRESTRICTED_AUTH = login({
+  capabilities: ["listBuckets", "listFiles", "readFiles", "writeFiles"],
+  buckets: null,
+});
 
 const CREDS = { id: "test-id", secret: "test-key" };
 
@@ -298,10 +305,7 @@ describe("B2 bucket resolution at auth", () => {
   });
 
   it("explains that listBuckets is needed when the key lacks it", async () => {
-    withAuth({
-      ...UNRESTRICTED_AUTH,
-      allowed: { ...UNRESTRICTED_AUTH.allowed, capabilities: ["listFiles"] },
-    });
+    withAuth(login({ capabilities: ["listFiles"], buckets: null }));
     const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.info()).rejects.toThrow(/listBuckets/);
   });
@@ -332,6 +336,48 @@ describe("B2 bucket resolution at auth", () => {
     await expect(bucket.info()).rejects.toThrow(
       /restricted to the bucket "test-bucket"/,
     );
+  });
+
+  it("finds the bucket of a key for several", async () => {
+    const urls: string[] = [];
+    withAuth(SEVERAL_AUTH, (url) => {
+      urls.push(url);
+      return Promise.resolve(makeResponse(JSON.stringify({ files: [] })));
+    });
+    const bucket = Backblaze("backups", CREDS);
+    expect(await bucket.info()).toMatchObject({
+      id: "backups-id",
+      name: "backups",
+    });
+    await bucket.list();
+    // Without a request to look it up, which may need more permissions.
+    expect(urls.length).toBe(1);
+    expect(urls[0]).toContain("/b2api/v4/b2_list_file_names");
+    expect(urls[0]).toContain("bucketId=backups-id");
+  });
+
+  it("names the buckets of a key for several when it is not one", async () => {
+    withAuth(SEVERAL_AUTH);
+    await expect(Backblaze("other", CREDS).info()).rejects.toThrow(
+      'B2 key is restricted to the buckets "photos", "backups", so it cannot be used for "other"',
+    );
+    await expect(Backblaze("", CREDS).info()).rejects.toThrow(
+      'needs a bucket name, since this key works for several: "photos", "backups"',
+    );
+  });
+
+  it("keeps the bucket of a key for several after the token expires", async () => {
+    const ids: (string | null)[] = [];
+    withAuth(SEVERAL_AUTH, (url) => {
+      ids.push(new URL(url).searchParams.get("bucketId"));
+      return Promise.resolve(
+        ids.length === 1
+          ? makeResponse("{}", 401)
+          : makeResponse(JSON.stringify({ files: [] })),
+      );
+    });
+    await Backblaze("backups", CREDS).list();
+    expect(ids).toEqual(["backups-id", "backups-id"]);
   });
 
   it("adopts the restricted key's bucket name when none is given", async () => {

@@ -1,6 +1,6 @@
 // A failed request has to say which file it was about, and why.
 import { Azure, B2, GCS, S3 } from "../src/index.ts";
-import { caught, mockFetch, restoreFetch } from "./helpers.ts";
+import { b2Login, caught, mockFetch, restoreFetch } from "./helpers.ts";
 
 const keys = { id: "x", secret: "TOPSECRET" };
 const buckets = {
@@ -18,13 +18,7 @@ const bodies = {
 
 function reply(body: string | null, status = 403) {
   mockFetch(async (url) => {
-    if (url.includes("b2_authorize_account"))
-      return Response.json({
-        authorizationToken: "t",
-        apiUrl: "https://api.example",
-        downloadUrl: "https://dl.example",
-        allowed: { bucketId: "id", bucketName: "b" },
-      });
+    if (url.includes("b2_authorize_account")) return Response.json(b2Login());
     return new Response(body, { status });
   });
 }

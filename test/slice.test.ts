@@ -1,5 +1,11 @@
 import { S3, R2, GCS, Azure, B2 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const keys = { id: "x", secret: "y" };
 const files = {
@@ -10,13 +16,7 @@ const files = {
   B2: () => B2("b", keys).file("a.txt"),
 };
 
-const B2_AUTH = {
-  accountId: "a",
-  authorizationToken: "t",
-  apiUrl: "https://api.example",
-  downloadUrl: "https://dl.example",
-  allowed: { bucketId: "id", bucketName: "b" },
-};
+const B2_AUTH = b2Login();
 
 const answer = (status: number) =>
   mockFetch(async (url) =>

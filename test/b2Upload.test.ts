@@ -1,7 +1,13 @@
 // B2 answers 503 on an upload to ask for another upload URL, as a normal part
 // of how it works.
 import { B2 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const json = (data: unknown) => makeResponse(JSON.stringify(data));
 
@@ -11,14 +17,7 @@ function mockUploads(answer: (n: number) => Response | Error | null) {
   const calls: string[] = [];
   let issued = 0;
   mockFetch(async (url) => {
-    if (url.includes("b2_authorize_account"))
-      return json({
-        accountId: "a",
-        authorizationToken: "t",
-        apiUrl: "https://api.example",
-        downloadUrl: "https://dl.example",
-        allowed: { bucketId: "id", bucketName: "b" },
-      });
+    if (url.includes("b2_authorize_account")) return json(b2Login());
     if (/b2_get_upload_(part_)?url/.test(url))
       return json({
         uploadUrl: `https://up.example/${++issued}`,

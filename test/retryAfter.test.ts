@@ -1,6 +1,12 @@
 // A service that is overloaded can say when to try again.
 import { B2, S3 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const s3 = () => S3("b", { id: "x", secret: "y", url: "https://s3.example" });
 const busy = (after?: string) =>
@@ -81,13 +87,7 @@ describe("Retry-After", () => {
   it("is waited for when uploading to Backblaze", async () => {
     let calls = 0;
     mockFetch(async (url) => {
-      if (url.includes("b2_authorize_account"))
-        return Response.json({
-          authorizationToken: "t",
-          apiUrl: "https://api.example",
-          downloadUrl: "https://dl.example",
-          allowed: { bucketId: "id", bucketName: "b" },
-        });
+      if (url.includes("b2_authorize_account")) return Response.json(b2Login());
       if (url.includes("b2_get_upload_url"))
         return Response.json({
           uploadUrl: "https://up.example",

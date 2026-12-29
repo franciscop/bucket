@@ -1,7 +1,13 @@
 // A connection can fail before the answer or while reading it. Both have to come
 // out as BucketError, from every provider and every way of reading.
 import { Azure, B2, BucketError, FS, GCS, R2, S3 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const keys = { id: "x", secret: "y" };
 const make = {
@@ -11,13 +17,7 @@ const make = {
   Azure: () => Azure("c", { account: "a", key: "eA==", url: "" }),
   B2: () => B2("b", keys),
 };
-const LOGIN = JSON.stringify({
-  accountId: "a",
-  authorizationToken: "t",
-  apiUrl: "https://api.example",
-  downloadUrl: "https://dl.example",
-  allowed: { bucketId: "id", bucketName: "b" },
-});
+const LOGIN = JSON.stringify(b2Login());
 
 const mockRequests = (answer: (init?: RequestInit) => Response) =>
   mockFetch(async (url, init) =>

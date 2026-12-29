@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { Azure, B2, FS, GCS, Memory, R2, S3 } from "../src/index.ts";
 import type { BucketFile } from "../src/index.ts";
-import { makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import { b2Login, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
 
 const keys = { id: "x", secret: "y" };
 const s3 = (name = "b", url = "", region = "us-east-1") =>
@@ -26,15 +26,7 @@ function mockRemote(): string[] {
       deletes.push(url);
     if (url.includes("b2_authorize_account"))
       return Promise.resolve(
-        makeResponse(
-          JSON.stringify({
-            accountId: "a",
-            authorizationToken: "t",
-            apiUrl: "https://api.example",
-            downloadUrl: "https://dl.example",
-            allowed: { bucketId: null },
-          }),
-        ),
+        makeResponse(JSON.stringify(b2Login({ allowed: { buckets: null } }))),
       );
     if (url.includes("b2_list_buckets")) {
       const name = new URL(url).searchParams.get("bucketName");

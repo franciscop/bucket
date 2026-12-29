@@ -7,7 +7,7 @@ import { toBase64 } from "../lib/webcrypto.ts";
 import BucketError from "../lib/BucketError.ts";
 import { request } from "../lib/http.ts";
 
-const API_VERSION_URL = "/b2api/v2/";
+const API_VERSION_URL = "/b2api/v4/";
 
 export interface B2Auth {
   bucketId: string;
@@ -22,20 +22,22 @@ export interface B2Auth {
 }
 
 // b2_authorize_account. `allowed` describes what the application key may do:
-// a key restricted to one bucket names it, while master keys (and any key with
-// account-wide access) leave bucketId/bucketName null and need a lookup.
+// a key restricted to some buckets lists them, while master keys (and any key
+// with account-wide access) leave `buckets` null and need a lookup.
 interface B2AuthResponse {
   accountId: string;
   authorizationToken: string;
-  apiUrl: string;
-  downloadUrl: string;
-  s3ApiUrl?: string;
-  absoluteMinimumPartSize?: number;
-  allowed: {
-    capabilities?: string[];
-    bucketId?: string | null;
-    bucketName?: string | null;
-    namePrefix?: string | null;
+  apiInfo: {
+    storageApi: {
+      apiUrl: string;
+      downloadUrl: string;
+      s3ApiUrl?: string;
+      absoluteMinimumPartSize?: number;
+      allowed: {
+        capabilities?: string[];
+        buckets?: { id: string; name: string | null }[] | null;
+      };
+    };
   };
 }
 
@@ -58,36 +60,42 @@ async function authorize(
   const res = await request(
     "B2",
     "authorize",
-    "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+    `https://api.backblazeb2.com${API_VERSION_URL}b2_authorize_account`,
     { headers: { Authorization: "Basic " + derived } },
   );
   if (!res.ok) authError(`B2 authorize error: ${res.status}`, res.status);
   const data = (await res.json()) as B2AuthResponse;
-  const apiBase = data.apiUrl + API_VERSION_URL;
+  const api = data.apiInfo.storageApi;
+  const apiBase = api.apiUrl + API_VERSION_URL;
   const auth = {
     token: data.authorizationToken,
     apiBase,
-    base: data.downloadUrl.replace(/\/$/, "") + "/",
-    absoluteMinimumPartSize: data.absoluteMinimumPartSize ?? 5 * 1024 * 1024,
+    base: api.downloadUrl.replace(/\/$/, "") + "/",
+    absoluteMinimumPartSize: api.absoluteMinimumPartSize ?? 5 * 1024 * 1024,
   };
 
   const done = (bucketId: string, bucketName: string): B2Auth => ({
     ...auth,
     bucketId,
     bucketName,
-    s3Url: data.s3ApiUrl ? `${data.s3ApiUrl}/${bucketName}` : "",
+    s3Url: api.s3ApiUrl ? `${api.s3ApiUrl}/${bucketName}` : "",
   });
 
-  // A bucket-restricted key already tells us the bucket: use it, and make sure
-  // it is the one that was asked for instead of silently working on another.
-  const allowedId = data.allowed?.bucketId ?? "";
-  const allowedName = data.allowed?.bucketName ?? "";
-  if (allowedId) {
-    if (name && allowedName && name !== allowedName)
-      authError(
-        `B2 key is restricted to the bucket "${allowedName}", so it cannot be used for "${name}"`,
-      );
-    return done(allowedId, allowedName || name);
+  // A restricted key already tells us its buckets: use the one asked for, or
+  // the only one, instead of silently working on another.
+  const allowed = api.allowed?.buckets ?? [];
+  if (allowed.length) {
+    const [first] = allowed;
+    const only = allowed.length === 1 && (!name || !first.name);
+    const bucket = only ? first : allowed.find((b) => b.name === name);
+    if (bucket) return done(bucket.id, bucket.name || name);
+    const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
+    const those = allowed.length === 1 ? "bucket" : "buckets";
+    authError(
+      name
+        ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"`
+        : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`,
+    );
   }
 
   // A re-authorization already knows the id, so skip the lookup below.
@@ -99,7 +107,7 @@ async function authorize(
     authError(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET",
     );
-  if (data.allowed?.capabilities?.includes("listBuckets") === false)
+  if (api.allowed?.capabilities?.includes("listBuckets") === false)
     authError(
       `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`,
     );

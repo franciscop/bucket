@@ -32,6 +32,20 @@ export function makeResponse(
   return new Response(body, { status, headers });
 }
 
+/** What Backblaze answers to the login of a key for the bucket "b". */
+export const b2Login = (storage: Record<string, unknown> = {}) => ({
+  accountId: "a",
+  authorizationToken: "t",
+  apiInfo: {
+    storageApi: {
+      apiUrl: "https://api.example",
+      downloadUrl: "https://dl.example",
+      allowed: { buckets: [{ id: "id", name: "b" }] },
+      ...storage,
+    },
+  },
+});
+
 /** The `code` of the BucketError `fn` threw, or undefined if it resolved. */
 export async function codeOf(fn: () => unknown): Promise<string | undefined> {
   try {

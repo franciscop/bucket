@@ -1,7 +1,13 @@
 // A bulk remove() on B2 uses its S3-compatible API, which deletes in batches,
 // and its own API for whatever the batches could not remove.
 import { B2, GCS } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const json = (data: unknown, status = 200) =>
   makeResponse(JSON.stringify(data), status);
@@ -29,14 +35,7 @@ function mockB2(names: string[], answers: Answers = {}) {
   const requests: { url: string; headers: Headers }[] = [];
   mockFetch(async (url, init) => {
     if (url.includes("b2_authorize_account"))
-      return json({
-        accountId: "a",
-        authorizationToken: "t",
-        apiUrl: "https://api.example",
-        downloadUrl: "https://dl.example",
-        s3ApiUrl: s3ApiUrl || undefined,
-        allowed: { bucketId: "id", bucketName: "b" },
-      });
+      return json(b2Login({ s3ApiUrl: s3ApiUrl || undefined }));
     if (url.includes("b2_list_file_names"))
       return json({ files: names.map((fileName) => ({ fileName })) });
     if (url.includes("b2_hide_file")) {

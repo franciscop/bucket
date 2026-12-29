@@ -1,7 +1,7 @@
 // Other tools can store keys that bucket.file() never makes. A listed one must
 // lead to that file, or to an error, but never to another file.
 import * as lib from "../src/index.ts";
-import { caught, mockFetch, restoreFetch } from "./helpers.ts";
+import { b2Login, caught, mockFetch, restoreFetch } from "./helpers.ts";
 
 const { Azure, B2, GCS, S3 } = lib;
 const keys = { id: "x", secret: "y" };
@@ -18,13 +18,7 @@ function serve(key: string) {
   mockFetch(async (url, init) => {
     const { pathname } = new URL(url);
     const body = String(init?.body ?? "");
-    if (url.includes("b2_authorize_account"))
-      return Response.json({
-        authorizationToken: "t",
-        apiUrl: "https://api.example",
-        downloadUrl: "https://dl.example",
-        allowed: { bucketId: "id", bucketName: "b" },
-      });
+    if (url.includes("b2_authorize_account")) return Response.json(b2Login());
     if (url.includes("b2_list_file_names"))
       return Response.json({ files: [{ fileName: key }], nextFileName: null });
     if (url.includes("list-type="))
@@ -132,13 +126,7 @@ describe("listing in pages", () => {
   it("asks Backblaze for the largest page", async () => {
     let url = "";
     mockFetch(async (u) => {
-      if (u.includes("b2_authorize_account"))
-        return Response.json({
-          authorizationToken: "t",
-          apiUrl: "https://api.example",
-          downloadUrl: "https://dl.example",
-          allowed: { bucketId: "id", bucketName: "b" },
-        });
+      if (u.includes("b2_authorize_account")) return Response.json(b2Login());
       url = u;
       return Response.json({ files: [], nextFileName: null });
     });

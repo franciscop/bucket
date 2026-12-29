@@ -3620,7 +3620,7 @@ function Azure(container = env.AZURE_CONTAINER || "", config = {}) {
 }
 
 // src/b2/session.ts
-var API_VERSION_URL = "/b2api/v2/";
+var API_VERSION_URL = "/b2api/v4/";
 var authError = (message, status) => {
   throw new BucketError(message, { provider: "B2", status });
 };
@@ -3630,39 +3630,43 @@ async function authorize(id, secret, name, knownBucketId = "") {
   const res = await request(
     "B2",
     "authorize",
-    "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+    `https://api.backblazeb2.com${API_VERSION_URL}b2_authorize_account`,
     { headers: { Authorization: "Basic " + derived } }
   );
   if (!res.ok) authError(`B2 authorize error: ${res.status}`, res.status);
   const data = await res.json();
-  const apiBase = data.apiUrl + API_VERSION_URL;
+  const api = data.apiInfo.storageApi;
+  const apiBase = api.apiUrl + API_VERSION_URL;
   const auth = {
     token: data.authorizationToken,
     apiBase,
-    base: data.downloadUrl.replace(/\/$/, "") + "/",
-    absoluteMinimumPartSize: data.absoluteMinimumPartSize ?? 5 * 1024 * 1024
+    base: api.downloadUrl.replace(/\/$/, "") + "/",
+    absoluteMinimumPartSize: api.absoluteMinimumPartSize ?? 5 * 1024 * 1024
   };
   const done = (bucketId2, bucketName) => ({
     ...auth,
     bucketId: bucketId2,
     bucketName,
-    s3Url: data.s3ApiUrl ? `${data.s3ApiUrl}/${bucketName}` : ""
+    s3Url: api.s3ApiUrl ? `${api.s3ApiUrl}/${bucketName}` : ""
   });
-  const allowedId = data.allowed?.bucketId ?? "";
-  const allowedName = data.allowed?.bucketName ?? "";
-  if (allowedId) {
-    if (name && allowedName && name !== allowedName)
-      authError(
-        `B2 key is restricted to the bucket "${allowedName}", so it cannot be used for "${name}"`
-      );
-    return done(allowedId, allowedName || name);
+  const allowed = api.allowed?.buckets ?? [];
+  if (allowed.length) {
+    const [first] = allowed;
+    const only = allowed.length === 1 && (!name || !first.name);
+    const bucket = only ? first : allowed.find((b) => b.name === name);
+    if (bucket) return done(bucket.id, bucket.name || name);
+    const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
+    const those = allowed.length === 1 ? "bucket" : "buckets";
+    authError(
+      name ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"` : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`
+    );
   }
   if (knownBucketId) return done(knownBucketId, name);
   if (!name)
     authError(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET"
     );
-  if (data.allowed?.capabilities?.includes("listBuckets") === false)
+  if (api.allowed?.capabilities?.includes("listBuckets") === false)
     authError(
       `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`
     );

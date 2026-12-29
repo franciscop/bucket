@@ -1,7 +1,13 @@
 // A copy keeps the type, cache headers and metadata wherever it goes, whether
 // the provider copies it or the bytes are streamed across.
 import { B2, FS, Memory, S3 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const keys = { id: "x", secret: "y" };
 const meta = {
@@ -106,14 +112,7 @@ describe("remote copies", () => {
     let sent = new Headers();
     const json = (data: unknown) => makeResponse(JSON.stringify(data));
     mockFetch(async (url, init) => {
-      if (url.includes("b2_authorize_account"))
-        return json({
-          accountId: "a",
-          authorizationToken: "t",
-          apiUrl: "https://api.example",
-          downloadUrl: "https://dl.example",
-          allowed: { bucketId: "id", bucketName: "b" },
-        });
+      if (url.includes("b2_authorize_account")) return json(b2Login());
       if (url.includes("b2_get_upload_url"))
         return json({
           uploadUrl: "https://up.example",
