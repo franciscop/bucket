@@ -1,12 +1,7 @@
-import {
-  sha256hex,
-  importRsaPkcs8,
-  rsaSha256,
-  toHex,
-} from "../lib/webcrypto.ts";
+import { sha256hex, rsaSha256, toHex } from "../lib/webcrypto.ts";
 import { encodeKey } from "../lib/urls.ts";
 import { basicDate, canonicalRequest } from "../lib/sigv4.ts";
-import type { GCSAuth } from "./auth.ts";
+import { importKey, type GCSAuth } from "./auth.ts";
 
 export interface PresignGCSOptions {
   /** API origin, e.g. `https://storage.googleapis.com` or an emulator. */
@@ -57,7 +52,7 @@ export async function presignGCS({
     await sha256hex(canonical),
   ].join("\n");
 
-  const signer = await importRsaPkcs8(auth.privateKey);
+  const signer = await importKey(auth);
   const signature = toHex(await rsaSha256(signer, stringToSign));
 
   params.set("X-Goog-Signature", signature);

@@ -3,7 +3,12 @@ import { encodeKey, publicUrlFrom } from "../lib/urls.ts";
 import { assertWeek } from "../lib/sigv4.ts";
 import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { abortable, type ReadOptions } from "../lib/abort.ts";
-import { retry, type Http, type SendOptions } from "../lib/http.ts";
+import {
+  cleanupSignal,
+  retry,
+  type Http,
+  type SendOptions,
+} from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
 import type { FileContext } from "../lib/context.ts";
@@ -149,7 +154,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     });
   }
 
-  protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
+  protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const auth = await this.#auth(options.signal);
     const headers: Record<string, string> = {
       // B2 requires the name and the info percent-encoded.
@@ -194,28 +199,29 @@ export class B2File extends BaseFile<B2Context, string, null> {
         );
         return (await res.json()) as { fileId: string };
       },
-      part: (ctx, n, data) =>
+      part: ({ fileId }, n, data) =>
         this.#upload(
-          "b2_get_upload_part_url?fileId=" + ctx.fileId,
+          "b2_get_upload_part_url?fileId=" + fileId,
           data,
           { "X-Bz-Part-Number": String(n) },
           options.signal,
         ),
-      finish: async (ctx, parts) => {
+      finish: async ({ fileId }, parts) => {
         const res = await this.#api(
           "b2_finish_large_file",
-          { fileId: ctx.fileId, partSha1Array: parts },
+          { fileId, partSha1Array: parts },
           // With any other failure it may be finished, and B2 would refuse it.
           { signal: options.signal, tries: 5, retryOn: [429, 503] },
         );
         await res.json();
       },
-      abort: async (ctx) => {
-        // No signal: this cancels an already-aborted upload, so it has to run
-        // or the parts stay open and billed.
-        const res = await this.#api("b2_cancel_large_file", {
-          fileId: ctx.fileId,
-        });
+      abort: async ({ fileId }) => {
+        // It has to run after an abort too, or the parts stay open and billed.
+        const res = await this.#api(
+          "b2_cancel_large_file",
+          { fileId },
+          { signal: cleanupSignal() },
+        );
         await res.json();
       },
     };
@@ -231,7 +237,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     return a.bucketId === b.bucketId;
   }
 
-  protected async delete(opts?: ReadOptions): Promise<void> {
+  protected async _delete(opts?: ReadOptions): Promise<void> {
     const auth = await this.#auth(opts?.signal);
     // Hide, never delete: B2 is always versioned, and deleting the newest
     // version would both destroy it and uncover the one before it. Hiding

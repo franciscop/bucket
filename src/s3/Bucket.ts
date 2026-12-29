@@ -92,7 +92,7 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
     };
   }
 
-  protected async removeAll(files: S3LikeFile[], opts?: ReadOptions) {
+  protected async _removeAll(files: S3LikeFile[], opts?: ReadOptions) {
     const { provider, http } = this.ctx;
     const url = makeUrl(this.ctx);
     const signal = opts?.signal;

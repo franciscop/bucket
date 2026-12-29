@@ -30,17 +30,16 @@ export interface AzureContext extends FileContext {
 // either way: this deletes the blob, never a `versionid`.
 export const DELETE_HEADERS = { "x-ms-delete-snapshots": "include" };
 
+export const makeUrl = (ctx: AzureContext, path: string): string =>
+  `${ctx.url}/${ctx.container}/${encodeKey(path)}`;
+
 export class AzureFile extends BaseFile<AzureContext> {
   get #http(): Http {
     return this.ctx.http.for(this.path);
   }
 
-  #blobUrl(path = this.path): string {
-    return `${this.ctx.url}/${this.ctx.container}/${encodeKey(path)}`;
-  }
-
   #url(path = this.path, params?: Record<string, string>): string {
-    const base = this.#blobUrl(path);
+    const base = makeUrl(this.ctx, path);
     return params ? `${base}?${new URLSearchParams(params)}` : base;
   }
 
@@ -74,7 +73,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     });
   }
 
-  protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
+  protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
     await this.#http.put(this.#url(), {
       headers: { "x-ms-blob-type": "BlockBlob", ...this.#blobHeaders(options) },
       body: data,
@@ -132,9 +131,9 @@ export class AzureFile extends BaseFile<AzureContext> {
     };
   }
 
-  protected async copy(key: string, opts?: ReadOptions): Promise<void> {
+  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
     const res = await this.#http.put(this.#url(key), {
-      headers: { "x-ms-copy-source": this.#blobUrl() },
+      headers: { "x-ms-copy-source": this.#url() },
       signal: opts?.signal,
       what: "COPY",
     });
@@ -168,7 +167,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     );
   }
 
-  protected async delete(opts?: ReadOptions): Promise<void> {
+  protected async _delete(opts?: ReadOptions): Promise<void> {
     await this.#http.delete(this.#url(), {
       headers: DELETE_HEADERS,
       signal: opts?.signal,
@@ -178,7 +177,7 @@ export class AzureFile extends BaseFile<AzureContext> {
   }
 
   protected async canonicalUrl() {
-    return this.#blobUrl();
+    return this.#url();
   }
 
   protected async sign(method: "GET" | "PUT", seconds: number) {

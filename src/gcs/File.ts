@@ -5,7 +5,7 @@ import BucketError from "../lib/BucketError.ts";
 import { address } from "../lib/config.ts";
 import { encodeSegment, publicUrlFrom } from "../lib/urls.ts";
 import type { ReadOptions } from "../lib/abort.ts";
-import { backoff, type Http } from "../lib/http.ts";
+import { backoff, cleanupSignal, type Http } from "../lib/http.ts";
 import { metaExtras } from "../lib/meta.ts";
 import { assertWeek } from "../lib/sigv4.ts";
 import { rangeHeaders } from "../lib/range.ts";
@@ -34,13 +34,17 @@ export interface GCSContext extends FileContext {
   http: Http;
 }
 
+/** The address of a file in the JSON API. */
+export const makeUrl = (ctx: GCSContext, path: string): string =>
+  `${ctx.url}/storage/v1/b/${ctx.bucket}/o/${encodeSegment(path)}`;
+
 export class GCSFile extends BaseFile<GCSContext> {
   get #http(): Http {
     return this.ctx.http.for(this.path);
   }
 
-  #apiUrl(path = this.path): string {
-    return `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o/${encodeSegment(path)}`;
+  get #url(): string {
+    return makeUrl(this.ctx, this.path);
   }
 
   #uploadUrl(query: string): string {
@@ -52,7 +56,7 @@ export class GCSFile extends BaseFile<GCSContext> {
   }
 
   protected async fetch(opts?: ReadOptions): Promise<Response> {
-    return this.#http.get(`${this.#apiUrl()}?alt=media`, {
+    return this.#http.get(`${this.#url}?alt=media`, {
       headers: rangeHeaders(this.range),
       signal: opts?.signal,
       what: "GET",
@@ -60,7 +64,7 @@ export class GCSFile extends BaseFile<GCSContext> {
   }
 
   protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
-    const res = await this.#http.get(this.#apiUrl(), {
+    const res = await this.#http.get(this.#url, {
       signal: opts?.signal,
       ok: [404],
       what: "info",
@@ -88,7 +92,7 @@ export class GCSFile extends BaseFile<GCSContext> {
     return out;
   }
 
-  protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
+  protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const { type, cacheControl, disposition, metadata } = this.meta(options);
     const hasMeta =
       cacheControl || disposition || Object.keys(metadata).length > 0;
@@ -150,23 +154,23 @@ export class GCSFile extends BaseFile<GCSContext> {
           });
         return { uri, offset: 0 };
       },
-      part: async (ctx, _, data, isLast) => {
+      part: async (session, _, data, isLast) => {
         const { signal } = options;
-        const end = ctx.offset + data.length;
+        const end = session.offset + data.length;
         const fail = (reason: string): never => {
           throw new BucketError(`GCS resumable part: ${reason}`, {
             provider: "GCS",
           });
         };
-        let kept = ctx.offset;
+        let kept = session.offset;
         for (let stalled = 0; ;) {
           // Without bytes left, this only asks whether the upload is done.
           const range = kept < end ? `${kept}-${end - 1}` : "*";
-          const res = await this.#http.put(ctx.uri, {
+          const res = await this.#http.put(session.uri, {
             headers: {
               "Content-Range": `bytes ${range}/${isLast ? end : "*"}`,
             },
-            body: data.subarray(kept - ctx.offset),
+            body: data.subarray(kept - session.offset),
             signal,
             ok: [308],
             what: "resumable part",
@@ -178,28 +182,29 @@ export class GCSFile extends BaseFile<GCSContext> {
           const last = /-(\d+)$/.exec(res.headers.get("range") ?? "");
           const now = last ? Number(last[1]) + 1 : 0;
           if (now === end && !isLast) break;
-          if (now < ctx.offset || now > end)
-            fail(`it has ${now} bytes, after confirming ${ctx.offset}`);
+          if (now < session.offset || now > end)
+            fail(`it has ${now} bytes, after confirming ${session.offset}`);
           if (now <= kept) {
             if (++stalled >= 5) fail(`it stopped at ${now} of ${end} bytes`);
             await backoff(stalled, signal);
           }
           kept = now;
         }
-        ctx.offset = end;
+        session.offset = end;
       },
-      abort: async (ctx) => {
-        // No signal: this cleans up an already-aborted upload, so it has to
-        // run or the session is left open.
-        await fetch(ctx.uri, { method: "DELETE", redirect: "manual" }).catch(
-          () => {},
-        );
+      abort: async (session) => {
+        // It has to run after an abort too, or the session is left open.
+        await fetch(session.uri, {
+          method: "DELETE",
+          redirect: "manual",
+          signal: cleanupSignal(),
+        }).catch(() => {});
       },
     };
   }
 
-  protected async copy(key: string, opts?: ReadOptions): Promise<void> {
-    const url = `${this.#apiUrl()}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
+  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
+    const url = `${this.#url}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
     let token = "";
     // A large one can take several requests, each continuing the last one.
     do {
@@ -229,10 +234,10 @@ export class GCSFile extends BaseFile<GCSContext> {
     );
   }
 
-  protected async delete(opts?: ReadOptions): Promise<void> {
+  protected async _delete(opts?: ReadOptions): Promise<void> {
     // No `generation` parameter: this removes the path, not a specific
     // generation, so on a versioned bucket the prior ones are kept.
-    await this.#http.delete(this.#apiUrl(), {
+    await this.#http.delete(this.#url, {
       signal: opts?.signal,
       ok: [404, 204],
       what: "DELETE",

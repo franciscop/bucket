@@ -104,6 +104,23 @@ for (const [name, make] of Object.entries({ S3, R2 }))
       expect(count("finish")).toBe(1);
     });
 
+    it("sends a part up to 5 times", async () => {
+      const { setTimeout } = globalThis;
+      globalThis.setTimeout = ((fn: () => void) =>
+        setTimeout(fn, 0)) as typeof globalThis.setTimeout;
+      try {
+        const { count } = serve({
+          size: 5.5 * GB,
+          part: (n) => (n === 2 ? error("SlowDown", 503) : null),
+        });
+        const err = await caught(() => file().copyTo("copy.mp4"));
+        expect(err.status).toBe(503);
+        expect(count("part") - 5).toBe(5);
+      } finally {
+        globalThis.setTimeout = setTimeout;
+      }
+    });
+
     it("cleans up and keeps the source when a part fails", async () => {
       const { sent, count } = serve({
         part: (n) => (n === 2 ? error("AccessDenied", 403) : null),

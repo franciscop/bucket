@@ -37,8 +37,12 @@ function fromNode(content: Readable): ReadableStream {
       "The stream to write was already read or destroyed",
       content.errored ?? undefined,
     );
-  const { Readable } = stream!;
-  const source = content instanceof Readable ? content : Readable.from(content);
+  const { PassThrough, Readable, pipeline } = stream!;
+  if (content instanceof Readable)
+    return Readable.toWeb(content) as unknown as ReadableStream;
+  // Reading it directly would take one that was cut for a complete one.
+  const source = new PassThrough({ objectMode: true });
+  pipeline(content, source, () => {});
   return Readable.toWeb(source) as unknown as ReadableStream;
 }
 

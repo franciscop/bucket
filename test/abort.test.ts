@@ -9,6 +9,7 @@ import { join } from "node:path";
 
 import BucketError from "../src/lib/BucketError.ts";
 import FileSystem from "../src/fs/index.ts";
+import Memory from "../src/memory/index.ts";
 import S3 from "../src/s3/index.ts";
 import R2 from "../src/r2/index.ts";
 import GCS from "../src/gcs/index.ts";
@@ -431,6 +432,30 @@ describe("aborting a writable that is waiting for data", () => {
     controller.abort();
     expect((await caught(() => writer.closed)).code).toBe("ABORTED");
     expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("does not save what is aborted right after calling", async () => {
+    for (const make of [freshBucket, Memory]) {
+      const file = await make().file("a.txt").write("old");
+      const controller = new AbortController();
+      const { signal } = controller;
+      const writing = caught(() => file.write("new", { signal }));
+      controller.abort();
+      expect((await writing)?.code).toBe("ABORTED");
+      expect(await file.text()).toBe("old");
+    }
+  });
+
+  it("does not save a copy aborted halfway on FS", async () => {
+    const bucket = freshBucket();
+    const dir = dirs.at(-1)!;
+    const file = await bucket.file("a.txt").write("new");
+    const controller = new AbortController();
+    const { signal } = controller;
+    const copying = caught(() => file.copyTo("b.txt", { signal }));
+    controller.abort();
+    expect((await copying)?.code).toBe("ABORTED");
+    expect(readdirSync(dir)).toEqual(["a.txt"]);
   });
 
   it("fails the Node stream too", async () => {

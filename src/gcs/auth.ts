@@ -1,7 +1,6 @@
-import BucketError from "../lib/BucketError.ts";
 import { invalidConfig } from "../lib/config.ts";
 import { env } from "../lib/env.ts";
-import { request } from "../lib/http.ts";
+import { loginError, request } from "../lib/http.ts";
 import { fs } from "../lib/node.ts";
 import { importRsaPkcs8, rsaSha256, toBase64Url } from "../lib/webcrypto.ts";
 
@@ -25,6 +24,14 @@ const withExpiry = (data: TokenResponse): [string, number] => [
   Date.now() + ((data.expires_in ?? 3600) - 60) * 1000,
 ];
 
+/** The private key, ready to sign with. */
+export const importKey = (auth: GCSAuth): Promise<CryptoKey> =>
+  importRsaPkcs8(auth.privateKey).catch(() =>
+    invalidConfig(
+      'The GCS private key is not valid. It has to be the whole "private_key" of the JSON file, without the quotes around it',
+    ),
+  );
+
 // Create a signed JWT and exchange it for an OAuth2 access token
 export async function getAccessToken(auth: GCSAuth): Promise<[string, number]> {
   const now = Math.floor(Date.now() / 1000);
@@ -37,7 +44,7 @@ export async function getAccessToken(auth: GCSAuth): Promise<[string, number]> {
     iat: now,
   });
 
-  const key = await importRsaPkcs8(auth.privateKey);
+  const key = await importKey(auth);
   const signature = toBase64Url(await rsaSha256(key, `${header}.${payload}`));
   const jwt = `${header}.${payload}.${signature}`;
 
@@ -55,11 +62,11 @@ export async function getAccessToken(auth: GCSAuth): Promise<[string, number]> {
     },
   );
   if (!res.ok)
-    throw new BucketError("GCS token exchange failed: " + res.status, {
-      provider: "GCS",
-      status: res.status,
-      code: "UNAUTHORIZED",
-    });
+    throw loginError(
+      "GCS",
+      "GCS token exchange failed: " + res.status,
+      res.status,
+    );
   return withExpiry((await res.json()) as TokenResponse);
 }
 
@@ -73,11 +80,11 @@ export async function getMetadataToken(): Promise<[string, number]> {
     { headers: { "Metadata-Flavor": "Google" } },
   );
   if (!res.ok)
-    throw new BucketError("GCS metadata server error: " + res.status, {
-      provider: "GCS",
-      status: res.status,
-      code: "UNAUTHORIZED",
-    });
+    throw loginError(
+      "GCS",
+      "GCS metadata server error: " + res.status,
+      res.status,
+    );
   return withExpiry((await res.json()) as TokenResponse);
 }
 

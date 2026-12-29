@@ -58,8 +58,7 @@ export const destKey = (prefix: string, dest: string, name: string): string => {
 // `list()` needs: `query` is the folder prefix to send to the provider, and
 // `test(key)` re-checks each returned full key so results never leak outside the
 // folder. The RegExp is matched folder-relative (against the path below the
-// folder). `test` alone is sufficient, so providers without server-side
-// prefixing (the filesystem) can rely on it.
+// folder). `test` alone is sufficient, so Memory lists everything and relies on it.
 export function scope(
   prefix: string,
   filter?: RegExp,

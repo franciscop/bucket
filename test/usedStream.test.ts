@@ -1,7 +1,8 @@
 // A stream has nothing left once it is read, which must not empty the file.
 import http from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
-import { Readable } from "node:stream";
+import { Readable, type Writable } from "node:stream";
 
 import { Memory } from "../src/index.ts";
 import { caught } from "./helpers.ts";
@@ -74,6 +75,52 @@ describe("writing a Node stream", () => {
     expect(await file.text()).toBe("old");
     await file.write(foreign({}) as never);
     expect(await file.text()).toBe("new");
+  });
+
+  describe("from the readable-stream package", () => {
+    // By its path, since runtimes can replace the package with their own.
+    const { PassThrough } = createRequire(import.meta.url)(
+      "../node_modules/readable-stream/readable.js",
+    ) as typeof import("node:stream");
+    const half = (end: (stream: Readable) => void) => {
+      const stream = new PassThrough();
+      stream.write("half");
+      setTimeout(() => end(stream), 10);
+      return stream;
+    };
+
+    it("is not one of Node's own", () => {
+      expect(new PassThrough() instanceof Readable).toBe(false);
+    });
+
+    it("writes a whole one", async () => {
+      const file = await old();
+      await file.write(
+        half((stream) => (stream as never as Writable).end("!")),
+      );
+      expect(await file.text()).toBe("half!");
+    });
+
+    it("keeps the file when it is cut", async () => {
+      const file = await old();
+      // tar-stream only emits the event.
+      for (const cut of [
+        (stream: Readable) => stream.destroy(),
+        (stream: Readable) => stream.emit("close"),
+      ]) {
+        const err = await caught(() => file.write(half(cut)));
+        expect(err.code).toBe("ABORTED");
+        expect(await file.text()).toBe("old");
+      }
+    });
+
+    it("keeps the file and the error when it fails", async () => {
+      const file = await old();
+      const reason = new Error("boom");
+      const stream = half((stream) => stream.destroy(reason));
+      expect(await caught(() => file.write(stream))).toBe(reason as never);
+      expect(await file.text()).toBe("old");
+    });
   });
 
   it("accepts an empty one, and one whose start was put back", async () => {

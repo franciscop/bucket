@@ -42,6 +42,21 @@ const PREFERRED: Record<string, string> = {
   "audio/midi": "mid",
   "text/plain": "txt",
   "image/tiff": "tiff",
+
+  // Other names that browsers and systems use for the ones in the list.
+  "application/javascript": "js",
+  "application/x-gzip": "gz",
+  "application/x-rar-compressed": "rar",
+  "application/x-zip-compressed": "zip",
+  "audio/mp3": "mp3",
+  "audio/x-aiff": "aiff",
+  "audio/x-flac": "flac",
+  "audio/x-m4a": "m4a",
+  "audio/x-wav": "wav",
+  "image/jpg": "jpg",
+  "image/x-icon": "ico",
+  "text/xml": "xml",
+  "video/matroska": "mkv",
 };
 
 let extensions: Record<string, string> | null = null;
@@ -76,5 +91,3 @@ export function resolveContentType(
       : undefined)
   );
 }
-
-export default mimes;

@@ -1,6 +1,5 @@
-import BucketError from "../lib/BucketError.ts";
 import { env } from "../lib/env.ts";
-import { request } from "../lib/http.ts";
+import { loginError, request } from "../lib/http.ts";
 
 const RESOURCE = "resource=https://storage.azure.com/";
 
@@ -30,11 +29,11 @@ export async function fetchIdentityToken(
   const [url, headers] = tokenRequest(clientId);
   const res = await request("Azure", "identity token", url, { headers });
   if (!res.ok)
-    throw new BucketError("Azure Managed Identity token fetch failed", {
-      provider: "Azure",
-      status: res.status,
-      code: "UNAUTHORIZED",
-    });
+    throw loginError(
+      "Azure",
+      "Azure Managed Identity token fetch failed: " + res.status,
+      res.status,
+    );
   const data = (await res.json()) as {
     access_token: string;
     /** In seconds since 1970. */

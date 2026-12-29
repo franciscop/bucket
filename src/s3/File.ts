@@ -2,7 +2,7 @@ import type { ReadOptions } from "../lib/abort.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
 import type { FileContext } from "../lib/context.ts";
 import { address } from "../lib/config.ts";
-import type { Http } from "../lib/http.ts";
+import { retry, type Http } from "../lib/http.ts";
 import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import type { TokenCache } from "../lib/TokenCache.ts";
@@ -100,7 +100,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     });
   }
 
-  protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
+  protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
     const url = this.#url(this.path);
     await this.#http.put(url, {
       body: data,
@@ -124,18 +124,23 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     });
   }
 
-  protected async copy(key: string, opts?: ReadOptions): Promise<void> {
+  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
     // S3 refuses a copy onto itself that changes nothing.
-    if (key === this.path) return super.copy(key, opts);
+    if (key === this.path) return super._copy(key, opts);
     const source = `/${this.ctx.config.name}/${encodeKey(this.path)}`;
-    try {
+    const signal = opts?.signal;
+    const copy = async () => {
       const res = await this.#http.put(this.#url(key), {
         headers: { "x-amz-copy-source": source },
-        signal: opts?.signal,
+        signal,
+        tries: 1,
         what: "COPY",
       });
       // A move deletes the source next, so the copy has to be there.
       assertDone(await res.text(), this.provider, "COPY");
+    };
+    try {
+      await retry(copy, { tries: 3, signal });
     } catch (err) {
       // Each service has its own error for a file that is too large.
       const { status = 0 } = err as BucketError;
@@ -182,7 +187,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     );
   }
 
-  protected async delete(opts?: ReadOptions): Promise<void> {
+  protected async _delete(opts?: ReadOptions): Promise<void> {
     // Already gone is success: removing a path twice is a no-op
     await this.#http.delete(this.#url(this.path), {
       signal: opts?.signal,

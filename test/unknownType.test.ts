@@ -5,7 +5,7 @@ import { FS, Memory, mimes } from "../src/index.ts";
 import { caught } from "./helpers.ts";
 
 describe("the type of a write", () => {
-  afterEach(() => delete mimes.glb);
+  afterEach(() => delete mimes.usdz);
   const store = async (type?: string, path = "a.bin") =>
     (await (await Memory().file(path).write("x", { type })).info())!.type;
 
@@ -34,8 +34,8 @@ describe("the type of a write", () => {
     expect(await store(".JPG")).toBe("image/jpeg");
     expect(await store("image/x-custom")).toBe("image/x-custom");
     expect(await store("", "a.txt")).toBe("text/plain");
-    mimes.glb = "model/gltf-binary";
-    expect(await store("glb")).toBe("model/gltf-binary");
+    mimes.usdz = "model/vnd.usdz+zip";
+    expect(await store("usdz")).toBe("model/vnd.usdz+zip");
   });
 
   it("accepts any extension in the name of the file", async () => {

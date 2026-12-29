@@ -47,6 +47,17 @@ describe("randomName", () => {
     expect(ext("text/html")).toBe(".html");
     expect(ext("text/plain")).toBe(".txt");
     expect(ext("text/javascript")).toBe(".js");
+    expect(ext("video/mp4")).toBe(".mp4");
+    expect(ext("application/json")).toBe(".json");
+    expect(ext("application/gzip")).toBe(".gz");
+  });
+
+  it("knows the other names of a type", () => {
+    const ext = (type: string) => randomName("x", { type }).slice(21);
+    expect(ext("image/jpg")).toBe(".jpg");
+    expect(ext("application/x-zip-compressed")).toBe(".zip");
+    expect(ext("audio/x-m4a")).toBe(".m4a");
+    expect(ext("video/quicktime")).toBe(".mov");
   });
 
   it("prefers the type option over the body's own name", () => {
@@ -54,14 +65,10 @@ describe("randomName", () => {
     expect(randomName(named, { type: "image/webp" })).toMatch(/\.webp$/);
   });
 
-  it("falls back to the name for a type it cannot map", () => {
-    const named = new File(["x"], "photo.png");
-    expect(randomName(named, { type: "application/x-custom" })).toMatch(
-      /\.png$/,
-    );
-    expect(randomName("x", { type: "application/x-custom" })).toMatch(
-      /^[A-Za-z0-9]{21}$/,
-    );
+  it("has no extension for a type it cannot map, whatever the name", () => {
+    const type = "application/x-custom";
+    for (const body of ["x", new File(["x"], "evil.html", { type })])
+      expect(randomName(body, { type })).toMatch(/^[A-Za-z0-9]{21}$/);
   });
 
   it("ignores names that have no usable extension", () => {

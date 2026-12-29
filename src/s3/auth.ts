@@ -2,7 +2,13 @@
 import BucketError from "../lib/BucketError.ts";
 import { env } from "../lib/env.ts";
 import { invalidConfig } from "../lib/config.ts";
-import { checkStatus, isTransient, request, retry } from "../lib/http.ts";
+import {
+  checkStatus,
+  isTransient,
+  loginError,
+  request,
+  retry,
+} from "../lib/http.ts";
 import { fs } from "../lib/node.ts";
 import type { S3Auth } from "../lib/types.ts";
 import { getTag, unescapeXml } from "../lib/xml.ts";
@@ -78,11 +84,11 @@ async function readKeys(
   region: string,
 ): Promise<ExpiringKeys> {
   if (!res.ok)
-    throw new BucketError(`S3 could not fetch ${what} credentials`, {
-      provider: "S3",
-      status: res.status,
-      code: "UNAUTHORIZED",
-    });
+    throw loginError(
+      "S3",
+      `S3 could not fetch ${what} credentials: ${res.status}`,
+      res.status,
+    );
   const data: InstanceCredResponse | null = await res.json().catch((err) => {
     // Not the parser's error, which can quote the secret.
     if (err instanceof BucketError) throw err;
@@ -132,9 +138,10 @@ async function machineKeys(region: string) {
     );
   });
   if (!res.ok)
-    throw new BucketError(
+    throw loginError(
+      "S3",
       "No IAM role found. Is this an EC2 instance with an instance profile?",
-      { provider: "S3", status: res.status, code: "UNAUTHORIZED" },
+      res.status,
     );
   const role = (await res.text()).trim().split("\n")[0];
   return readKeys(await get(roles + role, { headers }), "EC2 instance", region);

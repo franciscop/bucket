@@ -36,6 +36,33 @@ describe("trying again", () => {
     expect(calls).toBe(2);
   });
 
+  for (const [name, busy] of Object.entries({
+    "a 503": () => makeResponse("", 503),
+    "a 200 with an error": () =>
+      makeResponse("<Error><Code>SlowDown</Code></Error>"),
+  })) {
+    it(`copies on S3 after ${name}`, async () => {
+      const sent: string[] = [];
+      mockFetch(async (_, init) => {
+        sent.push(init!.method!);
+        return sent.length < 3 ? busy() : makeResponse("<CopyObjectResult/>");
+      });
+      await s3().file("a.txt").moveTo("b.txt");
+      expect(sent).toEqual(["PUT", "PUT", "PUT", "DELETE"]);
+    });
+
+    it(`copies up to 3 times on S3 with ${name}`, async () => {
+      const sent: string[] = [];
+      mockFetch(async (_, init) => {
+        sent.push(init!.method!);
+        return busy();
+      });
+      const err = await caught(() => s3().file("a.txt").moveTo("b.txt"));
+      expect(err.status).toBe(503);
+      expect(sent).toEqual(["PUT", "PUT", "PUT"]);
+    });
+  }
+
   it("treats a timeout of the runtime as a failed connection", async () => {
     let calls = 0;
     mockFetch(async () => {

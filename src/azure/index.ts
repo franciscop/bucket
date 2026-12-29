@@ -4,11 +4,15 @@ import { unescapeXml, extractTags, getTag } from "../lib/xml.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http, type Authorizer } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
-import { encodeKey } from "../lib/urls.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { AzureBucket, BucketInfo } from "../lib/types.ts";
-import { AzureFile, DELETE_HEADERS, type AzureContext } from "./File.ts";
+import {
+  AzureFile,
+  DELETE_HEADERS,
+  makeUrl,
+  type AzureContext,
+} from "./File.ts";
 import { env } from "../lib/env.ts";
 import { fetchIdentityToken } from "./auth.ts";
 import {
@@ -114,22 +118,21 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
 
   // A batch also needs permission to write, so whatever it leaves is deleted
   // one by one.
-  protected async removeAll(files: AzureFile[], opts?: ReadOptions) {
-    const { http, authorize, container } = this.ctx;
-    const base = `${this.ctx.url}/${container}`;
+  protected async _removeAll(files: AzureFile[], opts?: ReadOptions) {
+    const { http, authorize, url, container } = this.ctx;
     const left = await batchDelete(files, {
       http,
-      url: `${base}?restype=container&comp=batch`,
+      url: `${url}/${container}?restype=container&comp=batch`,
       max: 256,
       part: (file) =>
         authorize({
           method: "DELETE",
-          url: `${base}/${encodeKey(file.path)}`,
+          url: makeUrl(this.ctx, file.path),
           headers: { ...DELETE_HEADERS, "Content-Length": "0" },
         }),
       signal: opts?.signal,
     });
-    return super.removeAll(left, opts);
+    return super._removeAll(left, opts);
   }
 }
 

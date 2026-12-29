@@ -7,12 +7,16 @@ import {
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
-import { encodeSegment } from "../lib/urls.ts";
 import { assertName, origin, publicOrigin } from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, GCSBucket } from "../lib/types.ts";
-import { GCSFile, type GCSContext, type GCSObjectMeta } from "./File.ts";
+import {
+  GCSFile,
+  makeUrl,
+  type GCSContext,
+  type GCSObjectMeta,
+} from "./File.ts";
 import { env } from "../lib/env.ts";
 
 export interface GCSConfig {
@@ -131,8 +135,8 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
     };
   }
 
-  protected async removeAll(files: GCSFile[], opts?: ReadOptions) {
-    const { http, url, bucket } = this.ctx;
+  protected async _removeAll(files: GCSFile[], opts?: ReadOptions) {
+    const { http, url } = this.ctx;
     const left = await batchDelete(files, {
       http,
       url: `${url}/batch/storage/v1`,
@@ -140,13 +144,13 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
       // They take the authorization of the batch.
       part: (file) => ({
         method: "DELETE",
-        url: `${url}/storage/v1/b/${bucket}/o/${encodeSegment(file.path)}`,
+        url: makeUrl(this.ctx, file.path),
         headers: {},
       }),
       signal: opts?.signal,
     });
     // Also the ones that failed for a moment, since these are retried.
-    return super.removeAll(left, opts);
+    return super._removeAll(left, opts);
   }
 }
 

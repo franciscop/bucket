@@ -25,10 +25,9 @@ export function randomName(
   content: WriteContent,
   options?: WriteOptions,
 ): string {
-  if (options?.type) {
-    const ext = getExtension(options.type);
-    if (ext) return nanoid() + ext;
-  }
+  // Never from the name then: whoever uploads "x.html" as a type that is allowed
+  // but not in the list would choose the extension.
+  if (options?.type?.trim()) return nanoid() + getExtension(options.type);
   const named = content as { name?: unknown };
   const source = typeof named?.name === "string" ? named.name : "";
   const dot = source.lastIndexOf(".");

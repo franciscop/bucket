@@ -71,7 +71,7 @@ export abstract class BaseBucket<
 
   /** Deletes the listed files, returning the ones that could not be.
    * Overridden where the provider has a batch delete. */
-  protected async removeAll(
+  protected async _removeAll(
     files: F[],
     opts?: ReadOptions,
   ): Promise<FailedFile[]> {
@@ -151,7 +151,7 @@ export abstract class BaseBucket<
     const files = await this.list(filter, opts);
     if (!files.length) return [];
     const errors = new Map<BucketFile, BucketError>();
-    for (const { file, error } of await this.removeAll(files, opts))
+    for (const { file, error } of await this._removeAll(files, opts))
       errors.set(file, error);
     if (!errors.size) return files;
 

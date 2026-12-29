@@ -10,7 +10,7 @@ export interface WriteMeta {
   type: string | null;
   cacheControl?: string;
   disposition?: string;
-  /** Custom metadata, keys lowercased: every provider sends them as headers,
+  /** Custom metadata, keys lowercased: most providers send them as headers,
    * which are case-insensitive, so the casing would not survive a round trip. */
   metadata: Record<string, string>;
 }

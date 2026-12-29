@@ -519,7 +519,7 @@ describe("S3 file().moveTo()", () => {
     expect(err).toBeInstanceOf(BucketError);
     expect(err.provider).toBe("S3");
     expect(err.message).toBe("S3 COPY error: Try again");
-    expect(methods).toEqual(["PUT"]);
+    expect(methods).toEqual(["PUT", "PUT", "PUT"]);
   });
 });
 

@@ -61,13 +61,15 @@ export abstract class BaseFile<
   }
 
   // ── What a provider implements ──────────────────────────────────────────
+  // The ones that change files start with "_": they skip the checks of the
+  // public methods, and plain JavaScript can call them too.
 
   /** Range-aware, status-checked GET. The empty-range shortcut is handled
    * by the base, so `this.range` here is never empty. It only counts from the
    * end if `readsTail`. */
   protected abstract fetch(opts?: ReadOptions): Promise<Response>;
   /** One-request upload of a whole body. */
-  protected abstract put(
+  protected abstract _put(
     data: Uint8Array,
     options: WriteOptions,
   ): Promise<void>;
@@ -77,7 +79,7 @@ export abstract class BaseFile<
    * folder. Compares config and paths only, never the stored files. */
   protected abstract same(other: this): boolean | Promise<boolean>;
   /** Deletes this file. Already gone is success, so removing twice is a no-op. */
-  protected abstract delete(opts?: ReadOptions): Promise<void>;
+  protected abstract _delete(opts?: ReadOptions): Promise<void>;
   /** A URL to read or write this file for some seconds, or null when the
    * provider cannot sign one. */
   protected abstract sign(
@@ -87,19 +89,19 @@ export abstract class BaseFile<
 
   // ── What a provider can improve ─────────────────────────────────────────
 
-  /** How it uploads a large file in parts, or null to always use put(). */
+  /** How it uploads a large file in parts, or null to always use _put(). */
   protected chunks(
     _options: WriteOptions,
   ): ChunkedUpload<unknown, unknown> | null {
     return null;
   }
   /** Copies this file to an already-resolved key in the same bucket. */
-  protected async copy(key: string, opts?: ReadOptions): Promise<void> {
+  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
     await this.at(key).write(this, opts);
   }
   /** Moves this file onto another one of the same provider in a single step,
    * or returns false to copy it and then remove it. It can be the same file. */
-  protected async move(_dest: this): Promise<boolean> {
+  protected async _move(_dest: this): Promise<boolean> {
     return false;
   }
   /** The key for a path given to copyTo() or moveTo(). */
@@ -234,7 +236,7 @@ export abstract class BaseFile<
   ): Promise<this> {
     this.assertWhole("write");
     assertType(options.type);
-    // One wrapper for every provider: whatever a put() rejects with mid-flight
+    // One wrapper for every provider: whatever a _put() rejects with mid-flight
     // after the signal fired comes out as our ABORTED error.
     await withAbort(options.signal, async () => {
       const kept = await this.inherit(content, options);
@@ -248,7 +250,7 @@ export abstract class BaseFile<
 
   #uploader(options: WriteOptions): Uploader<unknown, unknown> {
     return {
-      put: (data) => this.put(data, options),
+      put: (data) => this._put(data, options),
       chunks: this.chunks(options),
     };
   }
@@ -307,20 +309,20 @@ export abstract class BaseFile<
           { code: "INVALID_PATH" },
         );
       if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
-      await this.copy(dest.path, opts);
+      await this._copy(dest.path, opts);
       return dest;
     }
     const key = this.destination(dest);
     // A server-side copy would take the whole file.
     if (this.range) return this.at(key).write(this, opts);
-    await this.copy(key, opts);
+    await this._copy(key, opts);
     return this.at(key);
   }
 
   async remove(opts?: ReadOptions): Promise<this> {
     this.assertWhole("remove");
     throwIfAborted(opts?.signal);
-    await this.delete(opts);
+    await this._delete(opts);
     return this;
   }
 
@@ -337,7 +339,7 @@ export abstract class BaseFile<
     throwIfAborted(opts?.signal);
     if (typeof dest === "string") dest = this.at(this.destination(dest));
     if (dest instanceof BaseFile && dest.constructor === this.constructor) {
-      if (await this.move(dest as this)) return dest;
+      if (await this._move(dest as this)) return dest;
       // Onto itself: copy-then-remove would delete the only copy.
       if (await this.same(dest as this)) return dest;
     }

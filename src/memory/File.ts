@@ -1,4 +1,5 @@
 import BucketError from "../lib/BucketError.ts";
+import { throwIfAborted } from "../lib/abort.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
 import type { FileContext } from "../lib/context.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
@@ -61,7 +62,8 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
 
   // The single place an entry is created, so every write path records the
   // same metadata: nothing a caller passes is dropped.
-  protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
+  protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
+    throwIfAborted(options.signal);
     this.ctx.files.set(this.path, {
       data,
       modified: new Date(),
@@ -69,7 +71,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
     });
   }
 
-  protected async copy(key: string): Promise<void> {
+  protected async _copy(key: string): Promise<void> {
     const entry = this.#entry();
     // A copy of the bytes, not a shared reference: writing to one file must
     // never mutate the other.
@@ -85,7 +87,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
     return this.path === other.path && this.ctx.files === other.ctx.files;
   }
 
-  protected async delete(): Promise<void> {
+  protected async _delete(): Promise<void> {
     this.ctx.files.delete(this.path);
   }
 

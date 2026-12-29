@@ -189,10 +189,12 @@ export class FSFile extends BaseFile<FSContext, null> {
   /** Replaces this file with what `fill` writes in the path that it gets. */
   async #replace(
     fill: (path: string, mode: number) => Promise<void>,
+    signal?: AbortSignal,
   ): Promise<void> {
     const draft = await this.#draft();
     try {
       await fill(draft.path, draft.mode);
+      throwIfAborted(signal);
       await draft.commit();
     } catch (err) {
       await draft.discard();
@@ -201,19 +203,22 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   // The filesystem has no metadata store, so only the bytes are kept.
-  protected put(data: Uint8Array, { signal }: WriteOptions): Promise<void> {
-    return this.#replace((path, mode) =>
-      node.fsp.writeFile(path, data, { signal, mode }),
+  protected _put(data: Uint8Array, { signal }: WriteOptions): Promise<void> {
+    return this.#replace(
+      (path, mode) => node.fsp.writeFile(path, data, { signal, mode }),
+      signal,
     );
   }
 
-  protected copy(key: string): Promise<void> {
-    return this.at(key).#replace((path) =>
-      node.fsp.copyFile(this.#abs, path).catch(async (err) => {
-        // Each system has a different error for copying a folder.
-        await this.#assertFile(err);
-        return fsError(err);
-      }),
+  protected _copy(key: string, opts?: ReadOptions): Promise<void> {
+    return this.at(key).#replace(
+      (path) =>
+        node.fsp.copyFile(this.#abs, path).catch(async (err) => {
+          // Each system has a different error for copying a folder.
+          await this.#assertFile(err);
+          return fsError(err);
+        }),
+      opts?.signal,
     );
   }
 
@@ -228,7 +233,7 @@ export class FSFile extends BaseFile<FSContext, null> {
 
   // Atomic, and it keeps the file when both paths lead to it (letter case, a
   // symlinked folder).
-  protected async move(dest: this): Promise<boolean> {
+  protected async _move(dest: this): Promise<boolean> {
     // A rename would take the folder with everything in it.
     await this.#assertFile();
     await dest.#mkdir();
@@ -242,7 +247,7 @@ export class FSFile extends BaseFile<FSContext, null> {
     }
   }
 
-  protected async delete(): Promise<void> {
+  protected async _delete(): Promise<void> {
     try {
       await node.fsp.unlink(this.#abs);
     } catch (err) {

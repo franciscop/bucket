@@ -84,9 +84,8 @@ export const backoff = (attempt: number, signal?: AbortSignal, asked = 0) =>
   });
 
 /** Runs `fn` until it works, up to `tries` times, while `when` accepts its
- * error. This is the only place that retries: the requests in Http do it by
- * themselves, and it wraps the work that needs more than one request, or that
- * can only tell a failure from the content of the response. */
+ * error. The requests in Http use it by themselves. Use it for work that needs
+ * more than one request, or whose response has to be read to see a failure. */
 export async function retry<T>(
   fn: () => Promise<T>,
   {
@@ -111,6 +110,19 @@ export async function retry<T>(
     throwIfAborted(signal);
   }
 }
+
+/** The signal for discarding a failed upload. It cannot be the one of the user,
+ * which may have fired, but whoever aborts is waiting for this too. */
+export const cleanupSignal = () => AbortSignal.timeout(10_000);
+
+/** The error of a login that did not work, which is only UNAUTHORIZED when it
+ * would not work a moment later either. */
+export const loginError = (provider: string, message: string, status: number) =>
+  new BucketError(message, {
+    provider,
+    status,
+    code: RETRIABLE.has(status) ? undefined : "UNAUTHORIZED",
+  });
 
 /** Rethrows a failed connection as ABORTED or NETWORK. Without an abort, a
  * TimeoutError is the runtime's own limit. */

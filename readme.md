@@ -385,7 +385,7 @@ await db.user.update({ avatar: file.path });
 
 To store what others upload, always pass a `type` that you checked. Without it, the name of their file decides the extension and the type, which could be a web page. See [Accept an upload](#accept-an-upload).
 
-The extension comes from `type` when you pass one, and otherwise from a name the body carries of its own, which means a `File` or a file from any bucket. A body with neither (a string, a `Buffer`, a bare `Blob`, a stream) gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
+The extension comes from `type` when you pass one, and there is none if the type is not [in the list](#file-types). Without a `type`, it comes from a name the body carries of its own, which means a `File` or a file from any bucket. A body with neither (a string, a `Buffer`, a bare `Blob`, a stream) gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
 
 ```js
 await bucket.create(stream, { type: "image/png" }); // fO0k2lRz8qWpAx3cVbNmY.png
@@ -463,7 +463,7 @@ await bucket.file("photo.jpg").info();
 // }
 ```
 
-Only a missing file resolves to `null`; other failures, like permissions or network errors, still throw. The `type` is `null` when it is unknown, which is also how `application/octet-stream` reads, since the services store it for the files without a type. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
+Only a missing file resolves to `null`; other failures, like [permissions](#what-happens-when-a-file-doesnt-exist) or network errors, still throw. The `type` is `null` when it is unknown, which is also how `application/octet-stream` reads, since the services store it for the files without a type. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
 
 Everything `write()` accepts round-trips through `info()` on every provider except the local filesystem, which has no metadata store and so reports `metadata: {}`, no `cacheControl` and no `disposition` whatever you wrote.
 
@@ -514,7 +514,7 @@ Reads the file contents parsed as JSON:
 await bucket.file("config.json").json();
 ```
 
-Matches the `Blob`/`Response` API. Throws `NOT_FOUND` if the file does not exist.
+Matches the `Blob`/`Response` API. Throws `NOT_FOUND` if the file does not exist, and a `SyntaxError` if it is not valid JSON.
 
 ### file.arrayBuffer()
 
@@ -816,7 +816,7 @@ await pipeline(
 
 ### file.writable()
 
-Returns a web `WritableStream<Uint8Array>` that writes to the file, synchronously:
+Returns a web `WritableStream` that writes to the file, synchronously. It takes bytes and strings:
 
 ```js
 bucket.file("output.txt").writable();
@@ -941,7 +941,7 @@ await fetch(url, { method: "PUT", body: fileInput.files[0] });
 
 The browser blocks this unless the bucket allows it. In the CORS settings of your provider, allow the `PUT` method and the `Content-Type` header from the origin of your site, like `https://example.com`. On Azure, allow the `x-ms-blob-type` header as well.
 
-Until it expires, the URL can be used many times, to store any content of any size and type in that path.
+Until it expires, the URL can be used many times, to store any content of any size and type in that path. Check the `size` and `type` with [`.info()`](#fileinfo) before you use the file or show it to others.
 
 Azure also requires a header saying which kind of blob to create:
 
@@ -1376,19 +1376,36 @@ Leave SVG out of the list, since it can contain scripts too. The content can sti
 
 ### Fastify uploads
 
-`@fastify/multipart` is stream-based, so `part.file` is a Node stream and the type comes from `part.mimetype`. Uploading from the stream means the file never has to fit in memory:
+`@fastify/multipart` gives you each file as a Node stream in `part.file`, so it never has to fit in memory:
 
 ```js
 import Fastify from "fastify";
 import multipart from "@fastify/multipart";
 
+const IMAGES = ["image/png", "image/jpeg", "image/webp"];
+
 const app = Fastify();
 const uploads = bucket.folder("uploads");
 
+const fail = (statusCode, message) => {
+  throw Object.assign(new Error(message), { statusCode });
+};
+
 app.register(multipart, {
   attachFieldsToBody: "keyValues",
+  limits: { fileSize: 10 * 1024 * 1024 }, // 1 MB by default
   async onFile(part) {
-    part.value = await uploads.create(part.file, { type: part.mimetype });
+    const type = part.mimetype;
+    if (!IMAGES.includes(type)) {
+      part.file.resume(); // Or the next request of this client can hang
+      fail(415, "Not an image");
+    }
+    const file = await uploads.create(part.file, { type });
+    if (part.file.truncated) {
+      await file.remove();
+      fail(413, "The image is too large");
+    }
+    part.value = file;
   },
 });
 
@@ -1397,7 +1414,9 @@ app.post("/upload", async (req) => {
 });
 ```
 
-`part.mimetype` comes from the client, so check it against your own list first, as in [Accept an upload](#accept-an-upload).
+A file over the limit is cut there and its stream ends as if it were complete. That is why the example looks at `truncated` and removes it.
+
+The list of types is there for the reasons in [Accept an upload](#accept-an-upload).
 
 ### Express and Multer
 
@@ -1408,6 +1427,8 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import express from "express";
 import multer from "multer";
+
+const IMAGES = ["image/png", "image/jpeg", "image/webp"];
 
 const app = express();
 
@@ -1441,9 +1462,15 @@ function bucketStorage(bucket) {
   };
 }
 
-const upload = multer({ storage: bucketStorage(bucket.folder("uploads")) });
+const upload = multer({
+  storage: bucketStorage(bucket.folder("uploads")),
+  fileFilter(req, file, callback) {
+    callback(null, IMAGES.includes(file.mimetype));
+  },
+});
 
 app.post("/upload", upload.single("profile"), (req, res) => {
+  if (!req.file) return res.status(400).send("Not an image");
   res.json({ path: req.file.path }); // req.file.bucketFile is the BucketFile
 });
 ```
@@ -1458,22 +1485,26 @@ Formidable's `fileWriteStreamHandler` has to return a `Writable` synchronously, 
 import formidable from "formidable";
 import { PassThrough } from "node:stream";
 
+const IMAGES = ["image/png", "image/jpeg", "image/webp"];
 const uploads = bucket.folder("uploads");
 
 const form = formidable({
+  filter: (part) => IMAGES.includes(part.mimetype),
   fileWriteStreamHandler(file) {
     const stream = new PassThrough();
     file.bucketFile = uploads.create(stream, { type: file.mimetype });
+    file.bucketFile.catch(() => {}); // Or a cancelled upload stops the server
     return stream;
   },
 });
 
 const [fields, files] = await form.parse(req);
+if (!files.profile) throw new Error("Not an image");
 const profile = await files.profile[0].bucketFile;
 console.log(profile.path); // "uploads/81K2ladhL1tVdNrDvhPLR.png"
 ```
 
-Putting the promise on `file` rather than on a variable outside the handler keeps each upload tied to its own field, so a form with several files works unchanged. Await every one of them: an upload nobody awaits turns a failure into an unhandled rejection.
+Putting the promise on `file` rather than on a variable outside the handler keeps each upload tied to its own field, so a form with several files works unchanged. Await every one of them, since that is where you see the ones that failed.
 
 ### Large file uploads
 
@@ -1516,6 +1547,8 @@ await r2.file("backup.tar").write(s3.file("backup.tar"));
 ```
 
 A write that fails or is aborted partway cleans up the chunks it already uploaded, so a broken upload leaves nothing behind: no partial object, and no half-finished multipart session quietly accruing storage charges. The exception is Azure, which cannot cancel an upload: there is no partial file, but it keeps the chunks for a week before deleting them.
+
+Cleaning up takes at most 10 seconds. If the service does not answer in that time, or your process is killed, the chunks stay there, and S3, R2 and Backblaze bill them. A lifecycle rule in the bucket that deletes incomplete uploads covers those cases.
 
 When two large uploads write the same file at once on Azure, only the first to finish succeeds. The other throws a `BucketError` with code `"CONFLICT"`.
 
@@ -1653,10 +1686,10 @@ mimes.xyz; // undefined
 The extensions are in lowercase and without the dot. If yours is missing, add it when your app starts, and every bucket will use it:
 
 ```js
-mimes.glb = "model/gltf-binary";
+mimes.usdz = "model/vnd.usdz+zip";
 
-await bucket.file("chair.glb").write(model); // stored as model/gltf-binary
-await bucket.create(model, { type: "glb" }); // the same, as fO0k2lRz8qWpAx3cVbNmY.glb
+await bucket.file("chair.usdz").write(model); // stored as model/vnd.usdz+zip
+await bucket.create(model, { type: "usdz" }); // the same, as fO0k2lRz8qWpAx3cVbNmY.usdz
 ```
 
 ### Zip files
@@ -1705,6 +1738,14 @@ Everything else is Web standards: request signing uses **WebCrypto** (`crypto.su
 ### What happens when a file doesn't exist?
 
 `.info()` and `.exists()` never throw for a missing file: they return `null` and `false` respectively. All other read methods (`.text()`, `.json()`, `.arrayBuffer()`, etc.) will throw if the file doesn't exist.
+
+On S3, that needs the `s3:ListBucket` permission on the bucket. Without it, S3 answers `403` for a missing file, so all of them throw `FORBIDDEN`, including `.exists()`.
+
+A bucket that does not exist can look the same as a missing file. To check your name and keys, for example when your server starts, start listing it, which throws if the bucket is not there:
+
+```js
+for await (const file of bucket) break; // only asks for the first page
+```
 
 ### What happens on a network or auth error?
 
@@ -1774,7 +1815,7 @@ const text = await bucket.file("big.csv").text({ signal: controller.signal });
 
 Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). `scan()` rejects when you call it rather than on the first iteration, and stops a loop already running.
 
-Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed.
+Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, if the service answers within 10 seconds.
 
 Treat an abort as "stop as soon as possible", and check the state afterwards if you need to know how far it got.
 

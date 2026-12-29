@@ -7,7 +7,12 @@ import { sha256base64 } from "../lib/webcrypto.ts";
 import { escapeXml, extractTags, getTag, unescapeXml } from "../lib/xml.ts";
 import { pool } from "../lib/pool.ts";
 import { PART_SIZE, type ChunkedUpload } from "../lib/chunkedWritable.ts";
-import { retry, type Http, type SendOptions } from "../lib/http.ts";
+import {
+  cleanupSignal,
+  retry,
+  type Http,
+  type SendOptions,
+} from "../lib/http.ts";
 
 export interface S3UploadOptions {
   provider: string;
@@ -19,7 +24,7 @@ export interface S3UploadOptions {
   headers: Record<string, string>;
   /** Sends the checksum of each part too. */
   checksums?: boolean;
-  /** Cancels the upload. Never passed to abort(), which has to clean up
+  /** Cancels the upload. Not used by abort(), which has to clean up
    * precisely because the signal already fired. */
   signal?: AbortSignal;
 }
@@ -108,9 +113,8 @@ async function finish(
 }
 
 async function abort(o: S3UploadOptions, uploadId: string): Promise<void> {
-  // No signal: this is the cleanup for an already-aborted upload, so it
-  // has to run or the parts stay open and billed.
-  await request({ ...o, signal: undefined }, "DELETE", { uploadId });
+  // It has to run after an abort too, or the parts stay open and billed.
+  await request(o, "DELETE", { uploadId }, { signal: cleanupSignal() });
 }
 
 const partXml = (n: number, etag: string, sum?: string): string =>

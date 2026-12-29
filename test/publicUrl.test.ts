@@ -177,9 +177,8 @@ describe("publicUrl encodes the path", () => {
 });
 
 describe("publicUrl falls back to an env var", () => {
-  // Every provider reads its env vars once, at module load, so setting
-  // process.env from inside a test is too late. Each case runs in its own
-  // process with only that variable set.
+  // Each runs in its own process with only that variable, away from the rest of
+  // the environment.
   const vars: Record<string, string> = {
     AWS_PUBLIC_URL: `S3("my-bucket", { id: "x", secret: "y" })`,
     R2_PUBLIC_URL: `R2("my-bucket", { id: "x", secret: "y", account: "a", url: "" })`,

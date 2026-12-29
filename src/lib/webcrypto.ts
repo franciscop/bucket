@@ -1,8 +1,6 @@
 // WebCrypto-based primitives so request signing works in any runtime
 // (browsers, Cloudflare Workers, Bun, Node) without `node:crypto`.
 
-import { invalidConfig } from "./config.ts";
-
 const enc = new TextEncoder();
 
 // Uint8Array -> BufferSource. Safe at runtime; works around the strict
@@ -52,27 +50,21 @@ export async function hmacSha256(
   return new Uint8Array(await crypto.subtle.sign("HMAC", k, src(data)));
 }
 
-// Import a PKCS#8 PEM private key (as used by GCS service accounts) for RSA signing.
+/** Imports a PKCS#8 PEM private key for RSA signing. */
 export async function importRsaPkcs8(pem: string): Promise<CryptoKey> {
-  try {
-    const der = base64ToBytes(
-      pem
-        .replace(/-----BEGIN [^-]+-----/, "")
-        .replace(/-----END [^-]+-----/, "")
-        .replace(/\s+/g, ""),
-    );
-    return await crypto.subtle.importKey(
-      "pkcs8",
-      src(der),
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
-  } catch {
-    return invalidConfig(
-      'The GCS private key is not valid. It has to be the whole "private_key" of the JSON file, without the quotes around it',
-    );
-  }
+  const der = base64ToBytes(
+    pem
+      .replace(/-----BEGIN [^-]+-----/, "")
+      .replace(/-----END [^-]+-----/, "")
+      .replace(/\s+/g, ""),
+  );
+  return crypto.subtle.importKey(
+    "pkcs8",
+    src(der),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
 }
 
 export async function rsaSha256(
@@ -84,10 +76,8 @@ export async function rsaSha256(
   );
 }
 
-// Base64-encoded SHA-256 digest, for the S3 `x-amz-checksum-sha256` header.
-// The multi-object-delete API (POST /?delete) requires a body integrity header
-// (Content-MD5 or an x-amz-checksum-*); we use SHA-256 since WebCrypto provides
-// it and S3, R2 and MinIO all accept it.
+// For the S3 `x-amz-checksum-sha256` header, which bulk deletes and uploads to
+// buckets with Object Lock need. MD5 works too, but WebCrypto does not have it.
 export async function sha256base64(data: string | Uint8Array): Promise<string> {
   const buf = await crypto.subtle.digest("SHA-256", src(data));
   return toBase64(new Uint8Array(buf));
