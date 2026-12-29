@@ -46,16 +46,31 @@ export const isTransient = (err: unknown): boolean =>
   err instanceof BucketError &&
   (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
 
+const MAX_WAIT = 10_000;
+
+/** The ms that a server asks to wait, in its seconds or its date. */
+function askedWait(res: Response): number {
+  const after = res.headers.get("retry-after") ?? "";
+  const ms = /^\d+$/.test(after)
+    ? Number(after) * 1000
+    : Date.parse(after) - Date.now();
+  return Math.min(Math.max(ms || 0, 0), MAX_WAIT);
+}
+
+/** The same for the errors, for whoever retries after catching one. */
+const askedWaits = new WeakMap<BucketError, number>();
+
 /** Waits before another attempt, or until aborted. Exponential with jitter, so
- * clients throttled together do not all come back at once. */
-export const backoff = (attempt: number, signal?: AbortSignal) =>
+ * clients throttled together do not all come back at once. It is on top of the
+ * `asked` ms. */
+export const backoff = (attempt: number, signal?: AbortSignal, asked = 0) =>
   new Promise<void>((resolve) => {
     const done = () => {
       clearTimeout(timer);
       signal?.removeEventListener("abort", done);
       resolve();
     };
-    const ms = 2 ** attempt * 100 * (0.5 + Math.random());
+    const ms = asked + 2 ** attempt * 100 * (0.5 + Math.random());
     const timer = setTimeout(done, ms);
     signal?.addEventListener("abort", done);
     if (signal?.aborted) done();
@@ -68,12 +83,14 @@ export async function retry<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
+    let asked: number | undefined;
     try {
       return await fn();
     } catch (err) {
       if (attempt >= 5 || !isTransient(err)) throw err;
+      asked = askedWaits.get(err as BucketError);
     }
-    await backoff(attempt, signal);
+    await backoff(attempt, signal, asked);
     throwIfAborted(signal);
   }
 }
@@ -177,10 +194,12 @@ export async function checkStatus(
   if (res.ok || ok.includes(res.status)) return res;
   const file = path ? ` for "${path}"` : "";
   const reason = redirection(res) || (await reasonOf(res));
-  throw new BucketError(
+  const error = new BucketError(
     `${provider} ${what} error: ${res.status}${file}${reason}`,
     { provider, status: res.status },
   );
+  askedWaits.set(error, askedWait(res));
+  throw error;
 }
 
 export interface HttpOptions {
@@ -238,10 +257,12 @@ export class Http {
     const { provider, retries = 2, authorize, refresh } = this.#opts;
     const attempts = IDEMPOTENT.has(method.toUpperCase()) ? retries + 1 : 1;
     let attempt = 0;
+    let asked = 0;
     let refreshed = false;
 
     for (;;) {
-      if (attempt) await backoff(attempt, options.signal);
+      if (attempt) await backoff(attempt, options.signal, asked);
+      asked = 0;
       // Re-authorize on every attempt: a signature carries a timestamp, and a
       // token may have been refreshed since the last try.
       const plain: HttpRequest = {
@@ -286,7 +307,10 @@ export class Http {
         await abortable(refresh(req), options.signal);
         continue;
       }
-      if (RETRIABLE.has(res.status) && ++attempt < attempts) continue;
+      if (RETRIABLE.has(res.status) && ++attempt < attempts) {
+        asked = askedWait(res);
+        continue;
+      }
       return options.raw
         ? res
         : checkStatus(

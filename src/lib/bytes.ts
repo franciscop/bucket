@@ -18,12 +18,36 @@ export function asBytes(data: unknown): Uint8Array | null {
 }
 
 /** `asBytes()` for a piece of a stream, which has to be bytes or text. */
-export function chunkBytes(chunk: unknown): Uint8Array {
+function chunkBytes(chunk: unknown): Uint8Array {
   const data = asBytes(chunk);
   if (data) return data;
   throw new BucketError("A stream to write can only contain bytes or strings", {
     code: "INVALID_CONTENT",
   });
+}
+
+/** Turns the pieces of one stream into bytes. An emoji takes two units of a
+ * string, so when a piece ends in the first one it waits for the next piece. */
+export class ChunkEncoder {
+  #half = "";
+
+  encode(chunk: unknown): Uint8Array {
+    if (typeof chunk !== "string") {
+      const data = chunkBytes(chunk);
+      return this.#half ? concat([this.end(), data]) : data;
+    }
+    const text = this.#half + chunk;
+    const cut = /[\ud800-\udbff]$/.test(text) ? text.length - 1 : text.length;
+    this.#half = text.slice(cut);
+    return toBytes(text.slice(0, cut));
+  }
+
+  /** What was still waiting. */
+  end(): Uint8Array {
+    const half = this.#half;
+    this.#half = "";
+    return toBytes(half);
+  }
 }
 
 /** One Uint8Array holding every chunk in order. */

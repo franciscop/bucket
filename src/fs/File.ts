@@ -9,7 +9,6 @@ import {
   withAbort,
   type ReadOptions,
 } from "../lib/abort.ts";
-import { chunkBytes } from "../lib/bytes.ts";
 import guardedWritable from "../lib/guardedWritable.ts";
 import promiseToReadable from "../lib/promiseToReadable.ts";
 import { atSize, isEmptyRange } from "../lib/range.ts";
@@ -330,7 +329,7 @@ export class FSFile extends BaseFile<FSContext, null> {
         write: async (chunk) => {
           if (failed) writeError(failed);
           // A copy, since the caller can reuse its buffer once this resolves.
-          const data = new Uint8Array(chunkBytes(chunk));
+          const data = new Uint8Array(chunk);
           if (!writer!.write(data) && !writer!.destroyed) {
             // "close" too: after an error, "drain" never comes.
             await new Promise<void>((resolve) => {

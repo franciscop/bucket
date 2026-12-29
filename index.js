@@ -58,10 +58,10 @@ async function withAbort(signal, fn) {
 function abortable(work, signal) {
   if (!signal) return work;
   return new Promise((resolve, reject) => {
-    const abort = () => reject(abortError(signal));
-    if (signal.aborted) abort();
-    signal.addEventListener("abort", abort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    const abort2 = () => reject(abortError(signal));
+    if (signal.aborted) abort2();
+    signal.addEventListener("abort", abort2, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort2));
   });
 }
 
@@ -139,6 +139,25 @@ function chunkBytes(chunk) {
     code: "INVALID_CONTENT"
   });
 }
+var ChunkEncoder = class {
+  #half = "";
+  encode(chunk) {
+    if (typeof chunk !== "string") {
+      const data = chunkBytes(chunk);
+      return this.#half ? concat([this.end(), data]) : data;
+    }
+    const text = this.#half + chunk;
+    const cut = /[\ud800-\udbff]$/.test(text) ? text.length - 1 : text.length;
+    this.#half = text.slice(cut);
+    return toBytes(text.slice(0, cut));
+  }
+  /** What was still waiting. */
+  end() {
+    const half = this.#half;
+    this.#half = "";
+    return toBytes(half);
+  }
+};
 function concat(chunks) {
   const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
   let offset2 = 0;
@@ -159,6 +178,7 @@ var fsp = fs?.promises;
 
 // src/lib/guardedWritable.ts
 function guardedWritable(sink, signal) {
+  const encoder2 = new ChunkEncoder();
   let busy = false;
   let discarding;
   let onAbort = () => {
@@ -194,10 +214,14 @@ function guardedWritable(sink, signal) {
       });
     },
     write: (chunk) => guard(async () => {
-      await sink.write(chunk);
+      await sink.write(encoder2.encode(chunk));
       throwIfAborted(signal);
     }),
-    close: () => guard(() => sink.close()).then(unlisten),
+    close: () => guard(async () => {
+      const rest = encoder2.end();
+      if (rest.length) await sink.write(rest);
+      await sink.close();
+    }).then(unlisten),
     abort: discard
   });
 }
@@ -315,7 +339,7 @@ function chunkedWritable(target, signal) {
   const chunker = new Chunker(target);
   return guardedWritable(
     {
-      write: async (chunk) => chunker.write(chunkBytes(chunk)),
+      write: (chunk) => chunker.write(chunk),
       close: () => chunker.close(),
       discard: () => chunker.abort()
     },
@@ -366,25 +390,34 @@ var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all
 var RETRIABLE = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
 var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
 var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
-var backoff = (attempt, signal) => new Promise((resolve) => {
+var MAX_WAIT = 1e4;
+function askedWait(res) {
+  const after = res.headers.get("retry-after") ?? "";
+  const ms = /^\d+$/.test(after) ? Number(after) * 1e3 : Date.parse(after) - Date.now();
+  return Math.min(Math.max(ms || 0, 0), MAX_WAIT);
+}
+var askedWaits = /* @__PURE__ */ new WeakMap();
+var backoff = (attempt, signal, asked = 0) => new Promise((resolve) => {
   const done = () => {
     clearTimeout(timer);
     signal?.removeEventListener("abort", done);
     resolve();
   };
-  const ms = 2 ** attempt * 100 * (0.5 + Math.random());
+  const ms = asked + 2 ** attempt * 100 * (0.5 + Math.random());
   const timer = setTimeout(done, ms);
   signal?.addEventListener("abort", done);
   if (signal?.aborted) done();
 });
 async function retry(fn, signal) {
   for (let attempt = 1; ; attempt++) {
+    let asked;
     try {
       return await fn();
     } catch (err) {
       if (attempt >= 5 || !isTransient(err)) throw err;
+      asked = askedWaits.get(err);
     }
-    await backoff(attempt, signal);
+    await backoff(attempt, signal, asked);
     throwIfAborted(signal);
   }
 }
@@ -453,10 +486,12 @@ async function checkStatus(res, provider, what, ok = [], path2) {
   if (res.ok || ok.includes(res.status)) return res;
   const file = path2 ? ` for "${path2}"` : "";
   const reason = redirection(res) || await reasonOf(res);
-  throw new BucketError(
+  const error = new BucketError(
     `${provider} ${what} error: ${res.status}${file}${reason}`,
     { provider, status: res.status }
   );
+  askedWaits.set(error, askedWait(res));
+  throw error;
 }
 var Http = class _Http {
   #opts;
@@ -490,9 +525,11 @@ var Http = class _Http {
     const { provider, retries = 2, authorize: authorize2, refresh } = this.#opts;
     const attempts = IDEMPOTENT.has(method.toUpperCase()) ? retries + 1 : 1;
     let attempt = 0;
+    let asked = 0;
     let refreshed = false;
     for (; ; ) {
-      if (attempt) await backoff(attempt, options.signal);
+      if (attempt) await backoff(attempt, options.signal, asked);
+      asked = 0;
       const plain = {
         method: method.toUpperCase(),
         url,
@@ -519,7 +556,10 @@ var Http = class _Http {
         await abortable(refresh(req), options.signal);
         continue;
       }
-      if (RETRIABLE.has(res.status) && ++attempt < attempts) continue;
+      if (RETRIABLE.has(res.status) && ++attempt < attempts) {
+        asked = askedWait(res);
+        continue;
+      }
       return options.raw ? res : checkStatus(
         res,
         provider,
@@ -614,8 +654,8 @@ function publicUrlFrom(base, path2) {
 // src/lib/filter.ts
 var invalid = (got, method) => {
   const describe = got === void 0 ? "no filter" : got === null ? "null" : typeof got === "string" ? `the string ${JSON.stringify(got)}` : `a ${typeof got}`;
-  const byName = "a RegExp like /\\.tmp$/ to match by name";
-  const hint = got && typeof got === "object" ? "The filter goes first, and the options second." : method === "remove" ? `Use .remove(/./) to empty it, .folder(path) to scope it, or ${byName}.` : `Use .folder(path) to scope it, or ${byName}.`;
+  const byName2 = "a RegExp like /\\.tmp$/ to match by name";
+  const hint = got && typeof got === "object" ? "The filter goes first, and the options second." : method === "remove" ? `Use .remove(/./) to empty it, .folder(path) to scope it, or ${byName2}.` : `Use .folder(path) to scope it, or ${byName2}.`;
   throw new BucketError(
     `${method}() ${method === "remove" ? "needs" : "takes"} a RegExp filter, got ${describe}. ${hint}`,
     { code: "INVALID_FILTER" }
@@ -819,10 +859,20 @@ function scope(prefix, filter) {
   };
 }
 
+// src/lib/pool.ts
+async function pool(items, size, fn) {
+  const queue = items.values();
+  const work = async () => {
+    for (const item of queue) await fn(item);
+  };
+  const workers = Math.min(items.length, size);
+  await Promise.all(Array.from({ length: workers }, work));
+}
+
 // src/lib/range.ts
 var offset = (n) => n === -Infinity ? 0 : Math.trunc(n) || 0;
-function composeRange(base, start, end) {
-  const from = offset(start);
+function composeRange(base, start2, end) {
+  const from = offset(start2);
   const to = end === void 0 || end === Infinity ? void 0 : offset(end);
   if (base?.cuts || from < 0 || (to ?? 0) < 0)
     return {
@@ -837,23 +887,23 @@ function composeRange(base, start, end) {
   return e === void 0 ? { start: s } : { start: s, end: e };
 }
 function atSize(range, size) {
-  let start = 0;
+  let start2 = 0;
   let end = size;
   for (const [from, to] of [
     [range.start, range.end],
     ...range.cuts ?? []
   ]) {
-    const at = (n) => n < 0 ? Math.max(start, end + n) : Math.min(end, start + n);
+    const at = (n) => n < 0 ? Math.max(start2, end + n) : Math.min(end, start2 + n);
     const next = at(from);
     end = Math.max(next, at(to ?? Infinity));
-    start = next;
+    start2 = next;
   }
-  return { start, end };
+  return { start: start2, end };
 }
 function isEmptyRange(range) {
   return range.end !== void 0 && range.end <= range.start;
 }
-var isTail = ({ start, end, cuts }) => start === 0 && end === void 0 && cuts?.length === 1 && cuts[0][0] < 0 && cuts[0][1] === void 0;
+var isTail = ({ start: start2, end, cuts }) => start2 === 0 && end === void 0 && cuts?.length === 1 && cuts[0][0] < 0 && cuts[0][1] === void 0;
 function rangeHeaders(range, name = "Range") {
   if (!range) return {};
   if (range.cuts) return { [name]: `bytes=${range.cuts[0][0]}` };
@@ -862,10 +912,10 @@ function rangeHeaders(range, name = "Range") {
 }
 function rangeSize(range, total) {
   if (!range) return total;
-  const { start, end } = atSize(range, total);
-  return end - start;
+  const { start: start2, end } = atSize(range, total);
+  return end - start2;
 }
-function clip(body, { start, end = Infinity }, fail) {
+function clip(body, { start: start2, end = Infinity }, fail) {
   const reader = body.getReader();
   let at = 0;
   return new ReadableStream({
@@ -873,7 +923,7 @@ function clip(body, { start, end = Infinity }, fail) {
       while (at < end) {
         const { done, value } = await reader.read().catch(fail);
         if (done) break;
-        const piece = value.subarray(Math.max(start - at, 0), end - at);
+        const piece = value.subarray(Math.max(start2 - at, 0), end - at);
         at += value.length;
         if (!piece.length) continue;
         controller.enqueue(piece);
@@ -1048,9 +1098,9 @@ var BaseFile = class _BaseFile {
   meta(options, content) {
     return writeMeta(this.path, options, content);
   }
-  slice(start, end) {
+  slice(start2, end) {
     const f = this.at(this.path);
-    f.range = composeRange(this.range, start, end);
+    f.range = composeRange(this.range, start2, end);
     return f;
   }
   /** A slice can only be read: anything else would reach its whole file. */
@@ -1287,7 +1337,13 @@ var BaseFile = class _BaseFile {
     const { signal: own } = canceller;
     const writer = this.writable({ ...options, signal: own }).getWriter();
     const writable = new Writable({
-      write: (chunk, _, done) => void writer.write(chunk).then(() => done(), done),
+      // Node would corrupt an emoji that is split between two strings.
+      decodeStrings: false,
+      write: (chunk, encoding, done) => {
+        const text = typeof chunk === "string" && !/^utf-?8$/i.test(encoding);
+        const data = text ? Buffer.from(chunk, encoding) : chunk;
+        void writer.write(data).then(() => done(), done);
+      },
       final: (done) => void writer.close().then(() => done(), done),
       destroy: (err, done) => {
         signal?.removeEventListener("abort", cancel);
@@ -1331,18 +1387,14 @@ var BaseBucket = class {
    * Overridden where the provider has a batch delete. */
   async removeAll(files, opts) {
     const failed = [];
-    const queue = files.values();
-    const work = async () => {
-      for (const file of queue)
-        try {
-          await file.remove(opts);
-        } catch (err) {
-          throwIfAborted(opts?.signal);
-          failed.push({ file, error: this.failure(err) });
-        }
-    };
-    const workers = Math.min(files.length, MAX_REMOVES);
-    await Promise.all(Array.from({ length: workers }, work));
+    await pool(files, MAX_REMOVES, async (file) => {
+      try {
+        await file.remove(opts);
+      } catch (err) {
+        throwIfAborted(opts?.signal);
+        failed.push({ file, error: this.failure(err) });
+      }
+    });
     return failed;
   }
   failure(err) {
@@ -1503,9 +1555,9 @@ var FSFile = class _FSFile extends BaseFile {
     try {
       const stat = await fh.stat();
       if (stat.isDirectory()) this.#isFolder();
-      const { start, end } = atSize(this.range, stat.size);
-      const buf = Buffer.alloc(end - start);
-      if (end > start) await fh.read(buf, 0, end - start, start);
+      const { start: start2, end } = atSize(this.range, stat.size);
+      const buf = Buffer.alloc(end - start2);
+      if (end > start2) await fh.read(buf, 0, end - start2, start2);
       return buf;
     } catch (err) {
       return fsError(err);
@@ -1650,18 +1702,18 @@ var FSFile = class _FSFile extends BaseFile {
       objectMode: false
     });
     const signal = opts?.signal;
-    const abort = () => readable.destroy(abortError(signal));
-    if (signal?.aborted) abort();
-    signal?.addEventListener("abort", abort, { once: true });
-    readable.once("close", () => signal?.removeEventListener("abort", abort));
+    const abort2 = () => readable.destroy(abortError(signal));
+    if (signal?.aborted) abort2();
+    signal?.addEventListener("abort", abort2, { once: true });
+    readable.once("close", () => signal?.removeEventListener("abort", abort2));
     return readable;
   }
   async *#chunks() {
     const { range } = await this.fromStart();
     if (range && isEmptyRange(range)) return;
-    const { start = 0, end } = range ?? {};
+    const { start: start2 = 0, end } = range ?? {};
     const source = fs.createReadStream(this.#abs, {
-      start,
+      start: start2,
       ...end !== void 0 ? { end: end - 1 } : {}
     });
     try {
@@ -1701,7 +1753,7 @@ var FSFile = class _FSFile extends BaseFile {
         },
         write: async (chunk) => {
           if (failed) writeError(failed);
-          const data = new Uint8Array(chunkBytes(chunk));
+          const data = new Uint8Array(chunk);
           if (!writer.write(data) && !writer.destroyed) {
             await new Promise((resolve) => {
               const done = () => {
@@ -1973,6 +2025,9 @@ async function signature(secret, timestamp, region, canonical) {
 }
 
 // src/s3/multipart.ts
+var checksum = async (data) => ({
+  "x-amz-checksum-sha256": await sha256base64(data)
+});
 function request2(o, method, query, body, headers = {}) {
   const url = new URL(o.url);
   for (const [key, value] of Object.entries(query))
@@ -1997,63 +2052,96 @@ function assertDone(xml, provider, what) {
     { provider, status: TEMPORARY[code] }
   );
 }
-function multipartS3(o) {
-  let size = 0;
+async function start(o) {
+  const res = await request2(o, "POST", { uploads: "" }, void 0, {
+    ...o.headers,
+    ...o.checksums && { "x-amz-checksum-algorithm": "SHA256" }
+  });
+  const uploadId = getTag(await res.text(), "UploadId");
+  if (!uploadId)
+    throw new BucketError(`${o.provider} multipart start: no UploadId`, {
+      provider: o.provider
+    });
+  return uploadId;
+}
+async function finish(o, uploadId, parts, size) {
+  const body = `<CompleteMultipartUpload>${parts.join("")}</CompleteMultipartUpload>`;
   const isStored = async () => {
     const res = await o.http.head(o.url, { signal: o.signal });
     return Number(res.headers.get("content-length")) === size;
   };
+  let retrying = false;
+  await retry(async () => {
+    try {
+      const res = await request2(o, "POST", { uploadId }, body);
+      assertDone(await res.text(), o.provider, "multipart complete");
+    } catch (err) {
+      const gone = err instanceof BucketError && err.status === 404;
+      if (retrying && gone && await isStored().catch(() => false)) return;
+      retrying = true;
+      throw err;
+    }
+  }, o.signal);
+}
+async function abort(o, uploadId) {
+  await request2({ ...o, signal: void 0 }, "DELETE", { uploadId });
+}
+var partXml = (n, etag, sum) => `<Part><PartNumber>${n}</PartNumber><ETag>${escapeXml(etag)}</ETag>${sum ? `<ChecksumSHA256>${sum}</ChecksumSHA256>` : ""}</Part>`;
+function multipartS3(o) {
+  let size = 0;
   return {
     partSize: PART_SIZE,
     single: o.single,
-    async start() {
-      const res = await request2(
-        o,
-        "POST",
-        { uploads: "" },
-        void 0,
-        o.headers
-      );
-      const uploadId = getTag(await res.text(), "UploadId");
-      if (!uploadId)
-        throw new BucketError(`${o.provider} multipart start: no UploadId`, {
-          provider: o.provider
-        });
-      return uploadId;
-    },
+    start: () => start(o),
     async part(uploadId, n, data) {
-      const res = await request2(
-        o,
-        "PUT",
-        { partNumber: String(n), uploadId },
-        data
-      );
+      const headers = o.checksums ? await checksum(data) : void 0;
+      const query = { partNumber: String(n), uploadId };
+      const res = await request2(o, "PUT", query, data, headers);
       const etag = res.headers.get("etag") ?? "";
       await res.text();
       size += data.length;
-      return etag;
+      return partXml(n, etag, headers?.["x-amz-checksum-sha256"]);
     },
-    async finish(uploadId, etags) {
-      const body = "<CompleteMultipartUpload>" + etags.map(
-        (etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`
-      ).join("") + "</CompleteMultipartUpload>";
-      let retrying = false;
-      await retry(async () => {
-        try {
-          const res = await request2(o, "POST", { uploadId }, body);
-          assertDone(await res.text(), o.provider, "multipart complete");
-        } catch (err) {
-          const gone = err instanceof BucketError && err.status === 404;
-          if (retrying && gone && await isStored().catch(() => false)) return;
-          retrying = true;
-          throw err;
-        }
-      }, o.signal);
-    },
-    async abort(uploadId) {
-      await request2({ ...o, signal: void 0 }, "DELETE", { uploadId });
-    }
+    finish: (uploadId, parts) => finish(o, uploadId, parts, size),
+    abort: (uploadId) => abort(o, uploadId)
   };
+}
+var COPY_SIZE = 1024 ** 3;
+var MAX_PARTS = 1e4;
+var MAX_COPIES = 5;
+async function copyInParts(o, source, size, check) {
+  const partSize = Math.max(COPY_SIZE, Math.ceil(size / MAX_PARTS));
+  const count = Math.ceil(size / partSize);
+  const parts = [];
+  const uploadId = await start(o);
+  const copyPart = async (n) => {
+    const from = (n - 1) * partSize;
+    const to = Math.min(from + partSize, size) - 1;
+    const query = { partNumber: String(n), uploadId };
+    const res = await request2(o, "PUT", query, void 0, {
+      "x-amz-copy-source": source,
+      "x-amz-copy-source-range": `bytes=${from}-${to}`
+    });
+    const xml = await res.text();
+    assertDone(xml, o.provider, "COPY");
+    const etag = unescapeXml(getTag(xml, "ETag"));
+    parts[n - 1] = partXml(n, etag);
+  };
+  try {
+    const errors = [];
+    const numbers = Array.from({ length: count }, (_, i) => i + 1);
+    await pool(numbers, MAX_COPIES, async (n) => {
+      if (errors.length) return;
+      await retry(() => copyPart(n), o.signal).catch((e) => errors.push(e));
+    });
+    if (errors.length) throw errors[0];
+    await check();
+    await finish(o, uploadId, parts, size);
+  } catch (err) {
+    await abort(o, uploadId).catch(() => {
+    });
+    throw err;
+  }
 }
 
 // src/s3/presign.ts
@@ -2087,6 +2175,9 @@ async function presignS3(url, method, auth, expiresSeconds) {
 }
 
 // src/s3/File.ts
+var MAX_COPY = 5e9;
+var KEPT = /^(content-(type|encoding|language|disposition)|cache-control|expires|x-amz-meta-.+)$/;
+var isAmazon = (url) => /\.amazonaws\.com(\.cn)?$/.test(new URL(url).hostname);
 var bucketId = ({ url, config }) => {
   const { host } = new URL(url);
   if (host.endsWith(".amazonaws.com.cn")) return `aws-cn/${config.name}`;
@@ -2129,9 +2220,13 @@ var S3LikeFile = class extends BaseFile {
     });
   }
   async put(data, options) {
-    await this.#http.put(this.#url(this.path), {
+    const url = this.#url(this.path);
+    await this.#http.put(url, {
       body: data,
-      headers: this.#putHeaders(options),
+      headers: {
+        ...this.#putHeaders(options),
+        ...isAmazon(url) && await checksum(data)
+      },
       signal: options.signal,
       what: "PUT"
     });
@@ -2143,19 +2238,50 @@ var S3LikeFile = class extends BaseFile {
       http: this.#http,
       headers: this.#putHeaders(options),
       single: (data) => this.put(data, options),
+      checksums: isAmazon(this.ctx.url),
       signal: options.signal
     });
   }
   async copy(key, opts) {
     if (key === this.path) return super.copy(key, opts);
-    const res = await this.#http.put(this.#url(key), {
-      headers: {
-        "x-amz-copy-source": `/${this.ctx.config.name}/${encodeKey(this.path)}`
-      },
-      signal: opts?.signal,
-      what: "COPY"
+    const source = `/${this.ctx.config.name}/${encodeKey(this.path)}`;
+    try {
+      const res = await this.#http.put(this.#url(key), {
+        headers: { "x-amz-copy-source": source },
+        signal: opts?.signal,
+        what: "COPY"
+      });
+      assertDone(await res.text(), this.provider, "COPY");
+    } catch (err) {
+      const { status = 0 } = err;
+      if (![400, 413].includes(status)) throw err;
+      const { headers } = await this.#head(opts);
+      if (Number(headers.get("content-length")) <= MAX_COPY) throw err;
+      await this.#copyLarge(key, source, headers, opts);
+    }
+  }
+  #head(opts) {
+    const { signal } = opts ?? {};
+    return this.#http.head(this.#url(this.path), { signal, what: "HEAD" });
+  }
+  async #copyLarge(key, source, headers, opts) {
+    const options = {
+      provider: this.provider,
+      url: this.#url(key),
+      http: this.#http,
+      // A copy in parts does not keep them by itself.
+      headers: Object.fromEntries([...headers].filter(([k]) => KEPT.test(k))),
+      signal: opts?.signal
+    };
+    const size = Number(headers.get("content-length"));
+    await copyInParts(options, source, size, async () => {
+      const now = await this.#head(opts);
+      if (now.headers.get("etag") !== headers.get("etag"))
+        throw new BucketError(`${this.path} changed while it was copied`, {
+          provider: this.provider,
+          code: "CONFLICT"
+        });
     });
-    assertDone(await res.text(), this.provider, "COPY");
   }
   same(other) {
     return this.path === other.path && bucketId(this.ctx) === bucketId(other.ctx);
@@ -2186,7 +2312,8 @@ async function signS3(req, auth) {
   const url = new URL(req.url);
   const method = req.method.toUpperCase();
   const body = method === "GET" || method === "HEAD" ? void 0 : req.body;
-  const payload = await sha256hex(body ?? "");
+  const checksum2 = req.headers["x-amz-checksum-sha256"];
+  const payload = checksum2 ? toHex(base64ToBytes(checksum2)) : await sha256hex(body ?? "");
   const headers = {
     ...req.headers,
     // .host (not .hostname) so a non-default port is signed, as MinIO and
@@ -2296,7 +2423,56 @@ var S3LikeBucket = class extends BaseBucket {
 };
 
 // src/s3/auth.ts
+function readToken(name, path2) {
+  if (!fs) return invalidConfig(`${name} needs Node's fs module to read it`);
+  let token = "";
+  try {
+    token = fs.readFileSync(path2, "utf-8").trim();
+  } catch (err) {
+    const { code } = err;
+    invalidConfig(`${name} could not be read from "${path2}": ${code}`);
+  }
+  return token || invalidConfig(`${name} is an empty file: "${path2}"`);
+}
+async function assumeRole(role, path2, region) {
+  const token = readToken("AWS_WEB_IDENTITY_TOKEN_FILE", path2);
+  const near = env.AWS_REGION || region;
+  const host = `sts.${near}.amazonaws.com${near.startsWith("cn-") ? ".cn" : ""}`;
+  const body = new URLSearchParams({
+    Action: "AssumeRoleWithWebIdentity",
+    Version: "2011-06-15",
+    RoleArn: role,
+    RoleSessionName: env.AWS_ROLE_SESSION_NAME || `bucket-${Date.now()}`,
+    WebIdentityToken: token
+  });
+  const xml = await retry(async () => {
+    const init = { method: "POST", body };
+    const res = await request("S3", "role", `https://${host}/`, init);
+    return (await checkStatus(res, "S3", "role")).text();
+  }).catch((err) => {
+    if (isTransient(err)) throw err;
+    const { message, status } = err;
+    throw new BucketError(message, {
+      provider: "S3",
+      status,
+      code: "UNAUTHORIZED",
+      cause: err
+    });
+  });
+  const get = (tag) => unescapeXml(getTag(xml, tag));
+  const id = get("AccessKeyId");
+  const secret = get("SecretAccessKey");
+  if (!id || !secret)
+    throw new BucketError("S3 got invalid role credentials", {
+      provider: "S3",
+      code: "UNAUTHORIZED"
+    });
+  const expiry = new Date(get("Expiration")).getTime();
+  return { id, secret, sessionToken: get("SessionToken"), region, expiry };
+}
 async function fetchInstanceCredentials(region) {
+  const { AWS_ROLE_ARN: arn, AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile } = env;
+  if (arn && tokenFile) return assumeRole(arn, tokenFile, region);
   const toCache = (data) => ({
     id: data.AccessKeyId,
     secret: data.SecretAccessKey,
@@ -2325,7 +2501,9 @@ async function fetchInstanceCredentials(region) {
   const get = (url, init) => request("S3", "credentials", url, init);
   const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
   if (fullUri) {
-    const token = env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
+    const name = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
+    const path2 = env[name];
+    const token = path2 ? readToken(name, path2) : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
     const headers2 = token ? { Authorization: token } : {};
     return json(await get(fullUri, { headers: headers2 }), "container");
   }
@@ -2544,6 +2722,77 @@ function loadAuth(own) {
   if (clientEmail || privateKey)
     invalidConfig("GCS needs both GCS_CLIENT_EMAIL and GCS_PRIVATE_KEY");
   return null;
+}
+
+// src/lib/batchDelete.ts
+var MAX_BATCHES = 5;
+function statuses(type, body) {
+  const found = /* @__PURE__ */ new Map();
+  const boundary = /boundary="?([^";]+)/i.exec(type)?.[1].trim();
+  if (!boundary) return found;
+  for (const part of body.split(`--${boundary}`)) {
+    const [head, response = ""] = part.trimStart().split(/\r?\n\r?\n/, 2);
+    const id = /^content-id:\s*<?(?:response-)?(\d+)>?\s*$/im.exec(head);
+    const status = /^HTTP\/[\d.]+ (\d{3})/.exec(response.trimStart());
+    if (id && status) found.set(Number(id[1]), Number(status[1]));
+  }
+  return found;
+}
+async function sendBatch(files, options) {
+  const { http, url, part, signal } = options;
+  const boundary = `batch_${crypto.randomUUID()}`;
+  const parts = await Promise.all(
+    files.map(async (file, id) => {
+      const req = await part(file);
+      const headers = Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`);
+      return [
+        `--${boundary}`,
+        "Content-Type: application/http",
+        "Content-Transfer-Encoding: binary",
+        `Content-ID: ${id}`,
+        "",
+        `${req.method} ${new URL(req.url).pathname} HTTP/1.1`,
+        ...headers,
+        // An empty line ends the request, and the next one is the separator's.
+        "",
+        "",
+        ""
+      ].join("\r\n");
+    })
+  );
+  const res = await http.post(url, {
+    headers: { "Content-Type": `multipart/mixed; boundary=${boundary}` },
+    body: `${parts.join("")}--${boundary}--\r
+`,
+    signal,
+    what: "batch delete"
+  });
+  const type = res.headers.get("content-type") ?? "";
+  const found = statuses(type, await res.text());
+  return files.filter((_, id) => {
+    const status = found.get(id) ?? 0;
+    return status !== 404 && (status < 200 || status > 299);
+  });
+}
+async function batchDelete(files, options) {
+  const { max, signal } = options;
+  const batches = [];
+  for (let i = 0; i < files.length; i += max)
+    batches.push(files.slice(i, i + max));
+  const left = [];
+  let refused = false;
+  await pool(batches, MAX_BATCHES, async (batch) => {
+    let missed = batch;
+    if (!refused && batch.length > 1)
+      try {
+        missed = await sendBatch(batch, options);
+      } catch (err) {
+        throwIfAborted(signal);
+        refused ||= !isTransient(err);
+      }
+    for (const file of missed) left.push(file);
+  });
+  return left;
 }
 
 // src/gcs/sign.ts
@@ -2870,6 +3119,22 @@ var GCSInstance = class extends BaseBucket {
       next: data.nextPageToken
     };
   }
+  async removeAll(files, opts) {
+    const { http, url, bucket } = this.ctx;
+    const left = await batchDelete(files, {
+      http,
+      url: `${url}/batch/storage/v1`,
+      max: 100,
+      // They take the authorization of the batch.
+      part: (file) => ({
+        method: "DELETE",
+        url: `${url}/storage/v1/b/${bucket}/o/${encodeSegment(file.path)}`,
+        headers: {}
+      }),
+      signal: opts?.signal
+    });
+    return super.removeAll(left, opts);
+  }
 };
 function GCS(bucket = env.GCS_BUCKET || "", config = {}) {
   const resolved = resolveConfig(bucket, config);
@@ -2879,12 +3144,13 @@ function GCS(bucket = env.GCS_BUCKET || "", config = {}) {
 
 // src/azure/sign.ts
 var plainDate = () => (/* @__PURE__ */ new Date()).toUTCString();
+var byName = ([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase(), "en");
 function canonicalHeaders(headers) {
-  return Object.entries(headers).filter(([k]) => k.toLowerCase().startsWith("x-ms-")).sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase())).map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`).join("\n");
+  return Object.entries(headers).filter(([k]) => k.toLowerCase().startsWith("x-ms-")).sort(byName).map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`).join("\n");
 }
 function canonicalResource(account, path2, params = {}) {
   const base = `/${account}${path2.startsWith("/") ? path2 : "/" + path2}`;
-  const sorted = Object.entries(params).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `
+  const sorted = Object.entries(params).sort(byName).map(([k, v]) => `
 ${k}:${v}`).join("");
   return base + sorted;
 }
@@ -2892,8 +3158,7 @@ async function signAzure(method, path2, headers, auth, params = {}) {
   const date = plainDate();
   const allHeaders = {
     ...headers,
-    "x-ms-date": date,
-    "x-ms-version": "2020-10-02"
+    "x-ms-date": date
   };
   const contentLength = allHeaders["Content-Length"] ?? "";
   const contentType = allHeaders["Content-Type"] ?? "";
@@ -2986,6 +3251,7 @@ async function presignAzure({
 
 // src/azure/File.ts
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+var DELETE_HEADERS = { "x-ms-delete-snapshots": "include" };
 var AzureFile = class extends BaseFile {
   get #http() {
     return this.ctx.http.for(this.path);
@@ -3100,7 +3366,7 @@ var AzureFile = class extends BaseFile {
   }
   async delete(opts) {
     await this.#http.delete(this.#url(), {
-      headers: { "x-ms-delete-snapshots": "include" },
+      headers: DELETE_HEADERS,
       signal: opts?.signal,
       ok: [404, 202],
       what: "DELETE"
@@ -3246,6 +3512,37 @@ function azureContext(config) {
   const { account, container, key, clientId, publicUrl } = config;
   const token = new TokenCache(() => fetchIdentityToken(clientId));
   const host = config.url || `https://${account}.blob.core.windows.net`;
+  const authorize2 = async (req) => {
+    const u = new URL(req.url);
+    const params = Object.fromEntries(u.searchParams);
+    const body = req.body === void 0 ? void 0 : toBytes(req.body);
+    const headers = {
+      ...req.headers,
+      ...body ? { "Content-Length": String(body.byteLength) } : {}
+    };
+    if (key) {
+      return {
+        ...req,
+        body,
+        headers: await signAzure(
+          req.method,
+          u.pathname,
+          headers,
+          { account, key },
+          Object.keys(params).length ? params : void 0
+        )
+      };
+    }
+    return {
+      ...req,
+      body,
+      headers: {
+        ...headers,
+        "x-ms-date": (/* @__PURE__ */ new Date()).toUTCString(),
+        Authorization: `Bearer ${await token.get()}`
+      }
+    };
+  };
   return {
     provider: "Azure",
     prefix: "",
@@ -3254,40 +3551,14 @@ function azureContext(config) {
     container,
     url: host,
     key,
+    authorize: authorize2,
     http: new Http({
       provider: "Azure",
-      authorize: async (req) => {
-        const u = new URL(req.url);
-        const params = Object.fromEntries(u.searchParams);
-        const body = req.body === void 0 ? void 0 : toBytes(req.body);
-        const headers = {
-          ...req.headers,
-          ...body ? { "Content-Length": String(body.byteLength) } : {}
-        };
-        if (key) {
-          return {
-            ...req,
-            body,
-            headers: await signAzure(
-              req.method,
-              u.pathname,
-              headers,
-              { account, key },
-              Object.keys(params).length ? params : void 0
-            )
-          };
-        }
-        return {
-          ...req,
-          body,
-          headers: {
-            ...headers,
-            "x-ms-date": (/* @__PURE__ */ new Date()).toUTCString(),
-            "x-ms-version": "2020-10-02",
-            Authorization: `Bearer ${await token.get()}`
-          }
-        };
-      }
+      // Not in the ones of a batch, which take the version of the batch.
+      authorize: (req) => authorize2({
+        ...req,
+        headers: { ...req.headers, "x-ms-version": "2020-10-02" }
+      })
     })
   };
 }
@@ -3322,6 +3593,24 @@ var AzureInstance = class extends BaseBucket {
       ),
       next: unescapeXml(getTag(xml, "NextMarker"))
     };
+  }
+  // A batch also needs permission to write, so whatever it leaves is deleted
+  // one by one.
+  async removeAll(files, opts) {
+    const { http, authorize: authorize2, container } = this.ctx;
+    const base = `${this.ctx.url}/${container}`;
+    const left = await batchDelete(files, {
+      http,
+      url: `${base}?restype=container&comp=batch`,
+      max: 256,
+      part: (file) => authorize2({
+        method: "DELETE",
+        url: `${base}/${encodeKey(file.path)}`,
+        headers: { ...DELETE_HEADERS, "Content-Length": "0" }
+      }),
+      signal: opts?.signal
+    });
+    return super.removeAll(left, opts);
   }
 };
 function Azure(container = env.AZURE_CONTAINER || "", config = {}) {

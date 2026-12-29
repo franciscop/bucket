@@ -1,5 +1,6 @@
 import { Blob } from "node:buffer";
-import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import fsp from "node:fs/promises";
 
@@ -690,6 +691,39 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
     // ── Large / chunked uploads ───────────────────────────────────────────────
 
     describe("large uploads (chunked)", () => {
+      it("keeps an emoji that is split between two chunks", async () => {
+        const text = "Hi 😀, 你好 👩‍👩‍👧 é!";
+        const half = "\ud83d";
+        for (const [parts, expected] of [
+          [text.split(""), text],
+          [[...text], text],
+          [["a" + half, "", "\ude00b"], "a😀b"],
+          [["a", half], "a�"],
+          [["a" + half, new TextEncoder().encode("b")], "a�b"],
+          [[half, half, "\ude00"], "�😀"],
+        ] as [unknown[], string][]) {
+          const file = bucket.file(testFile());
+          await file.write(streamOf(...parts));
+          expect(await file.text()).toBe(expected);
+          await file.write(Readable.from(parts.filter((part) => part !== "")));
+          expect(await file.text()).toBe(expected);
+          await pipeline(Readable.from(parts), file.nodeWritable());
+          expect(await file.text()).toBe(expected);
+          await file.remove();
+        }
+      });
+
+      it("keeps the encoding of the text for a Node stream", async () => {
+        const file = bucket.file(testFile());
+        const stream = file.nodeWritable();
+        stream.write("6869", "hex");
+        stream.write("é", "latin1");
+        stream.end("IQ==", "base64");
+        await finished(stream);
+        expect([...(await file.bytes())]).toEqual([0x68, 0x69, 0xe9, 0x21]);
+        await file.remove();
+      });
+
       it("keeps every byte of a stream with chunks of any size", async () => {
         for (const max of [10, 1000, 65536]) {
           const chunks = randomChunks(max, 40);

@@ -1,5 +1,5 @@
 import BucketError from "../lib/BucketError.ts";
-import { sha256hex } from "../lib/webcrypto.ts";
+import { base64ToBytes, sha256hex, toHex } from "../lib/webcrypto.ts";
 import {
   basicDate,
   canonicalPath,
@@ -25,7 +25,11 @@ export default async function signS3(
   const url = new URL(req.url);
   const method = req.method.toUpperCase();
   const body = method === "GET" || method === "HEAD" ? undefined : req.body;
-  const payload = await sha256hex(body ?? "");
+  // The same hash, so a large body is only read once.
+  const checksum = req.headers["x-amz-checksum-sha256"];
+  const payload = checksum
+    ? toHex(base64ToBytes(checksum))
+    : await sha256hex(body ?? "");
   const headers: Record<string, string> = {
     ...req.headers,
     // .host (not .hostname) so a non-default port is signed, as MinIO and

@@ -6,6 +6,8 @@ import {
 } from "./auth.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
+import { batchDelete } from "../lib/batchDelete.ts";
+import { encodeSegment } from "../lib/urls.ts";
 import { assertName, origin, publicOrigin } from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
@@ -127,6 +129,24 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
       keys: (data.items ?? []).map((item) => item.name),
       next: data.nextPageToken,
     };
+  }
+
+  protected async removeAll(files: GCSFile[], opts?: ReadOptions) {
+    const { http, url, bucket } = this.ctx;
+    const left = await batchDelete(files, {
+      http,
+      url: `${url}/batch/storage/v1`,
+      max: 100,
+      // They take the authorization of the batch.
+      part: (file) => ({
+        method: "DELETE",
+        url: `${url}/storage/v1/b/${bucket}/o/${encodeSegment(file.path)}`,
+        headers: {},
+      }),
+      signal: opts?.signal,
+    });
+    // Also the ones that failed for a moment, since these are retried.
+    return super.removeAll(left, opts);
   }
 }
 

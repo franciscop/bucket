@@ -80,7 +80,7 @@ if (process.env.AZURE_URL) {
   const headers = await signAzure(
     "PUT",
     path,
-    {},
+    { "x-ms-version": "2020-10-02" },
     { account, key },
     { restype: "container" },
   );

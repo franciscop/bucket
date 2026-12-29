@@ -25,6 +25,7 @@ import { throwIfAborted, withAbort, type ReadOptions } from "./abort.ts";
 import { assertFilter, requireFilter } from "./filter.ts";
 import { randomName } from "./nanoid.ts";
 import { destKey, fileKey, folderKey, scope } from "./prefix.ts";
+import { pool } from "./pool.ts";
 import {
   atSize,
   clip,
@@ -500,8 +501,13 @@ export abstract class BaseFile<
     const writer = this.writable({ ...options, signal: own }).getWriter();
     // Not Writable.fromWeb(): its destroy() without an error saves the file.
     const writable = new Writable({
-      write: (chunk, _, done) =>
-        void writer.write(chunk).then(() => done(), done),
+      // Node would corrupt an emoji that is split between two strings.
+      decodeStrings: false,
+      write: (chunk, encoding, done) => {
+        const text = typeof chunk === "string" && !/^utf-?8$/i.test(encoding);
+        const data = text ? Buffer.from(chunk, encoding) : chunk;
+        void writer.write(data).then(() => done(), done);
+      },
       final: (done) => void writer.close().then(() => done(), done),
       destroy: (err, done) => {
         signal?.removeEventListener("abort", cancel);
@@ -587,19 +593,14 @@ export abstract class BaseBucket<
     opts?: ReadOptions,
   ): Promise<FailedFile[]> {
     const failed: FailedFile[] = [];
-    // Shared, so each worker takes the next file that nobody has.
-    const queue = files.values();
-    const work = async () => {
-      for (const file of queue)
-        try {
-          await file.remove(opts);
-        } catch (err) {
-          throwIfAborted(opts?.signal);
-          failed.push({ file, error: this.failure(err) });
-        }
-    };
-    const workers = Math.min(files.length, MAX_REMOVES);
-    await Promise.all(Array.from({ length: workers }, work));
+    await pool(files, MAX_REMOVES, async (file) => {
+      try {
+        await file.remove(opts);
+      } catch (err) {
+        throwIfAborted(opts?.signal);
+        failed.push({ file, error: this.failure(err) });
+      }
+    });
     return failed;
   }
 

@@ -5,7 +5,7 @@ import { encodeKey } from "../lib/urls.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
 import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import type { Http } from "../lib/http.ts";
+import type { Authorizer, Http } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile, type FileContext } from "../lib/base.ts";
 import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
@@ -20,7 +20,14 @@ export interface AzureContext extends FileContext {
   /** The account key; "" means Managed Identity, which cannot sign URLs. */
   key: string;
   http: Http;
+  /** Authorizes a request that goes inside of a batch. */
+  authorize: Authorizer;
 }
+
+// "include" deletes the blob together with its snapshots; without it a blob
+// that has any snapshot refuses to delete at all (409). Versions are untouched
+// either way: this deletes the blob, never a `versionid`.
+export const DELETE_HEADERS = { "x-ms-delete-snapshots": "include" };
 
 export class AzureFile extends BaseFile<AzureContext> {
   get #http(): Http {
@@ -164,11 +171,8 @@ export class AzureFile extends BaseFile<AzureContext> {
   }
 
   protected async delete(opts?: ReadOptions): Promise<void> {
-    // "include" deletes the blob together with its snapshots; without it a
-    // blob that has any snapshot refuses to delete at all (409). Versions are
-    // untouched either way: this deletes the blob, never a `versionid`.
     await this.#http.delete(this.#url(), {
-      headers: { "x-ms-delete-snapshots": "include" },
+      headers: DELETE_HEADERS,
       signal: opts?.signal,
       ok: [404, 202],
       what: "DELETE",

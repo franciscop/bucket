@@ -36,8 +36,8 @@ export interface S3Config {
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AWS_PUBLIC_URL`)
  *
  * `id`, `secret` and `sessionToken` come all from the config or all from the
- * environment. With neither, they are resolved from the ECS/Lambda container
- * credentials or the EC2 instance metadata.
+ * environment. With neither, they are resolved from the role of the EKS pod, the
+ * ECS/Lambda container credentials or the EC2 instance metadata.
  *
  * @example
  * const bucket = S3("my-bucket", { id: "keyId", secret: "secretKey", region: "us-west-2" });

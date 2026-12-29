@@ -8,10 +8,14 @@ export interface AzureAuth {
 
 const plainDate = (): string => new Date().toUTCString();
 
+/** Azure sorts in English, and by default it is in the computer's language. */
+const byName = ([a]: [string, string], [b]: [string, string]): number =>
+  a.toLowerCase().localeCompare(b.toLowerCase(), "en");
+
 function canonicalHeaders(headers: Record<string, string>): string {
   return Object.entries(headers)
     .filter(([k]) => k.toLowerCase().startsWith("x-ms-"))
-    .sort(([a], [b]) => a.toLowerCase().localeCompare(b.toLowerCase()))
+    .sort(byName)
     .map(([k, v]) => `${k.toLowerCase()}:${v.trim()}`)
     .join("\n");
 }
@@ -25,12 +29,13 @@ function canonicalResource(
 ): string {
   const base = `/${account}${path.startsWith("/") ? path : "/" + path}`;
   const sorted = Object.entries(params)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(byName)
     .map(([k, v]) => `\n${k}:${v}`)
     .join("");
   return base + sorted;
 }
 
+/** Signs the headers. All of them have to be in, also `x-ms-version`. */
 export async function signAzure(
   method: string,
   path: string,
@@ -42,7 +47,6 @@ export async function signAzure(
   const allHeaders: Record<string, string> = {
     ...headers,
     "x-ms-date": date,
-    "x-ms-version": "2020-10-02",
   };
 
   const contentLength = allHeaders["Content-Length"] ?? "";

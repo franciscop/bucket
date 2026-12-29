@@ -1,8 +1,9 @@
 import { abortError, throwIfAborted } from "./abort.ts";
+import { ChunkEncoder } from "./bytes.ts";
 
 export interface GuardedSink {
   start?(): Promise<void>;
-  write(chunk: unknown): Promise<void>;
+  write(chunk: Uint8Array): Promise<void>;
   close(): Promise<void>;
   /** Removes whatever was written so far. Runs at most once, never rejects. */
   discard(): Promise<void>;
@@ -14,6 +15,7 @@ export default function guardedWritable(
   sink: GuardedSink,
   signal?: AbortSignal,
 ): WritableStream {
+  const encoder = new ChunkEncoder();
   let busy = false;
   let discarding: Promise<void> | undefined;
   let onAbort = () => {};
@@ -53,10 +55,15 @@ export default function guardedWritable(
     },
     write: (chunk) =>
       guard(async () => {
-        await sink.write(chunk);
+        await sink.write(encoder.encode(chunk));
         throwIfAborted(signal);
       }),
-    close: () => guard(() => sink.close()).then(unlisten),
+    close: () =>
+      guard(async () => {
+        const rest = encoder.end();
+        if (rest.length) await sink.write(rest);
+        await sink.close();
+      }).then(unlisten),
     abort: discard,
   });
 }

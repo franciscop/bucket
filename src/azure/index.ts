@@ -2,11 +2,13 @@ import { signAzure } from "./sign.ts";
 import { toBytes } from "../lib/bytes.ts";
 import { unescapeXml, extractTags, getTag } from "../lib/xml.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { Http } from "../lib/http.ts";
+import { Http, type Authorizer } from "../lib/http.ts";
+import { batchDelete } from "../lib/batchDelete.ts";
+import { encodeKey } from "../lib/urls.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/base.ts";
 import type { AzureBucket, BucketInfo } from "../lib/types.ts";
-import { AzureFile, type AzureContext } from "./File.ts";
+import { AzureFile, DELETE_HEADERS, type AzureContext } from "./File.ts";
 import { env } from "../lib/env.ts";
 import { fetchIdentityToken } from "./auth.ts";
 import {
@@ -21,6 +23,38 @@ function azureContext(config: AzureResolved): AzureContext {
   // Default to the public cloud host; an explicit url (emulator, custom
   // or sovereign cloud) overrides it and already includes the account path.
   const host = config.url || `https://${account}.blob.core.windows.net`;
+  const authorize: Authorizer = async (req) => {
+    const u = new URL(req.url);
+    const params = Object.fromEntries(u.searchParams);
+    // As bytes, since Node adds a Content-Type to text, which is not signed.
+    const body = req.body === undefined ? undefined : toBytes(req.body);
+    const headers = {
+      ...req.headers,
+      ...(body ? { "Content-Length": String(body.byteLength) } : {}),
+    };
+    if (key) {
+      return {
+        ...req,
+        body,
+        headers: await signAzure(
+          req.method,
+          u.pathname,
+          headers,
+          { account, key },
+          Object.keys(params).length ? params : undefined,
+        ),
+      };
+    }
+    return {
+      ...req,
+      body,
+      headers: {
+        ...headers,
+        "x-ms-date": new Date().toUTCString(),
+        Authorization: `Bearer ${await token.get()}`,
+      },
+    };
+  };
   return {
     provider: "Azure",
     prefix: "",
@@ -29,41 +63,15 @@ function azureContext(config: AzureResolved): AzureContext {
     container,
     url: host,
     key,
+    authorize,
     http: new Http({
       provider: "Azure",
-      authorize: async (req) => {
-        const u = new URL(req.url);
-        const params = Object.fromEntries(u.searchParams);
-        // As bytes, since Node adds a Content-Type to text, which is not signed.
-        const body = req.body === undefined ? undefined : toBytes(req.body);
-        const headers = {
-          ...req.headers,
-          ...(body ? { "Content-Length": String(body.byteLength) } : {}),
-        };
-        if (key) {
-          return {
-            ...req,
-            body,
-            headers: await signAzure(
-              req.method,
-              u.pathname,
-              headers,
-              { account, key },
-              Object.keys(params).length ? params : undefined,
-            ),
-          };
-        }
-        return {
+      // Not in the ones of a batch, which take the version of the batch.
+      authorize: (req) =>
+        authorize({
           ...req,
-          body,
-          headers: {
-            ...headers,
-            "x-ms-date": new Date().toUTCString(),
-            "x-ms-version": "2020-10-02",
-            Authorization: `Bearer ${await token.get()}`,
-          },
-        };
-      },
+          headers: { ...req.headers, "x-ms-version": "2020-10-02" },
+        }),
     }),
   };
 }
@@ -102,6 +110,26 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
       ),
       next: unescapeXml(getTag(xml, "NextMarker")),
     };
+  }
+
+  // A batch also needs permission to write, so whatever it leaves is deleted
+  // one by one.
+  protected async removeAll(files: AzureFile[], opts?: ReadOptions) {
+    const { http, authorize, container } = this.ctx;
+    const base = `${this.ctx.url}/${container}`;
+    const left = await batchDelete(files, {
+      http,
+      url: `${base}?restype=container&comp=batch`,
+      max: 256,
+      part: (file) =>
+        authorize({
+          method: "DELETE",
+          url: `${base}/${encodeKey(file.path)}`,
+          headers: { ...DELETE_HEADERS, "Content-Length": "0" },
+        }),
+      signal: opts?.signal,
+    });
+    return super.removeAll(left, opts);
   }
 }
 

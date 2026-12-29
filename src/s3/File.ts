@@ -8,7 +8,8 @@ import type { TokenCache } from "../lib/TokenCache.ts";
 import type { FileInfo, S3Auth, WriteOptions } from "../lib/types.ts";
 import { assertWeek } from "../lib/sigv4.ts";
 import { encodeKey, publicUrlFrom } from "../lib/urls.ts";
-import multipartS3, { assertDone } from "./multipart.ts";
+import BucketError from "../lib/BucketError.ts";
+import multipartS3, { assertDone, checksum, copyInParts } from "./multipart.ts";
 import { presignS3 } from "./presign.ts";
 
 export interface S3LikeConfig {
@@ -34,6 +35,17 @@ export interface S3Context extends FileContext {
   auth: TokenCache<S3Auth>;
   http: Http;
 }
+
+/** The most that a single copy accepts, 5 GB. */
+const MAX_COPY = 5e9;
+
+/** The headers of a file that a copy keeps. */
+const KEPT =
+  /^(content-(type|encoding|language|disposition)|cache-control|expires|x-amz-meta-.+)$/;
+
+/** Other services may refuse the checksums that Amazon can require. */
+const isAmazon = (url: string): boolean =>
+  /\.amazonaws\.com(\.cn)?$/.test(new URL(url).hostname);
 
 // AWS bucket names are unique across its regions and endpoints, except that
 // GovCloud and China have their own. Anywhere else the endpoint is part of it.
@@ -88,9 +100,13 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   }
 
   protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    await this.#http.put(this.#url(this.path), {
+    const url = this.#url(this.path);
+    await this.#http.put(url, {
       body: data,
-      headers: this.#putHeaders(options),
+      headers: {
+        ...this.#putHeaders(options),
+        ...(isAmazon(url) && (await checksum(data))),
+      },
       signal: options.signal,
       what: "PUT",
     });
@@ -103,6 +119,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
       http: this.#http,
       headers: this.#putHeaders(options),
       single: (data) => this.put(data, options),
+      checksums: isAmazon(this.ctx.url),
       signal: options.signal,
     });
   }
@@ -110,15 +127,53 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   protected async copy(key: string, opts?: ReadOptions): Promise<void> {
     // S3 refuses a copy onto itself that changes nothing.
     if (key === this.path) return super.copy(key, opts);
-    const res = await this.#http.put(this.#url(key), {
-      headers: {
-        "x-amz-copy-source": `/${this.ctx.config.name}/${encodeKey(this.path)}`,
-      },
+    const source = `/${this.ctx.config.name}/${encodeKey(this.path)}`;
+    try {
+      const res = await this.#http.put(this.#url(key), {
+        headers: { "x-amz-copy-source": source },
+        signal: opts?.signal,
+        what: "COPY",
+      });
+      // A move deletes the source next, so the copy has to be there.
+      assertDone(await res.text(), this.provider, "COPY");
+    } catch (err) {
+      // Each service has its own error for a file that is too large.
+      const { status = 0 } = err as BucketError;
+      if (![400, 413].includes(status)) throw err;
+      const { headers } = await this.#head(opts);
+      if (Number(headers.get("content-length")) <= MAX_COPY) throw err;
+      await this.#copyLarge(key, source, headers, opts);
+    }
+  }
+
+  #head(opts?: ReadOptions): Promise<Response> {
+    const { signal } = opts ?? {};
+    return this.#http.head(this.#url(this.path), { signal, what: "HEAD" });
+  }
+
+  async #copyLarge(
+    key: string,
+    source: string,
+    headers: Headers,
+    opts?: ReadOptions,
+  ): Promise<void> {
+    const options = {
+      provider: this.provider,
+      url: this.#url(key),
+      http: this.#http,
+      // A copy in parts does not keep them by itself.
+      headers: Object.fromEntries([...headers].filter(([k]) => KEPT.test(k))),
       signal: opts?.signal,
-      what: "COPY",
+    };
+    const size = Number(headers.get("content-length"));
+    await copyInParts(options, source, size, async () => {
+      const now = await this.#head(opts);
+      if (now.headers.get("etag") !== headers.get("etag"))
+        throw new BucketError(`${this.path} changed while it was copied`, {
+          provider: this.provider,
+          code: "CONFLICT",
+        });
     });
-    // A move deletes the source next, so the copy has to be there.
-    assertDone(await res.text(), this.provider, "COPY");
   }
 
   protected same(other: this): boolean {

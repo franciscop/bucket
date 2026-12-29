@@ -284,9 +284,9 @@ try {
 
 Only errors from this step carry them. If listing the files fails, or you abort, neither is set. It is safe to call it again with the same filter, which finds only the files that are left.
 
-On S3, R2 and Backblaze it deletes up to 1000 files per request, and on the other providers up to 50 files at the same time. If one of those requests fails on S3 or R2, the next ones are not sent.
+It deletes up to 1000 files per request on S3, R2 and Backblaze, 256 on Azure and 100 on Google Cloud. On the other providers it deletes up to 50 files at the same time. If one of those requests fails on S3 or R2, the next ones are not sent.
 
-Backblaze only accepts these larger requests with an application key that is not the master key. With the master key it removes the files one by one, which is slower for a large folder.
+Some credentials cannot send these larger requests: the master key on Backblaze, and those without permission to write on Azure. With them it deletes each file in its own request, which is slower for a large folder.
 
 Removing is about the path, not the bytes. Afterwards the path stops resolving
 everywhere: `.exists()` is `false`, reads throw `NOT_FOUND`, `.info()` is
@@ -686,11 +686,7 @@ await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 
 The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
 
-Within the same bucket, S3, R2, GCS and Azure copy the file on their side, without downloading it. S3 only does this for files up to 5 GB, which also applies to `moveTo()` and `rename()`. For a larger one, write the file into the new one, which downloads and uploads it in chunks:
-
-```js
-await bucket.file("copy.mp4").write(bucket.file("huge.mp4"));
-```
+Within the same bucket, S3, R2, GCS and Azure copy the file on their side, without downloading it. Files over 5 GB on S3 and R2 are copied in parts, which does not keep their S3 tags. If one of these changes during the copy, it throws a `BucketError` with code `"CONFLICT"` and nothing is copied.
 
 The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, [write the file](#filewritebody-options) into the new one instead:
 
@@ -906,7 +902,7 @@ await file.signedUrl({ expires: 900 }); // or seconds
 
 An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2, GCS and Backblaze, which is the most they allow.
 
-On S3, a URL signed with temporary credentials stops working when they expire, which can be well before `expires`. That is the case for the roles of Lambda, ECS and EC2, so use the keys of an IAM user for the URLs that have to last.
+On S3, a URL signed with temporary credentials stops working when they expire, which can be well before `expires`. That is the case for the roles of Lambda, ECS, EKS and EC2, so use the keys of an IAM user for the URLs that have to last.
 
 The URL is cryptographically signed with your credentials and grants anyone holding it read access until it expires, so a private object can be shared without opening the bucket. Returns `null` when the credentials cannot sign: on GCS without a [service-account private key](#google-cloud-storage), on Azure when authenticating with managed identity instead of an account key, and always on the filesystem and in-memory providers, which have nothing to sign for. On Backblaze the URL can also open [files with a longer version of the same name](#backblaze-b2).
 
@@ -1082,7 +1078,7 @@ Environment variable fallbacks:
 | `url`          | `AWS_ENDPOINT_URL`      |
 | `publicUrl`    | `AWS_PUBLIC_URL`        |
 
-`sessionToken` is the third part of a temporary STS credential. If you pass temporary keys by hand, pass it with them, since `AWS_SESSION_TOKEN` is only read together with the other two variables. You rarely need to: leave all three unset and the credentials are resolved for you, from the environment variables on Lambda, from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2. The roles that EKS gives to each pod are not supported, so pass the keys there.
+`sessionToken` is the third part of a temporary STS credential. If you pass temporary keys by hand, pass it with them, since `AWS_SESSION_TOKEN` is only read together with the other two variables. You rarely need to: leave all three unset and the credentials are resolved for you, from the environment variables on Lambda, from the role of the pod on EKS (IRSA or Pod Identity), from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2.
 
 The `url` option is the endpoint **without** the bucket, which lets you point at any S3-compatible service:
 
@@ -1732,7 +1728,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the fil
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, starting a large upload on S3, R2 and Backblaze, and finishing one on Backblaze.
+Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, starting a large upload on S3, R2 and Backblaze, and finishing one on Backblaze.
 
 Finishing a large upload on S3 and R2 is tried up to 5 times, since failing there would discard everything already sent.
 
@@ -1828,3 +1824,24 @@ await pipeline(
   bucket.file("thumb.jpg").nodeWritable(),
 );
 ```
+
+## Known bugs
+
+You are unlikely to find any of these, since they need unusual file names, a faulty service or a missing package. If one does affect you, [open an issue](https://github.com/franciscop/bucket/issues).
+
+### Unusual file names
+
+- **`bucket.remove()` can delete the wrong file when a name has a carriage return (`\r`).** On S3, R2 and Backblaze, `"a\rb.txt"` is read as `"a\nb.txt"`, so if you also have a file with that second name, it is deleted instead. Delete files like these with `file.remove()`, which is not affected.
+- **`file.rename()` changes the folder when the path has a double slash.** Renaming `a//b.txt` to `c.txt` gives `a/c.txt` instead of `a//c.txt`. Bucket never creates paths like that, but other tools can.
+- **Invalid names do not always throw a clear error.** With half an emoji, a null character or a name that is too long, you can get a `BucketError` with the code `"UNKNOWN"`, or an error that is not a `BucketError`. Check the names that come from your users, or let [`bucket.create()`](#create) choose them.
+
+### Reading and listing
+
+- **`file.info()` can say that the `size` is `0` when it is not.** It happens if an S3-compatible service does not send the `Content-Length` header. The content is still read in full.
+- **`bucket.list()` can miss files without an error.** It happens if an S3-compatible service says that there are more files, but does not say how to ask for them. It also affects `.scan()`, `.count()` and `bucket.remove()`.
+- **A `file.slice()` can end in zeros on the filesystem.** It happens if something else makes the file shorter while you are reading that slice.
+- **`file.moveTo()` its own path does not always notice that the file is missing.** The filesystem throws `"NOT_FOUND"`, while the other providers do nothing. No file is changed in either case.
+
+### TypeScript
+
+- **`Cannot find module 'node:stream'` or `Cannot find namespace 'NodeJS'`.** The types of `.nodeReadable()` and `.nodeWritable()` come from Node.js. Install them with `npm install -D @types/node`, or turn on `skipLibCheck`.
