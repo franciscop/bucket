@@ -6,8 +6,8 @@ import BucketError from "../lib/BucketError.ts";
 import { sha256base64 } from "../lib/webcrypto.ts";
 import { escapeXml, extractTags, getTag, unescapeXml } from "../lib/xml.ts";
 import { pool } from "../lib/pool.ts";
-import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
-import { retry, type Http } from "../lib/http.ts";
+import { PART_SIZE, type ChunkedUpload } from "../lib/chunkedWritable.ts";
+import { retry, type Http, type SendOptions } from "../lib/http.ts";
 
 export interface S3UploadOptions {
   provider: string;
@@ -24,10 +24,6 @@ export interface S3UploadOptions {
   signal?: AbortSignal;
 }
 
-export interface S3MultipartOptions extends S3UploadOptions {
-  single: (data: Uint8Array) => Promise<void>;
-}
-
 /** The header that Amazon needs for the uploads to a bucket with Object Lock. */
 export const checksum = async (data: Uint8Array) => ({
   "x-amz-checksum-sha256": await sha256base64(data),
@@ -37,17 +33,15 @@ function request(
   o: S3UploadOptions,
   method: string,
   query: Record<string, string>,
-  body?: Uint8Array | string,
-  headers: Record<string, string> = {},
+  options: SendOptions = {},
 ): Promise<Response> {
   const url = new URL(o.url);
   for (const [key, value] of Object.entries(query))
     url.searchParams.set(key, value);
   return o.http.send(method, url.toString(), {
-    body,
-    headers,
     signal: o.signal,
     what: "multipart",
+    ...options,
   });
 }
 
@@ -69,10 +63,11 @@ export function assertDone(xml: string, provider: string, what: string): void {
 }
 
 async function start(o: S3UploadOptions): Promise<string> {
-  const res = await request(o, "POST", { uploads: "" }, undefined, {
+  const headers = {
     ...o.headers,
     ...(o.checksums && { "x-amz-checksum-algorithm": "SHA256" }),
-  });
+  };
+  const res = await request(o, "POST", { uploads: "" }, { headers });
   const uploadId = getTag(await res.text(), "UploadId");
   if (!uploadId)
     throw new BucketError(`${o.provider} multipart start: no UploadId`, {
@@ -95,18 +90,21 @@ async function finish(
     return Number(res.headers.get("content-length")) === size;
   };
   let retrying = false;
-  await retry(async () => {
-    try {
-      const res = await request(o, "POST", { uploadId }, body);
-      assertDone(await res.text(), o.provider, "multipart complete");
-    } catch (err) {
-      // The first try did finish it, and only its answer was lost.
-      const gone = err instanceof BucketError && err.status === 404;
-      if (retrying && gone && (await isStored().catch(() => false))) return;
-      retrying = true;
-      throw err;
-    }
-  }, o.signal);
+  await retry(
+    async () => {
+      try {
+        const res = await request(o, "POST", { uploadId }, { body });
+        assertDone(await res.text(), o.provider, "multipart complete");
+      } catch (err) {
+        // The first try did finish it, and only its answer was lost.
+        const gone = err instanceof BucketError && err.status === 404;
+        if (retrying && gone && (await isStored().catch(() => false))) return;
+        retrying = true;
+        throw err;
+      }
+    },
+    { signal: o.signal },
+  );
 }
 
 async function abort(o: S3UploadOptions, uploadId: string): Promise<void> {
@@ -120,18 +118,17 @@ const partXml = (n: number, etag: string, sum?: string): string =>
   `${sum ? `<ChecksumSHA256>${sum}</ChecksumSHA256>` : ""}</Part>`;
 
 export default function multipartS3(
-  o: S3MultipartOptions,
-): ChunkedTarget<string, string> {
+  o: S3UploadOptions,
+): ChunkedUpload<string, string> {
   let size = 0;
   return {
     partSize: PART_SIZE,
-    single: o.single,
     start: () => start(o),
 
     async part(uploadId, n, data) {
       const headers = o.checksums ? await checksum(data) : undefined;
       const query = { partNumber: String(n), uploadId };
-      const res = await request(o, "PUT", query, data, headers);
+      const res = await request(o, "PUT", query, { body: data, headers });
       const etag = res.headers.get("etag") ?? "";
       await res.text();
       size += data.length;
@@ -163,10 +160,11 @@ export async function copyInParts(
     const from = (n - 1) * partSize;
     const to = Math.min(from + partSize, size) - 1;
     const query = { partNumber: String(n), uploadId };
-    const res = await request(o, "PUT", query, undefined, {
+    const headers = {
       "x-amz-copy-source": source,
       "x-amz-copy-source-range": `bytes=${from}-${to}`,
-    });
+    };
+    const res = await request(o, "PUT", query, { headers, tries: 1 });
     const xml = await res.text();
     assertDone(xml, o.provider, "COPY");
     const etag = unescapeXml(getTag(xml, "ETag"));
@@ -179,7 +177,9 @@ export async function copyInParts(
     // stays there and is billed.
     await pool(numbers, MAX_COPIES, async (n) => {
       if (errors.length) return;
-      await retry(() => copyPart(n), o.signal).catch((e) => errors.push(e));
+      await retry(() => copyPart(n), { signal: o.signal }).catch((e) =>
+        errors.push(e),
+      );
     });
     if (errors.length) throw errors[0];
     await check();

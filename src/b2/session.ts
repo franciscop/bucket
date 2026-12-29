@@ -45,17 +45,14 @@ const authError = (message: string, status?: number): never => {
   throw new BucketError(message, { provider: "B2", status });
 };
 
+type Bucket = { id: string; name: string };
+
 // The credentials never change, so once B2 rejects them they stay rejected.
 const isRejected = (e: unknown) => e instanceof BucketError && e.status === 401;
 
-// These two calls produce the token that Http authorizes every other request
-// with, so they cannot go through it themselves.
-async function authorize(
-  id: string,
-  secret: string,
-  name: string,
-  knownBucketId = "",
-): Promise<B2Auth> {
+// The requests here produce the token that Http authorizes every other one with,
+// so they cannot go through it themselves.
+async function login(id: string, secret: string): Promise<B2AuthResponse> {
   const derived = toBase64(toBytes(id + ":" + secret));
   const res = await request(
     "B2",
@@ -64,76 +61,86 @@ async function authorize(
     { headers: { Authorization: "Basic " + derived } },
   );
   if (!res.ok) authError(`B2 authorize error: ${res.status}`, res.status);
-  const data = (await res.json()) as B2AuthResponse;
-  const api = data.apiInfo.storageApi;
-  const apiBase = api.apiUrl + API_VERSION_URL;
-  const auth = {
-    token: data.authorizationToken,
-    apiBase,
-    base: api.downloadUrl.replace(/\/$/, "") + "/",
-    absoluteMinimumPartSize: api.absoluteMinimumPartSize ?? 5 * 1024 * 1024,
-  };
+  return (await res.json()) as B2AuthResponse;
+}
 
-  const done = (bucketId: string, bucketName: string): B2Auth => ({
-    ...auth,
-    bucketId,
-    bucketName,
-    s3Url: api.s3ApiUrl ? `${api.s3ApiUrl}/${bucketName}` : "",
-  });
+/** The bucket to use of the ones that a key is restricted to: the one asked for,
+ * or the only one, instead of silently working on another. */
+function pickBucket(
+  allowed: { id: string; name: string | null }[],
+  name: string,
+): Bucket {
+  const [first] = allowed;
+  const only = allowed.length === 1 && (!name || !first.name);
+  const bucket = only ? first : allowed.find((b) => b.name === name);
+  if (bucket) return { id: bucket.id, name: bucket.name || name };
+  const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
+  const those = allowed.length === 1 ? "bucket" : "buckets";
+  return authError(
+    name
+      ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"`
+      : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`,
+  );
+}
 
-  // A restricted key already tells us its buckets: use the one asked for, or
-  // the only one, instead of silently working on another.
-  const allowed = api.allowed?.buckets ?? [];
-  if (allowed.length) {
-    const [first] = allowed;
-    const only = allowed.length === 1 && (!name || !first.name);
-    const bucket = only ? first : allowed.find((b) => b.name === name);
-    if (bucket) return done(bucket.id, bucket.name || name);
-    const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
-    const those = allowed.length === 1 ? "bucket" : "buckets";
-    authError(
-      name
-        ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"`
-        : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`,
-    );
-  }
-
-  // A re-authorization already knows the id, so skip the lookup below.
-  if (knownBucketId) return done(knownBucketId, name);
-
-  // Otherwise the id has to be looked up by name, which needs both a name and
-  // the listBuckets capability.
+/** Looks a bucket up by name, for a key that works for the whole account. */
+async function findBucket(data: B2AuthResponse, name: string): Promise<Bucket> {
+  const { apiUrl, allowed } = data.apiInfo.storageApi;
   if (!name)
     authError(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET",
     );
-  if (api.allowed?.capabilities?.includes("listBuckets") === false)
+  if (allowed?.capabilities?.includes("listBuckets") === false)
     authError(
       `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`,
     );
-  const url =
-    apiBase +
-    "b2_list_buckets?accountId=" +
-    encodeURIComponent(data.accountId) +
-    "&bucketName=" +
-    encodeURIComponent(name);
-  const listRes = await request("B2", "list buckets", url, {
-    headers: { Authorization: auth.token },
-  });
-  if (!listRes.ok)
+  const account = encodeURIComponent(data.accountId);
+  const query = `accountId=${account}&bucketName=${encodeURIComponent(name)}`;
+  const res = await request(
+    "B2",
+    "list buckets",
+    `${apiUrl}${API_VERSION_URL}b2_list_buckets?${query}`,
+    { headers: { Authorization: data.authorizationToken } },
+  );
+  if (!res.ok)
     authError(
-      `B2 cannot resolve the bucket "${name}": list buckets failed with ${listRes.status}`,
-      listRes.status,
+      `B2 cannot resolve the bucket "${name}": list buckets failed with ${res.status}`,
+      res.status,
     );
-  const { buckets } = (await listRes.json()) as {
+  const { buckets } = (await res.json()) as {
     buckets?: { bucketId: string; bucketName: string }[];
   };
   const found = buckets?.find((b) => b.bucketName === name);
   if (!found)
-    authError(
+    return authError(
       `B2 bucket "${name}" does not exist, or this key cannot access it`,
     );
-  return done(found!.bucketId, name);
+  return { id: found.bucketId, name };
+}
+
+/** Logs in and finds the bucket, unless its id is already known. */
+async function authorize(
+  id: string,
+  secret: string,
+  name: string,
+  knownId = "",
+): Promise<B2Auth> {
+  const data = await login(id, secret);
+  const api = data.apiInfo.storageApi;
+  const allowed = api.allowed?.buckets ?? [];
+  let bucket: Bucket;
+  if (allowed.length) bucket = pickBucket(allowed, name);
+  else if (knownId) bucket = { id: knownId, name };
+  else bucket = await findBucket(data, name);
+  return {
+    bucketId: bucket.id,
+    bucketName: bucket.name,
+    token: data.authorizationToken,
+    apiBase: api.apiUrl + API_VERSION_URL,
+    base: api.downloadUrl.replace(/\/$/, "") + "/",
+    absoluteMinimumPartSize: api.absoluteMinimumPartSize ?? 5 * 1024 * 1024,
+    s3Url: api.s3ApiUrl ? `${api.s3ApiUrl}/${bucket.name}` : "",
+  };
 }
 
 export class B2Session {

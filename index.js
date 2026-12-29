@@ -91,7 +91,7 @@ var origin = (what, url = "") => {
     );
   return url.replace(/\/+$/, "");
 };
-var publicOrigin = (what, url = "") => /^\/[^\s?#]*$/.test(url) ? url.replace(/\/+$/, "") : origin(what, url);
+var publicOrigin = (what, url = "") => /^\/[^\s?#]*$/.test(url) ? url.replace(/\/+$/, "") || "/" : origin(what, url);
 var resolveKeys = (name, own, vars, optional = false) => {
   const fromEnv = {
     id: env[vars.id],
@@ -121,535 +121,10 @@ var resolveKeys = (name, own, vars, optional = false) => {
   return { id, secret, sessionToken };
 };
 
-// src/lib/bytes.ts
-var encoder = new TextEncoder();
-var toBytes = (data) => typeof data === "string" ? encoder.encode(data) : data;
-function asBytes(data) {
-  if (typeof data === "string" || data instanceof Uint8Array)
-    return toBytes(data);
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data))
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  return null;
-}
-function chunkBytes(chunk) {
-  const data = asBytes(chunk);
-  if (data) return data;
-  throw new BucketError("A stream to write can only contain bytes or strings", {
-    code: "INVALID_CONTENT"
-  });
-}
-var ChunkEncoder = class {
-  #half = "";
-  encode(chunk) {
-    if (typeof chunk !== "string") {
-      const data = chunkBytes(chunk);
-      return this.#half ? concat([this.end(), data]) : data;
-    }
-    const text = this.#half + chunk;
-    const cut = /[\ud800-\udbff]$/.test(text) ? text.length - 1 : text.length;
-    this.#half = text.slice(cut);
-    return toBytes(text.slice(0, cut));
-  }
-  /** What was still waiting. */
-  end() {
-    const half = this.#half;
-    this.#half = "";
-    return toBytes(half);
-  }
+// src/lib/context.ts
+var hide = (target, key, value) => {
+  Object.defineProperty(target, key, { value, writable: true });
 };
-function concat(chunks) {
-  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
-  let offset2 = 0;
-  for (const c of chunks) {
-    out.set(c, offset2);
-    offset2 += c.byteLength;
-  }
-  return out;
-}
-
-// src/lib/node.ts
-var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
-var stream = load("node:stream");
-var fs = load("node:fs");
-var path = load("node:path");
-var os = load("node:os");
-var fsp = fs?.promises;
-
-// src/lib/guardedWritable.ts
-function guardedWritable(sink, signal) {
-  const encoder2 = new ChunkEncoder();
-  let busy = false;
-  let discarding;
-  let onAbort = () => {
-  };
-  const unlisten = () => signal?.removeEventListener("abort", onAbort);
-  const discard = () => {
-    unlisten();
-    return discarding ??= sink.discard();
-  };
-  const guard = async (work) => {
-    busy = true;
-    try {
-      throwIfAborted(signal);
-      await work();
-    } catch (err) {
-      await discard();
-      throw err;
-    } finally {
-      busy = false;
-    }
-  };
-  return new WritableStream({
-    start(controller) {
-      onAbort = async () => {
-        if (busy) return;
-        await discard();
-        controller.error(abortError(signal));
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      return guard(async () => {
-        await sink.start?.();
-        throwIfAborted(signal);
-      });
-    },
-    write: (chunk) => guard(async () => {
-      await sink.write(encoder2.encode(chunk));
-      throwIfAborted(signal);
-    }),
-    close: () => guard(async () => {
-      const rest = encoder2.end();
-      if (rest.length) await sink.write(rest);
-      await sink.close();
-    }).then(unlisten),
-    abort: discard
-  });
-}
-
-// src/lib/chunkedWritable.ts
-var PART_SIZE = 8 * 1024 * 1024;
-var MAX_BLOCK = 64 * 1024;
-var Chunker = class {
-  #target;
-  #pending = [];
-  /** The last one pending, which is a view of its `#used` bytes. */
-  #block = new Uint8Array(0);
-  #used = 0;
-  #size = 0;
-  #ctx = null;
-  #opened = false;
-  #parts = [];
-  #n = 0;
-  #partSize = null;
-  constructor(target) {
-    this.#target = target;
-  }
-  async #resolvePartSize() {
-    if (this.#partSize === null) {
-      const ps = this.#target.partSize;
-      this.#partSize = typeof ps === "function" ? await ps() : ps;
-    }
-    return this.#partSize;
-  }
-  /** Empties what is pending, copying it only when it has to be joined. */
-  #take() {
-    const chunks = this.#pending;
-    this.#pending = [];
-    this.#size = 0;
-    this.#block = new Uint8Array(0);
-    this.#used = 0;
-    return chunks.length === 1 ? chunks[0] : concat(chunks);
-  }
-  /** Copies a chunk, since the caller can reuse its buffer after a write.
-   * Into shared blocks, or millions of tiny chunks would use gigabytes. */
-  #keep(chunk) {
-    for (let from = 0; from < chunk.length; ) {
-      if (this.#used === this.#block.length) {
-        const size = Math.min(MAX_BLOCK, this.#size);
-        this.#block = new Uint8Array(Math.max(chunk.length - from, size));
-        this.#used = 0;
-        this.#pending.push(this.#block);
-      }
-      const piece = chunk.subarray(
-        from,
-        from + this.#block.length - this.#used
-      );
-      this.#block.set(piece, this.#used);
-      this.#used += piece.length;
-      this.#size += piece.length;
-      from += piece.length;
-      this.#pending[this.#pending.length - 1] = this.#block.subarray(
-        0,
-        this.#used
-      );
-    }
-  }
-  async write(chunk) {
-    const partSize = await this.#resolvePartSize();
-    if (this.#size + chunk.length <= partSize) return this.#keep(chunk);
-    this.#pending.push(chunk);
-    try {
-      if (!this.#opened) {
-        this.#ctx = await this.#target.start();
-        this.#opened = true;
-      }
-      const all = this.#take();
-      let sent = 0;
-      for (; all.length - sent > partSize; sent += partSize) {
-        const data = all.subarray(sent, sent + partSize);
-        this.#parts.push(
-          await this.#target.part(this.#ctx, ++this.#n, data, false)
-        );
-      }
-      this.#keep(all.subarray(sent));
-    } catch (err) {
-      await this.#cleanup();
-      throw err;
-    }
-  }
-  async close() {
-    const data = this.#take();
-    if (!this.#opened) return this.#target.single(data);
-    try {
-      this.#parts.push(
-        await this.#target.part(this.#ctx, ++this.#n, data, true)
-      );
-      await this.#target.finish(this.#ctx, this.#parts);
-    } catch (err) {
-      await this.#cleanup();
-      throw err;
-    }
-  }
-  async abort() {
-    this.#take();
-    await this.#cleanup();
-  }
-  async #cleanup() {
-    if (!this.#opened) return;
-    this.#opened = false;
-    const ctx = this.#ctx;
-    this.#ctx = null;
-    try {
-      await this.#target.abort(ctx);
-    } catch {
-    }
-  }
-};
-function chunkedWritable(target, signal) {
-  const chunker = new Chunker(target);
-  return guardedWritable(
-    {
-      write: (chunk) => chunker.write(chunk),
-      close: () => chunker.close(),
-      discard: () => chunker.abort()
-    },
-    signal
-  );
-}
-async function writeChunked(target, data) {
-  const chunker = new Chunker(target);
-  await chunker.write(data);
-  await chunker.close();
-}
-
-// src/lib/xml.ts
-var ESCAPES = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&apos;"
-};
-var ENTITIES = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'"
-};
-var escapeXml = (text) => text.replace(/[&<>"']/g, (c) => ESCAPES[c]);
-function extractTags(xmlStr, tag) {
-  const results = [];
-  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g");
-  let match;
-  while ((match = regex.exec(xmlStr)) !== null) results.push(match[1]);
-  return results;
-}
-function getTag(xmlStr, tag) {
-  return extractTags(xmlStr, tag)[0] ?? "";
-}
-var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all, entity) => {
-  if (entity[0] === "#") {
-    const code = entity[1] === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
-    return String.fromCodePoint(code);
-  }
-  return ENTITIES[entity] ?? all;
-});
-
-// src/lib/http.ts
-var RETRIABLE = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
-var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
-var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
-var MAX_WAIT = 1e4;
-function askedWait(res) {
-  const after = res.headers.get("retry-after") ?? "";
-  const ms = /^\d+$/.test(after) ? Number(after) * 1e3 : Date.parse(after) - Date.now();
-  return Math.min(Math.max(ms || 0, 0), MAX_WAIT);
-}
-var askedWaits = /* @__PURE__ */ new WeakMap();
-var backoff = (attempt, signal, asked = 0) => new Promise((resolve) => {
-  const done = () => {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", done);
-    resolve();
-  };
-  const ms = asked + 2 ** attempt * 100 * (0.5 + Math.random());
-  const timer = setTimeout(done, ms);
-  signal?.addEventListener("abort", done);
-  if (signal?.aborted) done();
-});
-async function retry(fn, signal) {
-  for (let attempt = 1; ; attempt++) {
-    let asked;
-    try {
-      return await fn();
-    } catch (err) {
-      if (attempt >= 5 || !isTransient(err)) throw err;
-      asked = askedWaits.get(err);
-    }
-    await backoff(attempt, signal, asked);
-    throwIfAborted(signal);
-  }
-}
-function connectionError(err, provider, what, signal) {
-  if (err instanceof BucketError) throw err;
-  try {
-    rethrow(err, signal);
-  } catch (error) {
-    if (error instanceof BucketError) throw error;
-  }
-  const reason = err instanceof Error ? err.message : String(err);
-  throw new BucketError(`${provider} ${what} error: ${reason}`, {
-    provider,
-    code: "NETWORK",
-    cause: err
-  });
-}
-async function request(provider, what, url, init = {}) {
-  const signal = init.signal ?? void 0;
-  const fail = (err) => connectionError(err, provider, what, signal);
-  throwIfAborted(signal);
-  const res = await fetch(url, { redirect: "manual", ...init }).catch(fail);
-  for (const method of ["text", "json", "arrayBuffer", "blob"]) {
-    const read = res[method].bind(res);
-    Object.defineProperty(res, method, {
-      value: () => read().catch((err) => {
-        if (err instanceof SyntaxError) throw err;
-        return fail(err);
-      })
-    });
-  }
-  return res;
-}
-function redirection(res) {
-  const location = res.headers.get("location");
-  if (!location || res.status < 300 || res.status > 399) return "";
-  const { origin: origin2, pathname } = new URL(location, res.url || "http://unknown");
-  return `, a redirect to ${origin2}${pathname}. Redirects are not followed, so change the "url" option to match`;
-}
-var parseJson = (text) => {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-};
-async function reasonOf(res) {
-  const body = await res.text().catch((err) => {
-    if (err instanceof BucketError && err.code === "ABORTED") throw err;
-    return "";
-  });
-  const json = parseJson(body);
-  const { code, message } = json ? {
-    code: json.error?.errors?.[0]?.reason ?? json.code,
-    message: json.error?.message ?? json.message
-  } : {
-    // A HEAD has no body, and only Azure repeats the code in a header.
-    code: getTag(body, "Code") || res.headers.get("x-ms-error-code"),
-    message: unescapeXml(getTag(body, "Message"))
-  };
-  const text = String(message || "").split("\n")[0];
-  const reason = [code, text].filter(Boolean).join(", ");
-  return reason && `: ${reason}`;
-}
-async function checkStatus(res, provider, what, ok = [], path2) {
-  if (res.ok || ok.includes(res.status)) return res;
-  const file = path2 ? ` for "${path2}"` : "";
-  const reason = redirection(res) || await reasonOf(res);
-  const error = new BucketError(
-    `${provider} ${what} error: ${res.status}${file}${reason}`,
-    { provider, status: res.status }
-  );
-  askedWaits.set(error, askedWait(res));
-  throw error;
-}
-var Http = class _Http {
-  #opts;
-  #path;
-  constructor(opts, path2) {
-    this.#opts = opts;
-    this.#path = path2;
-  }
-  /** The same one, with the file that its errors name. */
-  for(path2) {
-    return new _Http(this.#opts, path2);
-  }
-  get(url, options) {
-    return this.send("GET", url, options);
-  }
-  head(url, options) {
-    return this.send("HEAD", url, options);
-  }
-  put(url, options) {
-    return this.send("PUT", url, options);
-  }
-  post(url, options) {
-    return this.send("POST", url, options);
-  }
-  delete(url, options) {
-    return this.send("DELETE", url, options);
-  }
-  /** Sends one authorized request, retrying transient failures. The verb
-   * methods above are the usual entry; this is for a method held in a variable. */
-  async send(method, url, options = {}) {
-    const { provider, retries = 2, authorize: authorize2, refresh } = this.#opts;
-    const attempts = IDEMPOTENT.has(method.toUpperCase()) ? retries + 1 : 1;
-    let attempt = 0;
-    let asked = 0;
-    let refreshed = false;
-    for (; ; ) {
-      if (attempt) await backoff(attempt, options.signal, asked);
-      asked = 0;
-      const plain = {
-        method: method.toUpperCase(),
-        url,
-        headers: { ...options.headers },
-        body: options.body
-      };
-      const req = options.auth === false ? plain : await abortable(Promise.resolve(authorize2(plain)), options.signal);
-      const headers = req.method === "HEAD" ? { ...req.headers, "Accept-Encoding": "identity" } : req.headers;
-      let res;
-      try {
-        res = await request(provider, options.what ?? method, req.url, {
-          method: req.method,
-          headers,
-          body: req.body,
-          signal: options.signal
-        });
-      } catch (err) {
-        if (err instanceof BucketError && err.code === "ABORTED") throw err;
-        if (++attempt >= attempts) throw err;
-        continue;
-      }
-      if (res.status === 401 && refresh && options.auth !== false && !refreshed) {
-        refreshed = true;
-        await abortable(refresh(req), options.signal);
-        continue;
-      }
-      if (RETRIABLE.has(res.status) && ++attempt < attempts) {
-        asked = askedWait(res);
-        continue;
-      }
-      return options.raw ? res : checkStatus(
-        res,
-        provider,
-        options.what ?? method,
-        options.ok,
-        this.#path
-      );
-    }
-  }
-};
-
-// src/lib/parse.ts
-var times = /^(-?(?:\d+\.?\d*|\d*\.?\d+)(?:e[-+]?\d+)?)\s*([\p{L}]*)$/iu;
-var units = /* @__PURE__ */ Object.create(null);
-units.millisecond = units.msec = units.ms = 1e-3;
-units.second = units.sec = units.s = units[""] = 1;
-units.minute = units.min = units.m = units.s * 60;
-units.hour = units.hr = units.h = units.m * 60;
-units.day = units.d = units.h * 24;
-units.week = units.wk = units.w = units.d * 7;
-units.year = units.yr = units.y = units.d * 365.25;
-units.month = units.b = units.y / 12;
-function parse(str) {
-  if (str === null || str === void 0) return null;
-  if (typeof str === "number") return str;
-  if (typeof str !== "string") {
-    throw new Error(`Not a string: ${str} (${typeof str})`);
-  }
-  const cleaned = str.trim().toLowerCase().replace(/[,_]/g, "");
-  const [, value, unit] = times.exec(cleaned) || [];
-  if (value === void 0 || unit === void 0) return null;
-  const seconds = units[unit] ?? units[unit.replace(/s$/, "")];
-  if (seconds === void 0) return null;
-  return Math.round(seconds * parseFloat(value) * 1e3) / 1e3;
-}
-
-// src/lib/promiseToReadable.ts
-function promiseToReadable(work, fail = (err) => {
-  throw err;
-}, signal) {
-  const canceller = new AbortController();
-  let reader;
-  let opened = false;
-  return new ReadableStream(
-    {
-      async pull(controller) {
-        throwIfAborted(signal);
-        reader ??= work(canceller.signal).then((body2) => body2.getReader());
-        const body = await reader;
-        opened = true;
-        const { done, value } = await body.read().catch(fail);
-        if (done) controller.close();
-        else controller.enqueue(value);
-      },
-      async cancel(reason) {
-        if (opened) return (await reader)?.cancel(reason);
-        canceller.abort();
-        await (await reader?.catch(() => null))?.cancel(reason);
-      }
-    },
-    // The default of 1 pulls on creation, before anyone reads.
-    { highWaterMark: 0 }
-  );
-}
-
-// src/lib/urls.ts
-var rfc3986 = (s) => encodeURIComponent(s).replace(
-  /[!'()*]/g,
-  (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()
-);
-function segments(key) {
-  const parts = key.split("/");
-  if (parts.includes(".") || parts.includes(".."))
-    throw new BucketError(
-      `"${key}" cannot be in a URL, which would apply its "." or ".."`,
-      { code: "INVALID_PATH" }
-    );
-  return parts;
-}
-var encodeKey = (key) => segments(key).map(rfc3986).join("/");
-function encodeSegment(key) {
-  if (!key.includes("/")) segments(key);
-  return encodeURIComponent(key);
-}
-function encodePublicPath(path2) {
-  return segments(path2).map(encodeURIComponent).join("/");
-}
-function publicUrlFrom(base, path2) {
-  return `${base.replace(/\/+$/, "")}/${encodePublicPath(path2)}`;
-}
 
 // src/lib/filter.ts
 var invalid = (got, method) => {
@@ -767,6 +242,13 @@ function toMime(type) {
   if (!value) return void 0;
   return isExtension(value) ? lookup(mimes_default, bare(value)) : value;
 }
+function assertType(type) {
+  if (!type?.trim() || type.includes("/") || lookup(mimes_default, bare(type))) return;
+  throw new BucketError(
+    `Unknown type ${JSON.stringify(type)}. Use a known extension like "png", a full type like "image/png", or add yours to \`mimes\``,
+    { code: "INVALID_CONTENT" }
+  );
+}
 var PREFERRED = {
   "text/html": "html",
   "image/jpeg": "jpg",
@@ -814,6 +296,16 @@ function randomName(content, options) {
   return nanoid() + (/^\.[a-zA-Z0-9]{1,12}$/.test(ext) ? ext : "");
 }
 
+// src/lib/pool.ts
+async function pool(items, size, fn) {
+  const queue = items.values();
+  const work = async () => {
+    for (const item of queue) await fn(item);
+  };
+  const workers = Math.min(items.length, size);
+  await Promise.all(Array.from({ length: workers }, work));
+}
+
 // src/lib/prefix.ts
 var invalid2 = (path2) => {
   throw new BucketError(`Invalid path: "${path2}"`, { code: "INVALID_PATH" });
@@ -859,516 +351,8 @@ function scope(prefix, filter) {
   };
 }
 
-// src/lib/pool.ts
-async function pool(items, size, fn) {
-  const queue = items.values();
-  const work = async () => {
-    for (const item of queue) await fn(item);
-  };
-  const workers = Math.min(items.length, size);
-  await Promise.all(Array.from({ length: workers }, work));
-}
-
-// src/lib/range.ts
-var offset = (n) => n === -Infinity ? 0 : Math.trunc(n) || 0;
-function composeRange(base, start2, end) {
-  const from = offset(start2);
-  const to = end === void 0 || end === Infinity ? void 0 : offset(end);
-  if (base?.cuts || from < 0 || (to ?? 0) < 0)
-    return {
-      ...base ?? { start: 0 },
-      cuts: [...base?.cuts ?? [], [from, to]]
-    };
-  const baseStart = base?.start ?? 0;
-  const s = baseStart + from;
-  let e = base?.end;
-  if (to !== void 0) e = Math.min(baseStart + to, e ?? Infinity);
-  if (s === Infinity || e !== void 0 && e < s) e = s;
-  return e === void 0 ? { start: s } : { start: s, end: e };
-}
-function atSize(range, size) {
-  let start2 = 0;
-  let end = size;
-  for (const [from, to] of [
-    [range.start, range.end],
-    ...range.cuts ?? []
-  ]) {
-    const at = (n) => n < 0 ? Math.max(start2, end + n) : Math.min(end, start2 + n);
-    const next = at(from);
-    end = Math.max(next, at(to ?? Infinity));
-    start2 = next;
-  }
-  return { start: start2, end };
-}
-function isEmptyRange(range) {
-  return range.end !== void 0 && range.end <= range.start;
-}
-var isTail = ({ start: start2, end, cuts }) => start2 === 0 && end === void 0 && cuts?.length === 1 && cuts[0][0] < 0 && cuts[0][1] === void 0;
-function rangeHeaders(range, name = "Range") {
-  if (!range) return {};
-  if (range.cuts) return { [name]: `bytes=${range.cuts[0][0]}` };
-  const last = range.end === void 0 ? "" : range.end - 1;
-  return { [name]: `bytes=${range.start}-${last}` };
-}
-function rangeSize(range, total) {
-  if (!range) return total;
-  const { start: start2, end } = atSize(range, total);
-  return end - start2;
-}
-function clip(body, { start: start2, end = Infinity }, fail) {
-  const reader = body.getReader();
-  let at = 0;
-  return new ReadableStream({
-    async pull(controller) {
-      while (at < end) {
-        const { done, value } = await reader.read().catch(fail);
-        if (done) break;
-        const piece = value.subarray(Math.max(start2 - at, 0), end - at);
-        at += value.length;
-        if (!piece.length) continue;
-        controller.enqueue(piece);
-        if (at < end) return;
-      }
-      controller.close();
-      await reader.cancel();
-    },
-    cancel: (reason) => reader.cancel(reason)
-  });
-}
-
-// src/lib/meta.ts
-function writeMeta(path2, options = {}, content) {
-  for (const [key, value] of Object.entries(options.metadata ?? {}))
-    if (typeof value !== "string")
-      throw new BucketError(
-        `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
-        { code: "INVALID_CONTENT" }
-      );
-  return {
-    type: resolveContentType(path2, content, options) ?? null,
-    cacheControl: options.cacheControl,
-    disposition: options.disposition,
-    metadata: Object.fromEntries(
-      Object.entries(options.metadata ?? {}).map(([k, v]) => [
-        k.toLowerCase(),
-        v
-      ])
-    )
-  };
-}
-var HEADER_SAFE = /^[\x20-\x7e]*$/;
-var HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
-function assertHeaderSafe(field, value, provider) {
-  if (HEADER_SAFE.test(value)) return;
-  throw new BucketError(
-    `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,
-    { code: "INVALID_CONTENT" }
-  );
-}
-function metaHeaders(meta, names) {
-  const { provider } = names;
-  if (meta.type) assertHeaderSafe("type", meta.type, provider);
-  if (meta.cacheControl)
-    assertHeaderSafe("cacheControl", meta.cacheControl, provider);
-  if (meta.disposition)
-    assertHeaderSafe("disposition", meta.disposition, provider);
-  for (const [k, v] of Object.entries(meta.metadata)) {
-    if (!HEADER_NAME.test(k))
-      throw new BucketError(
-        `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
-        { code: "INVALID_CONTENT" }
-      );
-    assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
-  }
-  const out = {};
-  if (names.type && meta.type) out[names.type] = meta.type;
-  if (names.cacheControl && meta.cacheControl)
-    out[names.cacheControl] = meta.cacheControl;
-  if (names.disposition && meta.disposition)
-    out[names.disposition] = meta.disposition;
-  if (names.metaPrefix !== void 0)
-    for (const [k, v] of Object.entries(meta.metadata))
-      out[names.metaPrefix + k] = v;
-  return out;
-}
-function metaExtras(cacheControl, disposition) {
-  return {
-    ...cacheControl ? { cacheControl } : {},
-    ...disposition ? { disposition } : {}
-  };
-}
-function infoFromHeaders(headers, metaPrefix, version) {
-  const metadata = {};
-  for (const [key, value] of headers)
-    if (key.startsWith(metaPrefix))
-      metadata[key.slice(metaPrefix.length)] = value;
-  return {
-    size: parseInt(headers.get("content-length") ?? "0", 10),
-    type: headers.get("content-type"),
-    modified: new Date(headers.get("last-modified") ?? Date.now()),
-    version: headers.get(version),
-    metadata,
-    ...metaExtras(
-      headers.get("cache-control"),
-      headers.get("content-disposition")
-    )
-  };
-}
-
-// src/lib/base.ts
+// src/lib/BaseBucket.ts
 var MAX_REMOVES = 50;
-var UNKNOWN_TYPE = /^(application|binary)\/octet-stream$/i;
-var hide = (target, key, value) => {
-  Object.defineProperty(target, key, { value, writable: true });
-};
-var expiresIn = (opts = {}) => {
-  const isOptions = typeof opts === "object" && opts !== null;
-  if (!isOptions || !("expires" in opts) && Object.keys(opts).length)
-    throw new BucketError(
-      `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
-      { code: "INVALID_CONFIG" }
-    );
-  const { expires = 3600 } = opts;
-  const seconds = parse(expires);
-  if (seconds !== null && seconds > 0 && seconds < Infinity)
-    return Math.ceil(seconds);
-  const got = typeof expires === "string" ? `"${expires}"` : expires;
-  throw new BucketError(`Invalid expires: ${got}`, {
-    code: "INVALID_CONFIG"
-  });
-};
-function wholeBody(put) {
-  return {
-    partSize: Infinity,
-    single: put,
-    start: async () => {
-    },
-    part: async () => {
-    },
-    finish: async () => {
-    },
-    abort: async () => {
-    }
-  };
-}
-var BaseFile = class _BaseFile {
-  name;
-  path;
-  constructor(path2, ctx) {
-    this.path = path2;
-    this.name = this.path.split("/").pop() || this.path;
-    hide(this, "ctx", ctx);
-    hide(this, "range", null);
-  }
-  // ── What a provider can improve ─────────────────────────────────────────
-  /** The provider's chunked-upload mechanism; the base runs the machine. */
-  target(options) {
-    return wholeBody((data) => this.put(data, options));
-  }
-  /** Copies this file to an already-resolved key in the same bucket. */
-  async copy(key, opts) {
-    await this.at(key).write(this, opts);
-  }
-  /** The provider's own public address, or null when it has none. */
-  async canonicalUrl() {
-    return null;
-  }
-  // ── Derived ───────────────────────────────────────────────────────────────
-  get provider() {
-    return this.ctx.provider;
-  }
-  /** A fresh handle for another key in the same bucket scope. */
-  at(path2) {
-    const Self = this.constructor;
-    return new Self(path2, this.ctx);
-  }
-  /** Whether it stores a type, cache headers and metadata with each file. */
-  get storesMeta() {
-    return true;
-  }
-  /** Whether it can read the last bytes of a file without knowing its size. */
-  get readsTail() {
-    return false;
-  }
-  /** Throws a BucketError unless the response is ok or in `also`. */
-  check(res, what, ...also) {
-    return checkStatus(res, this.provider, what, also, this.path);
-  }
-  /** The write options, resolved into the shape every provider maps from. */
-  meta(options, content) {
-    return writeMeta(this.path, options, content);
-  }
-  slice(start2, end) {
-    const f = this.at(this.path);
-    f.range = composeRange(this.range, start2, end);
-    return f;
-  }
-  /** A slice can only be read: anything else would reach its whole file. */
-  assertWhole(method) {
-    if (this.range)
-      throw new BucketError(`${method}() needs a whole file, not a slice`, {
-        code: "INVALID_CONTENT"
-      });
-  }
-  /** This file, with a slice that counts from the end now from the start. */
-  async fromStart(opts) {
-    if (!this.range?.cuts) return this;
-    const info = await this.stat(opts);
-    const file = this.at(this.path);
-    if (info) file.range = atSize(this.range, info.size);
-    return file;
-  }
-  async get(opts) {
-    throwIfAborted(opts?.signal);
-    if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
-      return (await this.fromStart(opts)).get(opts);
-    if (this.range && isEmptyRange(this.range))
-      return new Response(new Uint8Array(0));
-    try {
-      const res = await this.fetch(opts);
-      if (!this.range || res.status === 206) return res;
-      if (this.range.cuts) {
-        await res.body?.cancel();
-        return (await this.fromStart(opts)).get(opts);
-      }
-      const fail = (err) => connectionError(err, this.provider, "GET", opts?.signal);
-      const type = res.headers.get("content-type");
-      return new Response(res.body && clip(res.body, this.range, fail), {
-        headers: type ? { "content-type": type } : {}
-      });
-    } catch (err) {
-      if (this.range && err instanceof BucketError && err.status === 416)
-        return new Response(new Uint8Array(0));
-      throw err;
-    }
-  }
-  async info(opts) {
-    throwIfAborted(opts?.signal);
-    const info = await this.stat(opts);
-    if (!info) return null;
-    const type = info.type && !UNKNOWN_TYPE.test(info.type) ? info.type : null;
-    return { ...info, type, size: rangeSize(this.range, info.size) };
-  }
-  async exists(opts) {
-    return await this.info(opts) !== null;
-  }
-  async text(opts) {
-    return (await this.get(opts)).text();
-  }
-  async json(opts) {
-    return JSON.parse(await this.text(opts));
-  }
-  async arrayBuffer(opts) {
-    return (await this.get(opts)).arrayBuffer();
-  }
-  async blob(opts) {
-    return (await this.get(opts)).blob();
-  }
-  async bytes(opts) {
-    return new Uint8Array(await this.arrayBuffer(opts));
-  }
-  async write(content, options = {}) {
-    this.assertWhole("write");
-    await withAbort(options.signal, () => this.dispatch(content, options));
-    return this;
-  }
-  /** The options to write a copy of `file`, which keeps what they leave out. */
-  async inherit(file, options) {
-    if (!this.storesMeta) return options;
-    if (file instanceof _BaseFile && !file.storesMeta) return options;
-    const opts = { signal: options.signal };
-    const info = await (file instanceof _BaseFile ? file.stat(opts) : file.info(opts));
-    if (!info) return options;
-    return {
-      ...options,
-      type: options.type ?? info.type ?? void 0,
-      cacheControl: options.cacheControl ?? info.cacheControl,
-      disposition: options.disposition ?? info.disposition,
-      metadata: options.metadata ?? info.metadata
-    };
-  }
-  async dispatch(content, options) {
-    const { signal } = options;
-    const bytes = asBytes(content);
-    if (bytes) await writeChunked(this.target(options), bytes);
-    else if (content instanceof Blob)
-      await writeChunked(
-        this.target({
-          ...options,
-          type: this.meta(options, content).type ?? void 0
-        }),
-        new Uint8Array(await content.arrayBuffer())
-      );
-    else if (content instanceof Response) {
-      if (content.bodyUsed || content.body?.locked)
-        throw new BucketError("The Response to write was already read", {
-          code: "INVALID_CONTENT"
-        });
-      const type = this.meta(options, content).type ?? void 0;
-      const body = content.body ?? new Blob([]).stream();
-      await body.pipeTo(this.writable({ ...options, type }), { signal });
-    } else if (typeof content?.info === "function") {
-      const file = content;
-      const writable = this.writable(await this.inherit(file, options));
-      await file.stream().pipeTo(writable, { signal });
-    } else if (typeof content?.pipeTo === "function") {
-      if (content.locked)
-        throw new BucketError("The stream to write is already being read", {
-          code: "INVALID_CONTENT"
-        });
-      await content.pipeTo(this.writable(options), {
-        signal
-      });
-    } else if (stream && content instanceof stream.Readable) {
-      if (content.readableEnded || content.destroyed)
-        throw new BucketError(
-          "The stream to write was already read or destroyed",
-          { code: "INVALID_CONTENT", cause: content.errored ?? void 0 }
-        );
-      await stream.Readable.toWeb(content).pipeTo(this.writable(options), {
-        signal
-      });
-    } else
-      throw new BucketError(
-        "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
-        { code: "INVALID_CONTENT" }
-      );
-  }
-  /** Whether a server-side copy can write `dest`: another file of the same
-   * bucket() call, through any folder, so with the same credentials. */
-  #reaches(dest) {
-    if (!(dest instanceof _BaseFile) || dest.range) return false;
-    const [own, other] = [this.ctx, dest.ctx];
-    return this.path !== dest.path && this.constructor === dest.constructor && Object.keys(own).every((k) => k === "prefix" || own[k] === other[k]);
-  }
-  async copyTo(dest, opts) {
-    throwIfAborted(opts?.signal);
-    if (typeof dest !== "string") {
-      if (typeof dest?.write !== "function")
-        throw new BucketError(
-          'The destination must be a path, like "folder/", or a file',
-          { code: "INVALID_PATH" }
-        );
-      if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
-      await this.copy(dest.path, opts);
-      return dest;
-    }
-    const key = destKey(this.ctx.prefix, dest, this.name);
-    if (this.range) return this.at(key).write(this, opts);
-    await this.copy(key, opts);
-    return this.at(key);
-  }
-  async remove(opts) {
-    this.assertWhole("remove");
-    throwIfAborted(opts?.signal);
-    await this.delete(opts);
-    return this;
-  }
-  async moveTo(dest, opts) {
-    this.assertWhole("moveTo");
-    if (dest instanceof _BaseFile) dest.assertWhole("moveTo");
-    if (typeof dest === "string" && destKey(this.ctx.prefix, dest, this.name) === this.path) {
-      throwIfAborted(opts?.signal);
-      return this;
-    }
-    if (dest instanceof _BaseFile && dest.constructor === this.constructor && await this.same(dest)) {
-      throwIfAborted(opts?.signal);
-      return dest;
-    }
-    const moved = await this.copyTo(dest, opts);
-    await this.remove(opts);
-    return moved;
-  }
-  async rename(name, opts) {
-    this.assertWhole("rename");
-    if (typeof name !== "string" || ["", ".", ".."].includes(name))
-      throw new BucketError(`rename() needs a file name, got "${name}"`, {
-        code: "INVALID_PATH"
-      });
-    if (name.includes("/"))
-      throw new BucketError(
-        "rename() cannot change directory, use moveTo() instead",
-        { code: "INVALID_PATH" }
-      );
-    const dir = this.path.split("/").slice(0, -1).join("/");
-    return this.moveTo(dir ? `/${dir}/${name}` : `/${name}`, opts);
-  }
-  // Bun-style alias, so muscle memory from Bun's S3File carries over
-  unlink(opts) {
-    return this.remove(opts);
-  }
-  stream(opts) {
-    const signal = opts?.signal;
-    return promiseToReadable(
-      async (cancelled) => {
-        const any = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
-        return (await this.get({ ...opts, signal: any })).body;
-      },
-      (err) => connectionError(err, this.provider, "GET", signal),
-      signal
-    );
-  }
-  // The node* methods are the one place a missing Node runtime is an error.
-  #node() {
-    if (!stream)
-      throw new BucketError("Node streams are not available in this runtime", {
-        code: "INVALID_CONTENT"
-      });
-    return stream;
-  }
-  nodeReadable(opts) {
-    return this.#node().Readable.fromWeb(
-      this.stream(
-        opts
-      )
-    );
-  }
-  writable(options = {}) {
-    this.assertWhole("writable");
-    return chunkedWritable(this.target(options), options.signal);
-  }
-  nodeWritable(options) {
-    const { Writable } = this.#node();
-    const signal = options?.signal;
-    const canceller = new AbortController();
-    const cancel = () => canceller.abort(signal?.reason);
-    if (signal?.aborted) cancel();
-    signal?.addEventListener("abort", cancel, { once: true });
-    const { signal: own } = canceller;
-    const writer = this.writable({ ...options, signal: own }).getWriter();
-    const writable = new Writable({
-      // Node would corrupt an emoji that is split between two strings.
-      decodeStrings: false,
-      write: (chunk, encoding, done) => {
-        const text = typeof chunk === "string" && !/^utf-?8$/i.test(encoding);
-        const data = text ? Buffer.from(chunk, encoding) : chunk;
-        void writer.write(data).then(() => done(), done);
-      },
-      final: (done) => void writer.close().then(() => done(), done),
-      destroy: (err, done) => {
-        signal?.removeEventListener("abort", cancel);
-        if (writable.writableFinished) return done(err);
-        canceller.abort();
-        const settled = () => done(err);
-        void writer.abort(err).then(settled, settled);
-      }
-    });
-    writer.closed.catch((err) => writable.destroy(err));
-    return writable;
-  }
-  async signedUrl(opts) {
-    this.assertWhole("signedUrl");
-    return this.sign("GET", expiresIn(opts));
-  }
-  async uploadUrl(opts) {
-    this.assertWhole("uploadUrl");
-    return this.sign("PUT", expiresIn(opts));
-  }
-  async publicUrl() {
-    this.assertWhole("publicUrl");
-    return this.ctx.publicUrl ? publicUrlFrom(this.ctx.publicUrl, this.path) : this.canonicalUrl();
-  }
-};
 var BaseBucket = class {
   constructor(ctx) {
     hide(this, "ctx", ctx);
@@ -1491,6 +475,1041 @@ function assertNotOsPath(root, path2) {
   );
 }
 
+// src/lib/node.ts
+var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
+var stream = load("node:stream");
+var fs = load("node:fs");
+var path = load("node:path");
+var os = load("node:os");
+var fsp = fs?.promises;
+
+// src/lib/bytes.ts
+var encoder = new TextEncoder();
+var toBytes = (data) => typeof data === "string" ? encoder.encode(data) : data;
+function asBytes(data) {
+  if (typeof data === "string" || data instanceof Uint8Array)
+    return toBytes(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data))
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+function chunkBytes(chunk) {
+  const data = asBytes(chunk);
+  if (data) return data;
+  throw new BucketError("A stream to write can only contain bytes or strings", {
+    code: "INVALID_CONTENT"
+  });
+}
+var ChunkEncoder = class {
+  #half = "";
+  encode(chunk) {
+    if (typeof chunk !== "string") {
+      const data = chunkBytes(chunk);
+      return this.#half ? concat([this.end(), data]) : data;
+    }
+    const text = this.#half + chunk;
+    const cut = /[\ud800-\udbff]$/.test(text) ? text.length - 1 : text.length;
+    this.#half = text.slice(cut);
+    return toBytes(text.slice(0, cut));
+  }
+  /** What was still waiting. */
+  end() {
+    const half = this.#half;
+    this.#half = "";
+    return toBytes(half);
+  }
+};
+function concat(chunks) {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+  let offset2 = 0;
+  for (const c of chunks) {
+    out.set(c, offset2);
+    offset2 += c.byteLength;
+  }
+  return out;
+}
+
+// src/lib/guardedWritable.ts
+function guardedWritable(sink, signal) {
+  const encoder2 = new ChunkEncoder();
+  let busy = false;
+  let discarding;
+  let onAbort = () => {
+  };
+  const unlisten = () => signal?.removeEventListener("abort", onAbort);
+  const discard = () => {
+    unlisten();
+    return discarding ??= sink.discard();
+  };
+  const guard = async (work) => {
+    busy = true;
+    try {
+      throwIfAborted(signal);
+      await work();
+    } catch (err) {
+      await discard();
+      throw err;
+    } finally {
+      busy = false;
+    }
+  };
+  return new WritableStream({
+    start(controller) {
+      onAbort = async () => {
+        if (busy) return;
+        await discard();
+        controller.error(abortError(signal));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      return guard(async () => {
+        await sink.start?.();
+        throwIfAborted(signal);
+      });
+    },
+    write: (chunk) => guard(async () => {
+      await sink.write(encoder2.encode(chunk));
+      throwIfAborted(signal);
+    }),
+    close: () => guard(async () => {
+      const rest = encoder2.end();
+      if (rest.length) await sink.write(rest);
+      await sink.close();
+    }).then(unlisten),
+    abort: discard
+  });
+}
+
+// src/lib/promiseToReadable.ts
+function promiseToReadable(work, fail = (err) => {
+  throw err;
+}, signal) {
+  const canceller = new AbortController();
+  let reader;
+  let opened = false;
+  return new ReadableStream(
+    {
+      async pull(controller) {
+        throwIfAborted(signal);
+        reader ??= work(canceller.signal).then((body2) => body2.getReader());
+        const body = await reader;
+        opened = true;
+        const { done, value } = await body.read().catch(fail);
+        if (done) controller.close();
+        else controller.enqueue(value);
+      },
+      async cancel(reason) {
+        if (opened) return (await reader)?.cancel(reason);
+        canceller.abort();
+        await (await reader?.catch(() => null))?.cancel(reason);
+      }
+    },
+    // The default of 1 pulls on creation, before anyone reads.
+    { highWaterMark: 0 }
+  );
+}
+
+// src/lib/range.ts
+var offset = (n) => n === -Infinity ? 0 : Math.trunc(n) || 0;
+function composeRange(base, start2, end) {
+  const from = offset(start2);
+  const to = end === void 0 || end === Infinity ? void 0 : offset(end);
+  if (base?.cuts || from < 0 || (to ?? 0) < 0)
+    return {
+      ...base ?? { start: 0 },
+      cuts: [...base?.cuts ?? [], [from, to]]
+    };
+  const baseStart = base?.start ?? 0;
+  const s = baseStart + from;
+  let e = base?.end;
+  if (to !== void 0) e = Math.min(baseStart + to, e ?? Infinity);
+  if (s === Infinity || e !== void 0 && e < s) e = s;
+  return e === void 0 ? { start: s } : { start: s, end: e };
+}
+function atSize(range, size) {
+  let start2 = 0;
+  let end = size;
+  for (const [from, to] of [
+    [range.start, range.end],
+    ...range.cuts ?? []
+  ]) {
+    const at = (n) => n < 0 ? Math.max(start2, end + n) : Math.min(end, start2 + n);
+    const next = at(from);
+    end = Math.max(next, at(to ?? Infinity));
+    start2 = next;
+  }
+  return { start: start2, end };
+}
+function isEmptyRange(range) {
+  return range.end !== void 0 && range.end <= range.start;
+}
+var isTail = ({ start: start2, end, cuts }) => start2 === 0 && end === void 0 && cuts?.length === 1 && cuts[0][0] < 0 && cuts[0][1] === void 0;
+function rangeHeaders(range, name = "Range") {
+  if (!range) return {};
+  if (range.cuts) return { [name]: `bytes=${range.cuts[0][0]}` };
+  const last = range.end === void 0 ? "" : range.end - 1;
+  return { [name]: `bytes=${range.start}-${last}` };
+}
+function rangeSize(range, total) {
+  if (!range) return total;
+  const { start: start2, end } = atSize(range, total);
+  return end - start2;
+}
+function clip(body, { start: start2, end = Infinity }, fail) {
+  const reader = body.getReader();
+  let at = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      while (at < end) {
+        const { done, value } = await reader.read().catch(fail);
+        if (done) break;
+        const piece = value.subarray(Math.max(start2 - at, 0), end - at);
+        at += value.length;
+        if (!piece.length) continue;
+        controller.enqueue(piece);
+        if (at < end) return;
+      }
+      controller.close();
+      await reader.cancel();
+    },
+    cancel: (reason) => reader.cancel(reason)
+  });
+}
+
+// src/lib/chunkedWritable.ts
+var PART_SIZE = 8 * 1024 * 1024;
+var MAX_BLOCK = 64 * 1024;
+var Chunker = class {
+  #put;
+  #chunks;
+  #pending = [];
+  /** The last one pending, which is a view of its `#used` bytes. */
+  #block = new Uint8Array(0);
+  #used = 0;
+  #size = 0;
+  #ctx = null;
+  #opened = false;
+  #parts = [];
+  #n = 0;
+  #partSize = null;
+  constructor({ put, chunks = null }) {
+    this.#put = put;
+    this.#chunks = chunks;
+  }
+  async #resolvePartSize() {
+    if (this.#partSize === null) {
+      const size = this.#chunks?.partSize ?? Infinity;
+      this.#partSize = typeof size === "function" ? await size() : size;
+    }
+    return this.#partSize;
+  }
+  /** Empties what is pending, copying it only when it has to be joined. */
+  #take() {
+    const chunks = this.#pending;
+    this.#pending = [];
+    this.#size = 0;
+    this.#block = new Uint8Array(0);
+    this.#used = 0;
+    return chunks.length === 1 ? chunks[0] : concat(chunks);
+  }
+  /** Copies a chunk, since the caller can reuse its buffer after a write.
+   * Into shared blocks, or millions of tiny chunks would use gigabytes. */
+  #keep(chunk) {
+    for (let from = 0; from < chunk.length; ) {
+      if (this.#used === this.#block.length) {
+        const size = Math.min(MAX_BLOCK, this.#size);
+        this.#block = new Uint8Array(Math.max(chunk.length - from, size));
+        this.#used = 0;
+        this.#pending.push(this.#block);
+      }
+      const piece = chunk.subarray(
+        from,
+        from + this.#block.length - this.#used
+      );
+      this.#block.set(piece, this.#used);
+      this.#used += piece.length;
+      this.#size += piece.length;
+      from += piece.length;
+      this.#pending[this.#pending.length - 1] = this.#block.subarray(
+        0,
+        this.#used
+      );
+    }
+  }
+  async write(chunk) {
+    const partSize = await this.#resolvePartSize();
+    if (this.#size + chunk.length <= partSize) return this.#keep(chunk);
+    const upload = this.#chunks;
+    this.#pending.push(chunk);
+    try {
+      if (!this.#opened) {
+        this.#ctx = await upload.start();
+        this.#opened = true;
+      }
+      const all = this.#take();
+      let sent = 0;
+      for (; all.length - sent > partSize; sent += partSize) {
+        const data = all.subarray(sent, sent + partSize);
+        this.#parts.push(await upload.part(this.#ctx, ++this.#n, data, false));
+      }
+      this.#keep(all.subarray(sent));
+    } catch (err) {
+      await this.#cleanup();
+      throw err;
+    }
+  }
+  async close() {
+    const data = this.#take();
+    if (!this.#opened) return this.#put(data);
+    const upload = this.#chunks;
+    try {
+      this.#parts.push(await upload.part(this.#ctx, ++this.#n, data, true));
+      await upload.finish?.(this.#ctx, this.#parts);
+    } catch (err) {
+      await this.#cleanup();
+      throw err;
+    }
+  }
+  async abort() {
+    this.#take();
+    await this.#cleanup();
+  }
+  async #cleanup() {
+    if (!this.#opened) return;
+    this.#opened = false;
+    const ctx = this.#ctx;
+    this.#ctx = null;
+    try {
+      await this.#chunks.abort?.(ctx);
+    } catch {
+    }
+  }
+};
+function chunkedWritable(target, signal) {
+  const chunker = new Chunker(target);
+  return guardedWritable(
+    {
+      write: (chunk) => chunker.write(chunk),
+      close: () => chunker.close(),
+      discard: () => chunker.abort()
+    },
+    signal
+  );
+}
+async function writeChunked(target, data) {
+  const chunker = new Chunker(target);
+  await chunker.write(data);
+  await chunker.close();
+}
+
+// src/lib/content.ts
+var invalid3 = (message, cause) => {
+  throw new BucketError(message, { code: "INVALID_CONTENT", cause });
+};
+var isFile = (content) => typeof content?.info === "function";
+var isWebStream = (content) => typeof content?.pipeTo === "function";
+var isNodeReadable = (content) => {
+  const { pipe, [Symbol.asyncIterator]: iterate } = Object(content);
+  return typeof pipe === "function" && typeof iterate === "function";
+};
+var isUsed = (content) => {
+  const { _readableState: state } = content;
+  return content.readableEnded || content.destroyed || !!state?.endEmitted;
+};
+function fromNode(content) {
+  if (isUsed(content))
+    invalid3(
+      "The stream to write was already read or destroyed",
+      content.errored ?? void 0
+    );
+  const { Readable } = stream;
+  const source = content instanceof Readable ? content : Readable.from(content);
+  return Readable.toWeb(source);
+}
+async function toBody(content) {
+  const bytes = asBytes(content);
+  if (bytes) return bytes;
+  if (content instanceof Blob)
+    return new Uint8Array(await content.arrayBuffer());
+  if (content instanceof Response) {
+    if (content.bodyUsed || content.body?.locked)
+      invalid3("The Response to write was already read");
+    return content.body ?? new Uint8Array(0);
+  }
+  if (isFile(content)) return content.stream();
+  if (isWebStream(content)) {
+    if (content.locked) invalid3("The stream to write is already being read");
+    return content;
+  }
+  if (stream && isNodeReadable(content)) return fromNode(content);
+  return invalid3(
+    "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket"
+  );
+}
+
+// src/lib/parse.ts
+var times = /^(-?(?:\d+\.?\d*|\d*\.?\d+)(?:e[-+]?\d+)?)\s*([\p{L}]*)$/iu;
+var units = /* @__PURE__ */ Object.create(null);
+units.millisecond = units.msec = units.ms = 1e-3;
+units.second = units.sec = units.s = units[""] = 1;
+units.minute = units.min = units.m = units.s * 60;
+units.hour = units.hr = units.h = units.m * 60;
+units.day = units.d = units.h * 24;
+units.week = units.wk = units.w = units.d * 7;
+units.year = units.yr = units.y = units.d * 365.25;
+units.month = units.b = units.y / 12;
+function parse(str) {
+  if (str === null || str === void 0) return null;
+  if (typeof str === "number") return str;
+  if (typeof str !== "string") {
+    throw new Error(`Not a string: ${str} (${typeof str})`);
+  }
+  const cleaned = str.trim().toLowerCase().replace(/[,_]/g, "");
+  const [, value, unit] = times.exec(cleaned) || [];
+  if (value === void 0 || unit === void 0) return null;
+  const seconds = units[unit] ?? units[unit.replace(/s$/, "")];
+  if (seconds === void 0) return null;
+  return Math.round(seconds * parseFloat(value) * 1e3) / 1e3;
+}
+
+// src/lib/expires.ts
+var expiresIn = (opts = {}) => {
+  const isOptions = typeof opts === "object" && opts !== null;
+  if (!isOptions || !("expires" in opts) && Object.keys(opts).length)
+    throw new BucketError(
+      `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
+      { code: "INVALID_CONFIG" }
+    );
+  const { expires = 3600 } = opts;
+  const seconds = parse(expires);
+  if (seconds !== null && seconds > 0 && seconds < Infinity)
+    return Math.ceil(seconds);
+  const got = typeof expires === "string" ? `"${expires}"` : expires;
+  throw new BucketError(`Invalid expires: ${got}`, {
+    code: "INVALID_CONFIG"
+  });
+};
+
+// src/lib/xml.ts
+var ESCAPES = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&apos;"
+};
+var ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'"
+};
+var escapeXml = (text) => text.replace(/[&<>"']/g, (c) => ESCAPES[c]);
+function extractTags(xmlStr, tag) {
+  const results = [];
+  const regex = new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, "g");
+  let match;
+  while ((match = regex.exec(xmlStr)) !== null) results.push(match[1]);
+  return results;
+}
+function getTag(xmlStr, tag) {
+  return extractTags(xmlStr, tag)[0] ?? "";
+}
+var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all, entity) => {
+  if (entity[0] === "#") {
+    const code = entity[1] === "x" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+    return String.fromCodePoint(code);
+  }
+  return ENTITIES[entity] ?? all;
+});
+
+// src/lib/http.ts
+var RETRIABLE = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
+var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
+var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
+var MAX_WAIT = 1e4;
+function askedWait(res) {
+  const after = res.headers.get("retry-after") ?? "";
+  const ms = /^\d+$/.test(after) ? Number(after) * 1e3 : Date.parse(after) - Date.now();
+  return Math.min(Math.max(ms || 0, 0), MAX_WAIT);
+}
+var askedWaits = /* @__PURE__ */ new WeakMap();
+var backoff = (attempt, signal, asked = 0) => new Promise((resolve) => {
+  const done = () => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", done);
+    resolve();
+  };
+  const ms = asked + 2 ** attempt * 100 * (0.5 + Math.random());
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener("abort", done);
+  if (signal?.aborted) done();
+});
+async function retry(fn, {
+  tries = 5,
+  signal,
+  when = isTransient
+} = {}) {
+  for (let attempt = 1; ; attempt++) {
+    let asked;
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= tries || !when(err)) throw err;
+      asked = askedWaits.get(err);
+    }
+    await backoff(attempt, signal, asked);
+    throwIfAborted(signal);
+  }
+}
+function connectionError(err, provider, what, signal) {
+  if (err instanceof BucketError) throw err;
+  throwIfAborted(signal);
+  const reason = err instanceof Error ? err.message : String(err);
+  throw new BucketError(`${provider} ${what} error: ${reason}`, {
+    provider,
+    code: "NETWORK",
+    cause: err
+  });
+}
+async function request(provider, what, url, init = {}) {
+  const signal = init.signal ?? void 0;
+  const fail = (err) => connectionError(err, provider, what, signal);
+  throwIfAborted(signal);
+  const res = await fetch(url, { redirect: "manual", ...init }).catch(fail);
+  for (const method of ["text", "json", "arrayBuffer", "blob"]) {
+    const read = res[method].bind(res);
+    Object.defineProperty(res, method, {
+      value: () => read().catch((err) => {
+        if (err instanceof SyntaxError) throw err;
+        return fail(err);
+      })
+    });
+  }
+  return res;
+}
+function redirection(res) {
+  const location = res.headers.get("location");
+  if (!location || res.status < 300 || res.status > 399) return "";
+  const { origin: origin2, pathname } = new URL(location, res.url || "http://unknown");
+  return `, a redirect to ${origin2}${pathname}. Redirects are not followed, so change the "url" option to match`;
+}
+var parseJson = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+async function reasonOf(res) {
+  const body = await res.text().catch((err) => {
+    if (err instanceof BucketError && err.code === "ABORTED") throw err;
+    return "";
+  });
+  const json = parseJson(body);
+  const { code, message } = json ? {
+    code: json.error?.errors?.[0]?.reason ?? json.code,
+    message: json.error?.message ?? json.message
+  } : {
+    // A HEAD has no body, and only Azure repeats the code in a header.
+    code: getTag(body, "Code") || res.headers.get("x-ms-error-code"),
+    message: unescapeXml(getTag(body, "Message"))
+  };
+  const text = String(message || "").split("\n")[0];
+  const reason = [code, text].filter(Boolean).join(", ");
+  return reason && `: ${reason}`;
+}
+async function checkStatus(res, provider, what, ok = [], path2) {
+  if (res.ok || ok.includes(res.status)) return res;
+  const file = path2 ? ` for "${path2}"` : "";
+  const reason = redirection(res) || await reasonOf(res);
+  const error = new BucketError(
+    `${provider} ${what} error: ${res.status}${file}${reason}`,
+    { provider, status: res.status }
+  );
+  askedWaits.set(error, askedWait(res));
+  throw error;
+}
+var Http = class _Http {
+  #opts;
+  #path;
+  constructor(opts, path2) {
+    this.#opts = opts;
+    this.#path = path2;
+  }
+  /** The same one, with the file that its errors name. */
+  for(path2) {
+    return new _Http(this.#opts, path2);
+  }
+  get(url, options) {
+    return this.send("GET", url, options);
+  }
+  head(url, options) {
+    return this.send("HEAD", url, options);
+  }
+  put(url, options) {
+    return this.send("PUT", url, options);
+  }
+  post(url, options) {
+    return this.send("POST", url, options);
+  }
+  delete(url, options) {
+    return this.send("DELETE", url, options);
+  }
+  /** Sends one authorized request, retrying transient failures. The verb
+   * methods above are the usual entry; this is for a method held in a variable. */
+  async send(method, url, options = {}) {
+    const { provider, authorize: authorize2, refresh } = this.#opts;
+    const { what = method, signal, auth = true, retryOn } = options;
+    const verb = method.toUpperCase();
+    const { tries = IDEMPOTENT.has(verb) ? 3 : 1 } = options;
+    let refreshed = false;
+    let loginError;
+    const login2 = (work) => abortable(work(), signal).catch((err) => {
+      loginError = err;
+      throw err;
+    });
+    const attempt = async () => {
+      const plain = {
+        method: verb,
+        url,
+        headers: { ...options.headers },
+        body: options.body
+      };
+      const req = auth ? await login2(async () => authorize2(plain)) : plain;
+      const headers = verb === "HEAD" ? { ...req.headers, "Accept-Encoding": "identity" } : req.headers;
+      const res = await request(provider, what, req.url, {
+        method: req.method,
+        headers,
+        body: req.body,
+        signal
+      });
+      if (res.status === 401 && refresh && auth && !refreshed) {
+        refreshed = true;
+        await login2(() => refresh(req));
+        return attempt();
+      }
+      if (options.raw && !RETRIABLE.has(res.status)) return res;
+      return checkStatus(res, provider, what, options.ok, this.#path);
+    };
+    const when = (err) => {
+      if (err === loginError) return false;
+      if (!retryOn) return isTransient(err);
+      return err instanceof BucketError && retryOn.includes(err.status ?? 0);
+    };
+    return retry(attempt, { tries, signal, when });
+  }
+};
+
+// src/lib/meta.ts
+function writeMeta(path2, options = {}, content) {
+  for (const [key, value] of Object.entries(options.metadata ?? {}))
+    if (typeof value !== "string")
+      throw new BucketError(
+        `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
+        { code: "INVALID_CONTENT" }
+      );
+  return {
+    type: resolveContentType(path2, content, options) ?? null,
+    cacheControl: options.cacheControl,
+    disposition: options.disposition,
+    metadata: Object.fromEntries(
+      Object.entries(options.metadata ?? {}).map(([k, v]) => [
+        k.toLowerCase(),
+        v
+      ])
+    )
+  };
+}
+var HEADER_SAFE = /^[\x20-\x7e]*$/;
+var HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
+function assertHeaderSafe(field, value, provider) {
+  if (HEADER_SAFE.test(value)) return;
+  throw new BucketError(
+    `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,
+    { code: "INVALID_CONTENT" }
+  );
+}
+function metaHeaders(meta, names) {
+  const { provider } = names;
+  if (meta.type) assertHeaderSafe("type", meta.type, provider);
+  if (meta.cacheControl)
+    assertHeaderSafe("cacheControl", meta.cacheControl, provider);
+  if (meta.disposition)
+    assertHeaderSafe("disposition", meta.disposition, provider);
+  for (const [k, v] of Object.entries(meta.metadata)) {
+    if (!HEADER_NAME.test(k))
+      throw new BucketError(
+        `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
+        { code: "INVALID_CONTENT" }
+      );
+    assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
+  }
+  const out = {};
+  if (names.type && meta.type) out[names.type] = meta.type;
+  if (names.cacheControl && meta.cacheControl)
+    out[names.cacheControl] = meta.cacheControl;
+  if (names.disposition && meta.disposition)
+    out[names.disposition] = meta.disposition;
+  if (names.metaPrefix !== void 0)
+    for (const [k, v] of Object.entries(meta.metadata))
+      out[names.metaPrefix + k] = v;
+  return out;
+}
+function metaExtras(cacheControl, disposition) {
+  return {
+    ...cacheControl ? { cacheControl } : {},
+    ...disposition ? { disposition } : {}
+  };
+}
+function infoFromHeaders(headers, metaPrefix, version) {
+  const metadata = {};
+  for (const [key, value] of headers)
+    if (key.startsWith(metaPrefix))
+      metadata[key.slice(metaPrefix.length)] = value;
+  return {
+    size: parseInt(headers.get("content-length") ?? "0", 10),
+    type: headers.get("content-type"),
+    modified: new Date(headers.get("last-modified") ?? Date.now()),
+    version: headers.get(version),
+    metadata,
+    ...metaExtras(
+      headers.get("cache-control"),
+      headers.get("content-disposition")
+    )
+  };
+}
+
+// src/lib/urls.ts
+var rfc3986 = (s) => encodeURIComponent(s).replace(
+  /[!'()*]/g,
+  (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()
+);
+function segments(key) {
+  const parts = key.split("/");
+  if (parts.includes(".") || parts.includes(".."))
+    throw new BucketError(
+      `"${key}" cannot be in a URL, which would apply its "." or ".."`,
+      { code: "INVALID_PATH" }
+    );
+  return parts;
+}
+var encodeKey = (key) => segments(key).map(rfc3986).join("/");
+function encodeSegment(key) {
+  if (!key.includes("/")) segments(key);
+  return encodeURIComponent(key);
+}
+function encodePublicPath(path2) {
+  return segments(path2).map(encodeURIComponent).join("/");
+}
+function publicUrlFrom(base, path2) {
+  return `${base.replace(/\/+$/, "")}/${encodePublicPath(path2)}`;
+}
+
+// src/lib/BaseFile.ts
+var UNKNOWN_TYPE = /^(application|binary)\/octet-stream$/i;
+var BaseFile = class _BaseFile {
+  name;
+  path;
+  constructor(path2, ctx) {
+    this.path = path2;
+    this.name = this.path.split("/").pop() || this.path;
+    hide(this, "ctx", ctx);
+    hide(this, "range", null);
+  }
+  // ── What a provider can improve ─────────────────────────────────────────
+  /** How it uploads a large file in parts, or null to always use put(). */
+  chunks(_options) {
+    return null;
+  }
+  /** Copies this file to an already-resolved key in the same bucket. */
+  async copy(key, opts) {
+    await this.at(key).write(this, opts);
+  }
+  /** Moves this file onto another one of the same provider in a single step,
+   * or returns false to copy it and then remove it. It can be the same file. */
+  async move(_dest) {
+    return false;
+  }
+  /** The key for a path given to copyTo() or moveTo(). */
+  destination(dest) {
+    return destKey(this.ctx.prefix, dest, this.name);
+  }
+  /** The provider's own public address, or null when it has none. */
+  async canonicalUrl() {
+    return null;
+  }
+  // ── Derived ───────────────────────────────────────────────────────────────
+  get provider() {
+    return this.ctx.provider;
+  }
+  /** A fresh handle for another key in the same bucket scope. */
+  at(path2) {
+    const Self = this.constructor;
+    return new Self(path2, this.ctx);
+  }
+  /** Whether it stores a type, cache headers and metadata with each file. */
+  get storesMeta() {
+    return true;
+  }
+  /** Whether it can read the last bytes of a file without knowing its size. */
+  get readsTail() {
+    return false;
+  }
+  /** Throws a BucketError unless the response is ok or in `also`. */
+  check(res, what, ...also) {
+    return checkStatus(res, this.provider, what, also, this.path);
+  }
+  /** The write options, resolved into the shape every provider maps from. */
+  meta(options, content) {
+    return writeMeta(this.path, options, content);
+  }
+  slice(start2, end) {
+    const f = this.at(this.path);
+    f.range = composeRange(this.range, start2, end);
+    return f;
+  }
+  /** A slice can only be read: anything else would reach its whole file. */
+  assertWhole(method) {
+    if (this.range)
+      throw new BucketError(`${method}() needs a whole file, not a slice`, {
+        code: "INVALID_CONTENT"
+      });
+  }
+  /** This file, with a slice that counts from the end now from the start. */
+  async fromStart(opts) {
+    if (!this.range?.cuts) return this;
+    const info = await this.stat(opts);
+    const file = this.at(this.path);
+    if (info) file.range = atSize(this.range, info.size);
+    return file;
+  }
+  async get(opts) {
+    throwIfAborted(opts?.signal);
+    if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
+      return (await this.fromStart(opts)).get(opts);
+    if (this.range && isEmptyRange(this.range))
+      return new Response(new Uint8Array(0));
+    try {
+      const res = await this.fetch(opts);
+      if (!this.range || res.status === 206) return res;
+      if (this.range.cuts) {
+        await res.body?.cancel();
+        return (await this.fromStart(opts)).get(opts);
+      }
+      const fail = (err) => connectionError(err, this.provider, "GET", opts?.signal);
+      const type = res.headers.get("content-type");
+      return new Response(res.body && clip(res.body, this.range, fail), {
+        headers: type ? { "content-type": type } : {}
+      });
+    } catch (err) {
+      if (this.range && err instanceof BucketError && err.status === 416)
+        return new Response(new Uint8Array(0));
+      throw err;
+    }
+  }
+  async info(opts) {
+    throwIfAborted(opts?.signal);
+    const info = await this.stat(opts);
+    if (!info) return null;
+    const type = info.type && !UNKNOWN_TYPE.test(info.type) ? info.type : null;
+    return { ...info, type, size: rangeSize(this.range, info.size) };
+  }
+  async exists(opts) {
+    return await this.info(opts) !== null;
+  }
+  async text(opts) {
+    return (await this.get(opts)).text();
+  }
+  async json(opts) {
+    return JSON.parse(await this.text(opts));
+  }
+  async arrayBuffer(opts) {
+    return (await this.get(opts)).arrayBuffer();
+  }
+  async blob(opts) {
+    return (await this.get(opts)).blob();
+  }
+  async bytes(opts) {
+    return new Uint8Array(await this.arrayBuffer(opts));
+  }
+  async write(content, options = {}) {
+    this.assertWhole("write");
+    assertType(options.type);
+    await withAbort(options.signal, async () => {
+      const kept = await this.inherit(content, options);
+      const body = await toBody(content);
+      if (body instanceof Uint8Array)
+        await writeChunked(this.#uploader(kept), body);
+      else await body.pipeTo(this.sink(kept), { signal: options.signal });
+    });
+    return this;
+  }
+  #uploader(options) {
+    return {
+      put: (data) => this.put(data, options),
+      chunks: this.chunks(options)
+    };
+  }
+  /** The options, with what the content says of itself where they say nothing. */
+  async inherit(file, options) {
+    if (file instanceof Blob || file instanceof Response)
+      return { ...options, type: this.meta(options, file).type ?? void 0 };
+    if (!isFile(file)) return options;
+    if (!this.storesMeta) return options;
+    if (file instanceof _BaseFile && !file.storesMeta) return options;
+    const opts = { signal: options.signal };
+    const info = await (file instanceof _BaseFile ? file.stat(opts) : file.info(opts));
+    if (!info) return options;
+    return {
+      ...options,
+      type: options.type ?? info.type ?? void 0,
+      cacheControl: options.cacheControl ?? info.cacheControl,
+      disposition: options.disposition ?? info.disposition,
+      metadata: options.metadata ?? info.metadata
+    };
+  }
+  /** Whether a server-side copy can write `dest`: another file of the same
+   * bucket() call, through any folder, so with the same credentials. */
+  #reaches(dest) {
+    if (!(dest instanceof _BaseFile) || dest.range) return false;
+    const [own, other] = [this.ctx, dest.ctx];
+    return this.path !== dest.path && this.constructor === dest.constructor && Object.keys(own).every((k) => k === "prefix" || own[k] === other[k]);
+  }
+  async copyTo(dest, opts) {
+    throwIfAborted(opts?.signal);
+    if (typeof dest !== "string") {
+      if (typeof dest?.write !== "function")
+        throw new BucketError(
+          'The destination must be a path, like "folder/", or a file',
+          { code: "INVALID_PATH" }
+        );
+      if (this.range || !this.#reaches(dest)) return dest.write(this, opts);
+      await this.copy(dest.path, opts);
+      return dest;
+    }
+    const key = this.destination(dest);
+    if (this.range) return this.at(key).write(this, opts);
+    await this.copy(key, opts);
+    return this.at(key);
+  }
+  async remove(opts) {
+    this.assertWhole("remove");
+    throwIfAborted(opts?.signal);
+    await this.delete(opts);
+    return this;
+  }
+  async moveTo(dest, opts) {
+    this.assertWhole("moveTo");
+    if (dest instanceof _BaseFile) dest.assertWhole("moveTo");
+    throwIfAborted(opts?.signal);
+    if (typeof dest === "string") dest = this.at(this.destination(dest));
+    if (dest instanceof _BaseFile && dest.constructor === this.constructor) {
+      if (await this.move(dest)) return dest;
+      if (await this.same(dest)) return dest;
+    }
+    const moved = await this.copyTo(dest, opts);
+    await this.remove(opts);
+    return moved;
+  }
+  async rename(name, opts) {
+    this.assertWhole("rename");
+    if (typeof name !== "string" || ["", ".", ".."].includes(name))
+      throw new BucketError(`rename() needs a file name, got "${name}"`, {
+        code: "INVALID_PATH"
+      });
+    if (name.includes("/"))
+      throw new BucketError(
+        "rename() cannot change directory, use moveTo() instead",
+        { code: "INVALID_PATH" }
+      );
+    const dir = this.path.split("/").slice(0, -1).join("/");
+    return this.moveTo(dir ? `/${dir}/${name}` : `/${name}`, opts);
+  }
+  // Bun-style alias, so muscle memory from Bun's S3File carries over
+  unlink(opts) {
+    return this.remove(opts);
+  }
+  stream(opts) {
+    const signal = opts?.signal;
+    return promiseToReadable(
+      async (cancelled) => {
+        const any = signal ? AbortSignal.any([signal, cancelled]) : cancelled;
+        return (await this.get({ ...opts, signal: any })).body;
+      },
+      (err) => connectionError(err, this.provider, "GET", signal),
+      signal
+    );
+  }
+  // The node* methods are the one place a missing Node runtime is an error.
+  #node() {
+    if (!stream)
+      throw new BucketError("Node streams are not available in this runtime", {
+        code: "INVALID_CONTENT"
+      });
+    return stream;
+  }
+  nodeReadable(opts) {
+    return this.#node().Readable.fromWeb(
+      this.stream(
+        opts
+      )
+    );
+  }
+  writable(options = {}) {
+    this.assertWhole("writable");
+    assertType(options.type);
+    return this.sink(options);
+  }
+  /** Like writable(), but the type can also come from a file or a Response,
+   * where it is not checked. */
+  sink(options) {
+    return chunkedWritable(this.#uploader(options), options.signal);
+  }
+  nodeWritable(options) {
+    const { Writable } = this.#node();
+    const signal = options?.signal;
+    const canceller = new AbortController();
+    const cancel = () => canceller.abort(signal?.reason);
+    if (signal?.aborted) cancel();
+    signal?.addEventListener("abort", cancel, { once: true });
+    const { signal: own } = canceller;
+    const writer = this.writable({ ...options, signal: own }).getWriter();
+    const writable = new Writable({
+      // Node would corrupt an emoji that is split between two strings.
+      decodeStrings: false,
+      write: (chunk, encoding, done) => {
+        const text = typeof chunk === "string" && !/^utf-?8$/i.test(encoding);
+        const data = text ? Buffer.from(chunk, encoding) : chunk;
+        void writer.write(data).then(() => done(), done);
+      },
+      final: (done) => void writer.close().then(() => done(), done),
+      destroy: (err, done) => {
+        signal?.removeEventListener("abort", cancel);
+        if (writable.writableFinished) return done(err);
+        canceller.abort();
+        const settled = () => done(err);
+        void writer.abort(err).then(settled, settled);
+      }
+    });
+    writer.closed.catch((err) => writable.destroy(err));
+    return writable;
+  }
+  async signedUrl(opts) {
+    this.assertWhole("signedUrl");
+    return this.sign("GET", expiresIn(opts));
+  }
+  async uploadUrl(opts) {
+    this.assertWhole("uploadUrl");
+    return this.sign("PUT", expiresIn(opts));
+  }
+  async publicUrl() {
+    this.assertWhole("publicUrl");
+    return this.ctx.publicUrl ? publicUrlFrom(this.ctx.publicUrl, this.path) : this.canonicalUrl();
+  }
+};
+
 // src/fs/File.ts
 var CODES = {
   ENOENT: "NOT_FOUND",
@@ -1510,7 +1529,7 @@ function fsError(err, writing = false) {
 }
 var writeError = (err) => fsError(err, true);
 var TMP_FILE = /^\.bucket-[0-9A-Za-z]{21}\.tmp$/;
-var FSFile = class _FSFile extends BaseFile {
+var FSFile = class extends BaseFile {
   get storesMeta() {
     return false;
   }
@@ -1609,72 +1628,66 @@ var FSFile = class _FSFile extends BaseFile {
     const stat = await fsp.stat(this.#abs).catch(() => null);
     return stat?.isFile() ? stat.mode & 511 : void 0;
   }
-  // The filesystem has no metadata store, so every write option but the
-  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
-  async put(data, options) {
-    const tmp = this.#tmp();
+  /** A temporary file for the new content of this one. */
+  async #draft() {
+    const path2 = this.#tmp();
+    await this.#mkdir();
+    const mode = await this.#mode();
+    return {
+      path: path2,
+      mode: mode ?? 438,
+      commit: async () => {
+        if (mode !== void 0) await fsp.chmod(path2, mode);
+        await this.#replaceWith(path2);
+      },
+      discard: () => fsp.unlink(path2).catch(() => {
+      })
+    };
+  }
+  /** Replaces this file with what `fill` writes in the path that it gets. */
+  async #replace(fill) {
+    const draft = await this.#draft();
     try {
-      await this.#mkdir();
-      const mode = await this.#mode();
-      await fsp.writeFile(tmp, data, {
-        signal: options.signal,
-        mode: mode ?? 438
-      });
-      if (mode !== void 0) await fsp.chmod(tmp, mode);
-      await this.#replaceWith(tmp);
+      await fill(draft.path, draft.mode);
+      await draft.commit();
     } catch (err) {
-      await fsp.unlink(tmp).catch(() => {
-      });
+      await draft.discard();
       return writeError(err);
     }
   }
-  // The OS-path guard runs on the raw destination, before the base resolves it.
-  copyTo(dest, opts) {
-    if (typeof dest === "string") assertNotOsPath(this.ctx.root, dest);
-    return super.copyTo(dest, opts);
+  // The filesystem has no metadata store, so only the bytes are kept.
+  put(data, { signal }) {
+    return this.#replace(
+      (path2, mode) => fsp.writeFile(path2, data, { signal, mode })
+    );
   }
-  async copy(key) {
-    const dst = this.at(key);
-    const tmp = dst.#tmp();
-    await dst.#mkdir();
-    try {
-      await fsp.copyFile(this.#abs, tmp).catch(async (err) => {
+  copy(key) {
+    return this.at(key).#replace(
+      (path2) => fsp.copyFile(this.#abs, path2).catch(async (err) => {
         await this.#assertFile(err);
         return fsError(err);
-      });
-      const mode = await dst.#mode();
-      if (mode !== void 0) await fsp.chmod(tmp, mode);
-      await dst.#replaceWith(tmp);
-    } catch (err) {
-      await fsp.unlink(tmp).catch(() => {
-      });
-      return writeError(err);
-    }
+      })
+    );
+  }
+  destination(dest) {
+    assertNotOsPath(this.ctx.root, dest);
+    return super.destination(dest);
   }
   same(other) {
     return this.#abs === other.#abs;
   }
-  // A single atomic rename rather than copy + unlink. It also keeps the file
-  // when both paths lead to it (letter case, a symlinked folder).
-  async moveTo(dest, opts) {
-    this.assertWhole("moveTo");
-    throwIfAborted(opts?.signal);
-    if (typeof dest === "string") {
-      assertNotOsPath(this.ctx.root, dest);
-      dest = this.at(destKey(this.ctx.prefix, dest, this.name));
-    } else if (!(dest instanceof _FSFile)) return super.moveTo(dest, opts);
-    const dst = dest;
-    dst.assertWhole("moveTo");
+  // Atomic, and it keeps the file when both paths lead to it (letter case, a
+  // symlinked folder).
+  async move(dest) {
     await this.#assertFile();
-    await dst.#mkdir();
+    await dest.#mkdir();
     try {
-      await dst.#replaceWith(this.#abs);
+      await dest.#replaceWith(this.#abs);
+      return true;
     } catch (err) {
-      if (err.code === "EXDEV")
-        return super.moveTo(dst, opts);
+      if (err.code === "EXDEV") return false;
       return writeError(err);
     }
-    return dst;
   }
   async delete() {
     try {
@@ -1723,24 +1736,16 @@ var FSFile = class _FSFile extends BaseFile {
       throw err;
     }
   }
-  writable(options) {
-    this.assertWhole("writable");
-    let mode;
-    const commit = async () => {
-      if (mode !== void 0) await fsp.chmod(tmpPath, mode);
-      await this.#replaceWith(tmpPath);
-    };
-    const tmpPath = this.#tmp();
+  sink(options) {
+    let draft;
     let writer = null;
     let failed = null;
     return guardedWritable(
       {
         start: async () => {
-          await this.#mkdir();
-          mode = await this.#mode();
-          const stream2 = fs.createWriteStream(tmpPath, {
-            mode: mode ?? 438
-          });
+          draft = await this.#draft();
+          const { path: path2, mode } = draft;
+          const stream2 = fs.createWriteStream(path2, { mode });
           await new Promise((resolve, reject) => {
             stream2.once("open", () => {
               stream2.off("error", reject);
@@ -1774,15 +1779,14 @@ var FSFile = class _FSFile extends BaseFile {
             });
             if (failed) throw failed;
             throwIfAborted(options?.signal);
-            await commit();
+            await draft.commit();
           } catch (err) {
             writeError(failed ?? err);
           }
         },
         discard: async () => {
           writer?.destroy();
-          await fsp.unlink(tmpPath).catch(() => {
-          });
+          await draft?.discard();
         }
       },
       options?.signal
@@ -1791,6 +1795,13 @@ var FSFile = class _FSFile extends BaseFile {
 };
 
 // src/fs/index.ts
+function userName() {
+  try {
+    return os.userInfo().username;
+  } catch {
+    return String(process.getuid?.() ?? "");
+  }
+}
 var FileSystemBucket = class extends BaseBucket {
   type = "FS";
   // OS directory of the current scope (the root plus the folder prefix).
@@ -1810,11 +1821,12 @@ var FileSystemBucket = class extends BaseBucket {
   }
   async info(opts) {
     throwIfAborted(opts?.signal);
+    const { root } = this.ctx;
     return {
       type: this.type,
-      name: path.basename(this.path) || this.path,
-      url: this.path,
-      id: os.userInfo().username
+      name: path.basename(root) || root,
+      url: root,
+      id: userName()
     };
   }
   // Null when the folder does not exist, or is a file.
@@ -1848,7 +1860,7 @@ var FileSystemBucket = class extends BaseBucket {
 function FileSystem(path2, config = {}) {
   if (!fs || !path || !os)
     throw new BucketError(
-      "FileSystem needs Node, which this runtime does not provide",
+      "FileSystem needs Node.js 20.16 or later, Bun or Deno",
       { code: "INVALID_CONFIG" }
     );
   if (typeof path2 !== "string" || !path2)
@@ -1924,16 +1936,22 @@ async function hmacSha256(key, data) {
   return new Uint8Array(await crypto.subtle.sign("HMAC", k, src(data)));
 }
 async function importRsaPkcs8(pem) {
-  const der = base64ToBytes(
-    pem.replace(/-----BEGIN [^-]+-----/, "").replace(/-----END [^-]+-----/, "").replace(/\s+/g, "")
-  );
-  return crypto.subtle.importKey(
-    "pkcs8",
-    src(der),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  try {
+    const der = base64ToBytes(
+      pem.replace(/-----BEGIN [^-]+-----/, "").replace(/-----END [^-]+-----/, "").replace(/\s+/g, "")
+    );
+    return await crypto.subtle.importKey(
+      "pkcs8",
+      src(der),
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+  } catch {
+    return invalidConfig(
+      'The GCS private key is not valid. It has to be the whole "private_key" of the JSON file, without the quotes around it'
+    );
+  }
 }
 async function rsaSha256(key, data) {
   return new Uint8Array(
@@ -2028,15 +2046,14 @@ async function signature(secret, timestamp, region, canonical) {
 var checksum = async (data) => ({
   "x-amz-checksum-sha256": await sha256base64(data)
 });
-function request2(o, method, query, body, headers = {}) {
+function request2(o, method, query, options = {}) {
   const url = new URL(o.url);
   for (const [key, value] of Object.entries(query))
     url.searchParams.set(key, value);
   return o.http.send(method, url.toString(), {
-    body,
-    headers,
     signal: o.signal,
-    what: "multipart"
+    what: "multipart",
+    ...options
   });
 }
 var TEMPORARY = {
@@ -2053,10 +2070,11 @@ function assertDone(xml, provider, what) {
   );
 }
 async function start(o) {
-  const res = await request2(o, "POST", { uploads: "" }, void 0, {
+  const headers = {
     ...o.headers,
     ...o.checksums && { "x-amz-checksum-algorithm": "SHA256" }
-  });
+  };
+  const res = await request2(o, "POST", { uploads: "" }, { headers });
   const uploadId = getTag(await res.text(), "UploadId");
   if (!uploadId)
     throw new BucketError(`${o.provider} multipart start: no UploadId`, {
@@ -2071,17 +2089,20 @@ async function finish(o, uploadId, parts, size) {
     return Number(res.headers.get("content-length")) === size;
   };
   let retrying = false;
-  await retry(async () => {
-    try {
-      const res = await request2(o, "POST", { uploadId }, body);
-      assertDone(await res.text(), o.provider, "multipart complete");
-    } catch (err) {
-      const gone = err instanceof BucketError && err.status === 404;
-      if (retrying && gone && await isStored().catch(() => false)) return;
-      retrying = true;
-      throw err;
-    }
-  }, o.signal);
+  await retry(
+    async () => {
+      try {
+        const res = await request2(o, "POST", { uploadId }, { body });
+        assertDone(await res.text(), o.provider, "multipart complete");
+      } catch (err) {
+        const gone = err instanceof BucketError && err.status === 404;
+        if (retrying && gone && await isStored().catch(() => false)) return;
+        retrying = true;
+        throw err;
+      }
+    },
+    { signal: o.signal }
+  );
 }
 async function abort(o, uploadId) {
   await request2({ ...o, signal: void 0 }, "DELETE", { uploadId });
@@ -2091,12 +2112,11 @@ function multipartS3(o) {
   let size = 0;
   return {
     partSize: PART_SIZE,
-    single: o.single,
     start: () => start(o),
     async part(uploadId, n, data) {
       const headers = o.checksums ? await checksum(data) : void 0;
       const query = { partNumber: String(n), uploadId };
-      const res = await request2(o, "PUT", query, data, headers);
+      const res = await request2(o, "PUT", query, { body: data, headers });
       const etag = res.headers.get("etag") ?? "";
       await res.text();
       size += data.length;
@@ -2118,10 +2138,11 @@ async function copyInParts(o, source, size, check) {
     const from = (n - 1) * partSize;
     const to = Math.min(from + partSize, size) - 1;
     const query = { partNumber: String(n), uploadId };
-    const res = await request2(o, "PUT", query, void 0, {
+    const headers = {
       "x-amz-copy-source": source,
       "x-amz-copy-source-range": `bytes=${from}-${to}`
-    });
+    };
+    const res = await request2(o, "PUT", query, { headers, tries: 1 });
     const xml = await res.text();
     assertDone(xml, o.provider, "COPY");
     const etag = unescapeXml(getTag(xml, "ETag"));
@@ -2132,7 +2153,9 @@ async function copyInParts(o, source, size, check) {
     const numbers = Array.from({ length: count }, (_, i) => i + 1);
     await pool(numbers, MAX_COPIES, async (n) => {
       if (errors.length) return;
-      await retry(() => copyPart(n), o.signal).catch((e) => errors.push(e));
+      await retry(() => copyPart(n), { signal: o.signal }).catch(
+        (e) => errors.push(e)
+      );
     });
     if (errors.length) throw errors[0];
     await check();
@@ -2231,13 +2254,12 @@ var S3LikeFile = class extends BaseFile {
       what: "PUT"
     });
   }
-  target(options) {
+  chunks(options) {
     return multipartS3({
       provider: this.provider,
       url: makeUrl(this.ctx, this.path),
       http: this.#http,
       headers: this.#putHeaders(options),
-      single: (data) => this.put(data, options),
       checksums: isAmazon(this.ctx.url),
       signal: options.signal
     });
@@ -2411,7 +2433,8 @@ var S3LikeBucket = class extends BaseBucket {
       const batch = files.slice(i, i + MAX_DELETE);
       try {
         const options = { provider, http, url, signal };
-        failed.push(...await deleteObjects(batch, options));
+        const remove = () => deleteObjects(batch, options);
+        failed.push(...await retry(remove, { signal }));
       } catch (err) {
         throwIfAborted(signal);
         const error = this.failure(err);
@@ -2459,87 +2482,91 @@ async function assumeRole(role, path2, region) {
       cause: err
     });
   });
-  const get = (tag) => unescapeXml(getTag(xml, tag));
-  const id = get("AccessKeyId");
-  const secret = get("SecretAccessKey");
+  const get2 = (tag) => unescapeXml(getTag(xml, tag));
+  const id = get2("AccessKeyId");
+  const secret = get2("SecretAccessKey");
   if (!id || !secret)
     throw new BucketError("S3 got invalid role credentials", {
       provider: "S3",
       code: "UNAUTHORIZED"
     });
-  const expiry = new Date(get("Expiration")).getTime();
-  return { id, secret, sessionToken: get("SessionToken"), region, expiry };
+  const expiry = new Date(get2("Expiration")).getTime();
+  return { id, secret, sessionToken: get2("SessionToken"), region, expiry };
 }
-async function fetchInstanceCredentials(region) {
-  const { AWS_ROLE_ARN: arn, AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile } = env;
-  if (arn && tokenFile) return assumeRole(arn, tokenFile, region);
-  const toCache = (data) => ({
+var get = (url, init) => request("S3", "credentials", url, init);
+async function readKeys(res, what, region) {
+  if (!res.ok)
+    throw new BucketError(`S3 could not fetch ${what} credentials`, {
+      provider: "S3",
+      status: res.status,
+      code: "UNAUTHORIZED"
+    });
+  const data = await res.json().catch((err) => {
+    if (err instanceof BucketError) throw err;
+    return null;
+  });
+  if (!data?.AccessKeyId || !data.SecretAccessKey)
+    throw new BucketError(`S3 got invalid ${what} credentials`, {
+      provider: "S3",
+      code: "UNAUTHORIZED"
+    });
+  return {
     id: data.AccessKeyId,
     secret: data.SecretAccessKey,
     sessionToken: data.Token,
     region,
     expiry: new Date(data.Expiration).getTime()
-  });
-  const json = async (res, what) => {
-    if (!res.ok)
-      throw new BucketError(`S3 could not fetch ${what} credentials`, {
-        provider: "S3",
-        status: res.status,
-        code: "UNAUTHORIZED"
-      });
-    const data = await res.json().catch((err) => {
-      if (err instanceof BucketError) throw err;
-      return null;
-    });
-    if (!data?.AccessKeyId || !data.SecretAccessKey)
-      throw new BucketError(`S3 got invalid ${what} credentials`, {
-        provider: "S3",
-        code: "UNAUTHORIZED"
-      });
-    return toCache(data);
   };
-  const get = (url, init) => request("S3", "credentials", url, init);
-  const fullUri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
-  if (fullUri) {
-    const name = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
-    const path2 = env[name];
-    const token = path2 ? readToken(name, path2) : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
-    const headers2 = token ? { Authorization: token } : {};
-    return json(await get(fullUri, { headers: headers2 }), "container");
-  }
-  const relUri = env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI;
-  if (relUri)
-    return json(await get(`http://169.254.170.2${relUri}`), "container");
+}
+async function podKeys(url, region) {
+  const name = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
+  const path2 = env[name];
+  const token = path2 ? readToken(name, path2) : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
+  const headers = token ? { Authorization: token } : {};
+  return readKeys(await get(url, { headers }), "container", region);
+}
+async function machineKeys(region) {
   const imds = "http://169.254.169.254/latest";
+  const roles = `${imds}/meta-data/iam/security-credentials/`;
   let headers = {};
   try {
-    const r = await get(`${imds}/api/token`, {
+    const res2 = await get(`${imds}/api/token`, {
       method: "PUT",
       headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" }
     });
-    if (r.ok) headers = { "X-aws-ec2-metadata-token": await r.text() };
+    if (res2.ok) headers = { "X-aws-ec2-metadata-token": await res2.text() };
   } catch {
   }
-  const roleRes = await get(`${imds}/meta-data/iam/security-credentials/`, {
-    headers
-  }).catch((err) => {
+  const res = await get(roles, { headers }).catch((err) => {
     throw new BucketError(
       'S3 needs an "id" and "secret" as options, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment, or a role when it runs on AWS',
       { provider: "S3", code: err.code, cause: err }
     );
   });
-  if (!roleRes.ok)
+  if (!res.ok)
     throw new BucketError(
       "No IAM role found. Is this an EC2 instance with an instance profile?",
-      { provider: "S3", status: roleRes.status, code: "UNAUTHORIZED" }
+      { provider: "S3", status: res.status, code: "UNAUTHORIZED" }
     );
-  const role = (await roleRes.text()).trim().split("\n")[0];
-  return json(
-    await get(`${imds}/meta-data/iam/security-credentials/${role}`, {
-      headers
-    }),
-    "EC2 instance"
-  );
+  const role = (await res.text()).trim().split("\n")[0];
+  return readKeys(await get(roles + role, { headers }), "EC2 instance", region);
+}
+async function fetchInstanceCredentials(region) {
+  const {
+    AWS_ROLE_ARN: role,
+    AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile,
+    AWS_CONTAINER_CREDENTIALS_FULL_URI: url,
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: path2
+  } = env;
+  if (role && tokenFile) return assumeRole(role, tokenFile, region);
+  if (url) return podKeys(url, region);
+  if (path2)
+    return readKeys(
+      await get(`http://169.254.170.2${path2}`),
+      "container",
+      region
+    );
+  return machineKeys(region);
 }
 
 // src/s3/index.ts
@@ -2924,12 +2951,10 @@ Content-Type: ${type ?? "application/octet-stream"}\r
     });
   }
   // GCS resumable upload: open a session, then PUT sequential ranges. The final
-  // one has the total size in Content-Range, which completes the file, so
-  // finish() is a no-op.
-  target(options) {
+  // one has the total size in Content-Range, which completes the file.
+  chunks(options) {
     return {
       partSize: PART_SIZE,
-      single: (data) => this.put(data, options),
       start: async () => {
         const res = await this.#http.post(
           this.#uploadUrl(
@@ -2950,7 +2975,7 @@ Content-Type: ${type ?? "application/octet-stream"}\r
           });
         return { uri, offset: 0 };
       },
-      part: async (ctx, n, data, isLast) => {
+      part: async (ctx, _, data, isLast) => {
         const { signal } = options;
         const end = ctx.offset + data.length;
         const fail = (reason) => {
@@ -2984,9 +3009,6 @@ Content-Type: ${type ?? "application/octet-stream"}\r
           kept = now;
         }
         ctx.offset = end;
-        return n;
-      },
-      finish: async () => {
       },
       abort: async (ctx) => {
         await fetch(ctx.uri, { method: "DELETE", redirect: "manual" }).catch(
@@ -3299,25 +3321,23 @@ var AzureFile = class extends BaseFile {
   // Azure block upload: Put Block × n, then Put Block List to commit. There
   // is no server-side session to open or abort; uncommitted blocks are
   // garbage-collected by Azure after about a week.
-  target(options) {
+  chunks(options) {
     const upload = crypto.getRandomValues(new Uint8Array(4));
     const blockId = (n) => toBase64(new Uint8Array([...upload, n >> 8, n & 255]));
     const headers = this.#blobHeaders(options);
     return {
       partSize: PART_SIZE,
-      single: (data) => this.put(data, options),
-      start: async () => [],
-      part: async (ids, n, data) => {
+      start: async () => null,
+      part: async (_, n, data) => {
         const id = blockId(n);
         const res = await this.#http.put(
           this.#url(this.path, { comp: "block", blockid: id }),
           { body: data, signal: options.signal, what: "block" }
         );
         await res.text();
-        ids.push(id);
         return id;
       },
-      finish: async (ids) => {
+      finish: async (_, ids) => {
         const res = await this.#http.put(
           this.#url(this.path, { comp: "blocklist" }),
           {
@@ -3335,8 +3355,6 @@ var AzureFile = class extends BaseFile {
           );
         await this.check(res, "block commit");
         await res.text();
-      },
-      abort: async () => {
       }
     };
   }
@@ -3625,7 +3643,7 @@ var authError = (message, status) => {
   throw new BucketError(message, { provider: "B2", status });
 };
 var isRejected = (e) => e instanceof BucketError && e.status === 401;
-async function authorize(id, secret, name, knownBucketId = "") {
+async function login(id, secret) {
   const derived = toBase64(toBytes(id + ":" + secret));
   const res = await request(
     "B2",
@@ -3634,58 +3652,67 @@ async function authorize(id, secret, name, knownBucketId = "") {
     { headers: { Authorization: "Basic " + derived } }
   );
   if (!res.ok) authError(`B2 authorize error: ${res.status}`, res.status);
-  const data = await res.json();
-  const api = data.apiInfo.storageApi;
-  const apiBase = api.apiUrl + API_VERSION_URL;
-  const auth = {
-    token: data.authorizationToken,
-    apiBase,
-    base: api.downloadUrl.replace(/\/$/, "") + "/",
-    absoluteMinimumPartSize: api.absoluteMinimumPartSize ?? 5 * 1024 * 1024
-  };
-  const done = (bucketId2, bucketName) => ({
-    ...auth,
-    bucketId: bucketId2,
-    bucketName,
-    s3Url: api.s3ApiUrl ? `${api.s3ApiUrl}/${bucketName}` : ""
-  });
-  const allowed = api.allowed?.buckets ?? [];
-  if (allowed.length) {
-    const [first] = allowed;
-    const only = allowed.length === 1 && (!name || !first.name);
-    const bucket = only ? first : allowed.find((b) => b.name === name);
-    if (bucket) return done(bucket.id, bucket.name || name);
-    const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
-    const those = allowed.length === 1 ? "bucket" : "buckets";
-    authError(
-      name ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"` : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`
-    );
-  }
-  if (knownBucketId) return done(knownBucketId, name);
+  return await res.json();
+}
+function pickBucket(allowed, name) {
+  const [first] = allowed;
+  const only = allowed.length === 1 && (!name || !first.name);
+  const bucket = only ? first : allowed.find((b) => b.name === name);
+  if (bucket) return { id: bucket.id, name: bucket.name || name };
+  const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
+  const those = allowed.length === 1 ? "bucket" : "buckets";
+  return authError(
+    name ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"` : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`
+  );
+}
+async function findBucket(data, name) {
+  const { apiUrl, allowed } = data.apiInfo.storageApi;
   if (!name)
     authError(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET"
     );
-  if (api.allowed?.capabilities?.includes("listBuckets") === false)
+  if (allowed?.capabilities?.includes("listBuckets") === false)
     authError(
       `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`
     );
-  const url = apiBase + "b2_list_buckets?accountId=" + encodeURIComponent(data.accountId) + "&bucketName=" + encodeURIComponent(name);
-  const listRes = await request("B2", "list buckets", url, {
-    headers: { Authorization: auth.token }
-  });
-  if (!listRes.ok)
+  const account = encodeURIComponent(data.accountId);
+  const query = `accountId=${account}&bucketName=${encodeURIComponent(name)}`;
+  const res = await request(
+    "B2",
+    "list buckets",
+    `${apiUrl}${API_VERSION_URL}b2_list_buckets?${query}`,
+    { headers: { Authorization: data.authorizationToken } }
+  );
+  if (!res.ok)
     authError(
-      `B2 cannot resolve the bucket "${name}": list buckets failed with ${listRes.status}`,
-      listRes.status
+      `B2 cannot resolve the bucket "${name}": list buckets failed with ${res.status}`,
+      res.status
     );
-  const { buckets } = await listRes.json();
+  const { buckets } = await res.json();
   const found = buckets?.find((b) => b.bucketName === name);
   if (!found)
-    authError(
+    return authError(
       `B2 bucket "${name}" does not exist, or this key cannot access it`
     );
-  return done(found.bucketId, name);
+  return { id: found.bucketId, name };
+}
+async function authorize(id, secret, name, knownId = "") {
+  const data = await login(id, secret);
+  const api = data.apiInfo.storageApi;
+  const allowed = api.allowed?.buckets ?? [];
+  let bucket;
+  if (allowed.length) bucket = pickBucket(allowed, name);
+  else if (knownId) bucket = { id: knownId, name };
+  else bucket = await findBucket(data, name);
+  return {
+    bucketId: bucket.id,
+    bucketName: bucket.name,
+    token: data.authorizationToken,
+    apiBase: api.apiUrl + API_VERSION_URL,
+    base: api.downloadUrl.replace(/\/$/, "") + "/",
+    absoluteMinimumPartSize: api.absoluteMinimumPartSize ?? 5 * 1024 * 1024,
+    s3Url: api.s3ApiUrl ? `${api.s3ApiUrl}/${bucket.name}` : ""
+  };
 }
 var B2Session = class {
   #id;
@@ -3770,6 +3797,7 @@ var B2File = class extends BaseFile {
     const auth = await this.#auth(signal);
     const res = await this.#http.get(auth.apiBase + query, {
       signal,
+      tries: 1,
       what: "upload url"
     });
     return await res.json();
@@ -3778,23 +3806,26 @@ var B2File = class extends BaseFile {
   // points to one server, which may be busy, so each attempt needs a new one.
   async #upload(query, data, headers, signal) {
     const sha1 = await sha1hex(data);
-    await retry(async () => {
-      const auth = await this.#uploadAuth(query, signal);
-      const res = await this.#http.post(auth.uploadUrl, {
-        // The URL's own token replaces the account's.
-        auth: false,
-        body: data,
-        headers: {
-          Authorization: auth.authorizationToken,
-          "X-Bz-Content-Sha1": sha1,
-          "Content-Length": String(data.length),
-          ...headers
-        },
-        signal,
-        what: "upload"
-      });
-      await res.json();
-    }, signal);
+    await retry(
+      async () => {
+        const auth = await this.#uploadAuth(query, signal);
+        const res = await this.#http.post(auth.uploadUrl, {
+          // The URL's own token replaces the account's.
+          auth: false,
+          body: data,
+          headers: {
+            Authorization: auth.authorizationToken,
+            "X-Bz-Content-Sha1": sha1,
+            "Content-Length": String(data.length),
+            ...headers
+          },
+          signal,
+          what: "upload"
+        });
+        await res.json();
+      },
+      { signal }
+    );
     return sha1;
   }
   async fetch(opts) {
@@ -3851,7 +3882,7 @@ var B2File = class extends BaseFile {
   }
   // B2 large-file upload: b2_start_large_file → b2_upload_part × n →
   // b2_finish_large_file, cancelling on failure so no orphan parts remain.
-  target(options) {
+  chunks(options) {
     const fileInfo = this.#fileInfo(options);
     return {
       // B2's recommendedPartSize is ~100 MB, far too much to buffer per part,
@@ -3860,7 +3891,6 @@ var B2File = class extends BaseFile {
         const auth = await this.#auth(options.signal);
         return Math.max(auth.absoluteMinimumPartSize, PART_SIZE);
       },
-      single: (data) => this.put(data, options),
       start: async () => {
         const auth = await this.#auth(options.signal);
         const res = await this.#api(
@@ -3885,7 +3915,8 @@ var B2File = class extends BaseFile {
         const res = await this.#api(
           "b2_finish_large_file",
           { fileId: ctx.fileId, partSha1Array: parts },
-          { signal: options.signal }
+          // With any other failure it may be finished, and B2 would refuse it.
+          { signal: options.signal, tries: 5, retryOn: [429, 503] }
         );
         await res.json();
       },
@@ -3908,17 +3939,15 @@ var B2File = class extends BaseFile {
   }
   async delete(opts) {
     const auth = await this.#auth(opts?.signal);
-    await retry(async () => {
-      const res = await this.#api(
-        "b2_hide_file",
-        { bucketId: auth.bucketId, fileName: this.path },
-        { signal: opts?.signal, raw: true }
-      );
-      if (res.ok) return;
-      const { code } = await res.clone().json().catch(() => ({}));
-      if (!/already_hidden|file_not_present|no_such_file/.test(code ?? ""))
-        await this.check(res, "b2_hide_file");
-    }, opts?.signal);
+    const res = await this.#api(
+      "b2_hide_file",
+      { bucketId: auth.bucketId, fileName: this.path },
+      { signal: opts?.signal, tries: 5, raw: true }
+    );
+    if (res.ok) return;
+    const { code = "" } = await res.clone().json().catch(() => ({}));
+    if (!/already_hidden|file_not_present|no_such_file/.test(code))
+      await this.check(res, "b2_hide_file");
   }
   async canonicalUrl() {
     const auth = await this.#auth();
@@ -3975,7 +4004,7 @@ var BackblazeInstance = class extends BaseBucket {
     return {
       type: this.type,
       name: auth.bucketName,
-      url: auth.base,
+      url: `${auth.base}file/${auth.bucketName}`,
       id: auth.bucketId
     };
   }
@@ -4102,13 +4131,8 @@ var MemoryInstance = class extends BaseBucket {
   }
   async info(opts) {
     throwIfAborted(opts?.signal);
-    const scoped = this.ctx.prefix ? `${this.ctx.name}/${this.ctx.prefix}` : this.ctx.name;
-    return {
-      type: this.type,
-      name: scoped,
-      url: `memory://${scoped}`,
-      id: this.ctx.name
-    };
+    const { name } = this.ctx;
+    return { type: this.type, name, url: `memory://${name}`, id: name };
   }
   async page() {
     const keys = [...this.ctx.files.keys()];

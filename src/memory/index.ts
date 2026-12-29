@@ -1,6 +1,6 @@
 import { invalidConfig, publicOrigin } from "../lib/config.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { BaseBucket } from "../lib/base.ts";
+import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, MemoryBucket } from "../lib/types.ts";
 import { MemoryFile, type MemoryContext } from "./File.ts";
 import { env } from "../lib/env.ts";
@@ -21,15 +21,8 @@ class MemoryInstance extends BaseBucket<MemoryContext, MemoryFile> {
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
     throwIfAborted(opts?.signal);
-    const scoped = this.ctx.prefix
-      ? `${this.ctx.name}/${this.ctx.prefix}`
-      : this.ctx.name;
-    return {
-      type: this.type,
-      name: scoped,
-      url: `memory://${scoped}`,
-      id: this.ctx.name,
-    };
+    const { name } = this.ctx;
+    return { type: this.type, name, url: `memory://${name}`, id: name };
   }
 
   protected async page() {

@@ -4,7 +4,7 @@
 // abort handling, the retry policy and the error shape are written once.
 import BucketError from "./BucketError.ts";
 import { getTag, unescapeXml } from "./xml.ts";
-import { abortable, rethrow, throwIfAborted } from "./abort.ts";
+import { abortable, throwIfAborted } from "./abort.ts";
 
 export interface HttpRequest {
   method: string;
@@ -26,11 +26,18 @@ export interface SendOptions {
   ok?: number[];
   /** Label for the error message, e.g. "GET" or "list". */
   what?: string;
-  /** Return the response whatever the status, leaving the check to the caller. */
+  /** Return a refused response as it is, to read its code. The temporary
+   * failures still throw. */
   raw?: boolean;
   /** false sends the request as given: no authorizer and no 401 refresh, for
    * a request that carries its own credential (a B2 upload URL). */
   auth?: boolean;
+  /** The most times to send it: 3 for the methods that are safe to repeat, and
+   * otherwise once. Set it to 1 inside of a retry(), or they multiply. */
+  tries?: number;
+  /** The only statuses to try again after, when any other failure may have
+   * worked. */
+  retryOn?: number[];
 }
 
 // Transient by nature: the same request a moment later may well succeed.
@@ -57,7 +64,7 @@ function askedWait(res: Response): number {
   return Math.min(Math.max(ms || 0, 0), MAX_WAIT);
 }
 
-/** The same for the errors, for whoever retries after catching one. */
+/** What each of these errors asked to wait. */
 const askedWaits = new WeakMap<BucketError, number>();
 
 /** Waits before another attempt, or until aborted. Exponential with jitter, so
@@ -76,18 +83,28 @@ export const backoff = (attempt: number, signal?: AbortSignal, asked = 0) =>
     if (signal?.aborted) done();
   });
 
-/** Runs `fn` up to 5 times while it fails for a temporary reason. It is for a
- * POST that is safe to repeat, since Http sends those only once. */
+/** Runs `fn` until it works, up to `tries` times, while `when` accepts its
+ * error. This is the only place that retries: the requests in Http do it by
+ * themselves, and it wraps the work that needs more than one request, or that
+ * can only tell a failure from the content of the response. */
 export async function retry<T>(
   fn: () => Promise<T>,
-  signal?: AbortSignal,
+  {
+    tries = 5,
+    signal,
+    when = isTransient,
+  }: {
+    tries?: number;
+    signal?: AbortSignal;
+    when?: (err: unknown) => boolean;
+  } = {},
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     let asked: number | undefined;
     try {
       return await fn();
     } catch (err) {
-      if (attempt >= 5 || !isTransient(err)) throw err;
+      if (attempt >= tries || !when(err)) throw err;
       asked = askedWaits.get(err as BucketError);
     }
     await backoff(attempt, signal, asked);
@@ -95,7 +112,8 @@ export async function retry<T>(
   }
 }
 
-/** Rethrows a failed connection as ABORTED or NETWORK. */
+/** Rethrows a failed connection as ABORTED or NETWORK. Without an abort, a
+ * TimeoutError is the runtime's own limit. */
 export function connectionError(
   err: unknown,
   provider: string,
@@ -103,11 +121,7 @@ export function connectionError(
   signal?: AbortSignal,
 ): never {
   if (err instanceof BucketError) throw err;
-  try {
-    rethrow(err, signal);
-  } catch (error) {
-    if (error instanceof BucketError) throw error;
-  }
+  throwIfAborted(signal);
   const reason = err instanceof Error ? err.message : String(err);
   throw new BucketError(`${provider} ${what} error: ${reason}`, {
     provider,
@@ -206,8 +220,6 @@ export interface HttpOptions {
   /** Label used in error messages and `BucketError.provider`. */
   provider: string;
   authorize: Authorizer;
-  /** Extra attempts after a retriable failure. 0 disables retrying. */
-  retries?: number;
   /** Called once when an authorized request comes back 401, before it is
    * authorized again and retried. For credentials that expire (a B2 session). */
   refresh?: (req: HttpRequest) => Promise<void>;
@@ -254,72 +266,56 @@ export class Http {
     url: string,
     options: SendOptions = {},
   ): Promise<Response> {
-    const { provider, retries = 2, authorize, refresh } = this.#opts;
-    const attempts = IDEMPOTENT.has(method.toUpperCase()) ? retries + 1 : 1;
-    let attempt = 0;
-    let asked = 0;
+    const { provider, authorize, refresh } = this.#opts;
+    const { what = method, signal, auth = true, retryOn } = options;
+    const verb = method.toUpperCase();
+    const { tries = IDEMPOTENT.has(verb) ? 3 : 1 } = options;
     let refreshed = false;
 
-    for (;;) {
-      if (attempt) await backoff(attempt, options.signal, asked);
-      asked = 0;
-      // Re-authorize on every attempt: a signature carries a timestamp, and a
-      // token may have been refreshed since the last try.
+    // A failed login is not retried here, since each one has its own rules.
+    let loginError: unknown;
+    const login = <T>(work: () => Promise<T>): Promise<T> =>
+      abortable(work(), signal).catch((err) => {
+        loginError = err;
+        throw err;
+      });
+
+    const attempt = async (): Promise<Response> => {
       const plain: HttpRequest = {
-        method: method.toUpperCase(),
+        method: verb,
         url,
         headers: { ...options.headers },
         body: options.body,
       };
-      const req =
-        options.auth === false
-          ? plain
-          : await abortable(Promise.resolve(authorize(plain)), options.signal);
+      // On every attempt: a signature carries a timestamp, and a token may have
+      // been refreshed since the last one.
+      const req = auth ? await login(async () => authorize(plain)) : plain;
       // Cloudflare leaves the size out of a response that it compresses. Added
       // after signing, since proxies can change this header.
       const headers =
-        req.method === "HEAD"
+        verb === "HEAD"
           ? { ...req.headers, "Accept-Encoding": "identity" }
           : req.headers;
-      // Only the transport goes in the try: a bad status is decided below, so
-      // that throwing on a 403 can never look like a network failure to retry.
-      let res: Response;
-      try {
-        res = await request(provider, options.what ?? method, req.url, {
-          method: req.method,
-          headers,
-          body: req.body as BodyInit | undefined,
-          signal: options.signal,
-        });
-      } catch (err) {
-        // An abort is the caller's decision, never something to retry.
-        if (err instanceof BucketError && err.code === "ABORTED") throw err;
-        if (++attempt >= attempts) throw err;
-        continue;
-      }
-      if (
-        res.status === 401 &&
-        refresh &&
-        options.auth !== false &&
-        !refreshed
-      ) {
+      const res = await request(provider, what, req.url, {
+        method: req.method,
+        headers,
+        body: req.body as BodyInit | undefined,
+        signal,
+      });
+      if (res.status === 401 && refresh && auth && !refreshed) {
         refreshed = true;
-        await abortable(refresh(req), options.signal);
-        continue;
+        await login(() => refresh(req));
+        return attempt();
       }
-      if (RETRIABLE.has(res.status) && ++attempt < attempts) {
-        asked = askedWait(res);
-        continue;
-      }
-      return options.raw
-        ? res
-        : checkStatus(
-            res,
-            provider,
-            options.what ?? method,
-            options.ok,
-            this.#path,
-          );
-    }
+      if (options.raw && !RETRIABLE.has(res.status)) return res;
+      return checkStatus(res, provider, what, options.ok, this.#path);
+    };
+
+    const when = (err: unknown) => {
+      if (err === loginError) return false;
+      if (!retryOn) return isTransient(err);
+      return err instanceof BucketError && retryOn.includes(err.status ?? 0);
+    };
+    return retry(attempt, { tries, signal, when });
   }
 }

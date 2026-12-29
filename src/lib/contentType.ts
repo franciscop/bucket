@@ -1,4 +1,5 @@
 // Turning paths and `type` options into MIME types, and back.
+import BucketError from "./BucketError.ts";
 import mimes from "./mimes.ts";
 
 // Own keys only: a plain lookup of "constructor" finds the one of every object.
@@ -22,6 +23,15 @@ export function toMime(type: string): string | undefined {
   const value = type.trim();
   if (!value) return undefined;
   return isExtension(value) ? lookup(mimes, bare(value)) : value;
+}
+
+/** Refuses a `type` option that is neither a full type nor a known extension. */
+export function assertType(type?: string): void {
+  if (!type?.trim() || type.includes("/") || lookup(mimes, bare(type))) return;
+  throw new BucketError(
+    `Unknown type ${JSON.stringify(type)}. Use a known extension like "png", a full type like "image/png", or add yours to \`mimes\``,
+    { code: "INVALID_CONTENT" },
+  );
 }
 
 // Several extensions share a mime type; these are the ones worth generating.

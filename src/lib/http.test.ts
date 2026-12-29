@@ -4,14 +4,13 @@ import BucketError from "./BucketError.ts";
 import { Http, checkStatus } from "./http.ts";
 import { makeResponse, mockFetch, restoreFetch } from "../../test/helpers.ts";
 
-const http = (retries?: number) =>
+const http = () =>
   new Http({
     provider: "TEST",
     authorize: (req) => ({
       ...req,
       headers: { ...req.headers, Authorization: "signed" },
     }),
-    ...(retries === undefined ? {} : { retries }),
   });
 
 const codeOf = async (fn: () => unknown) => {
@@ -59,12 +58,14 @@ describe("Http.send", () => {
     expect(res.status).toBe(404);
   });
 
-  it("returns any status when raw is set", async () => {
-    mockFetch(() => Promise.resolve(makeResponse("boom", 500)));
-    const res = await http(0).send("GET", "https://example.com/a", {
-      raw: true,
-    });
-    expect(res.status).toBe(500);
+  it("returns a refused response when raw is set", async () => {
+    mockFetch(() => Promise.resolve(makeResponse("boom", 400)));
+    const url = "https://example.com/a";
+    const res = await http().send("GET", url, { raw: true });
+    expect(res.status).toBe(400);
+    mockFetch(() => Promise.resolve(makeResponse("busy", 503)));
+    const send = () => http().send("GET", url, { raw: true, tries: 1 });
+    expect(await codeOf(send)).toBe("UNKNOWN");
   });
 });
 
@@ -92,9 +93,60 @@ describe("Http retries", () => {
       return Promise.resolve(makeResponse("busy", 503));
     });
     expect(
-      await codeOf(() => http(1).send("GET", "https://example.com/a")),
+      await codeOf(() =>
+        http().send("POST", "https://example.com/a", { tries: 2 }),
+      ),
     ).toBe("UNKNOWN");
-    expect(calls).toBe(2); // the first try plus one retry
+    expect(calls).toBe(2);
+  });
+
+  it("retries only the statuses that it was told", async () => {
+    let calls = 0;
+    const answers = [429, 503, 500, 200];
+    mockFetch(async () => makeResponse("x", answers[calls++]));
+    const options = { tries: 5, retryOn: [429, 503] };
+    const send = () => http().send("POST", "https://example.com/a", options);
+    expect(await codeOf(send)).toBe("UNKNOWN");
+    expect(calls).toBe(3);
+  });
+
+  it("does not retry a login that fails, even for a moment", async () => {
+    let logins = 0;
+    let calls = 0;
+    mockFetch(async () => makeResponse("", calls++ ? 200 : 401));
+    const fail = async (): Promise<never> => {
+      logins++;
+      throw new BucketError("busy", { status: 503 });
+    };
+    const url = "https://example.com/a";
+    const failing = new Http({ provider: "TEST", authorize: fail });
+    expect(await codeOf(() => failing.get(url))).toBe("UNKNOWN");
+    expect([logins, calls]).toEqual([1, 0]);
+    const expired = new Http({
+      provider: "TEST",
+      authorize: (req) => req,
+      refresh: fail,
+    });
+    expect(await codeOf(() => expired.get(url))).toBe("UNKNOWN");
+    expect([logins, calls]).toEqual([2, 1]);
+  });
+
+  it("refreshes the login once, without spending a try", async () => {
+    let calls = 0;
+    let refreshes = 0;
+    mockFetch(async () => makeResponse("", calls++ ? 200 : 401));
+    const expired = new Http({
+      provider: "TEST",
+      authorize: (req) => req,
+      refresh: async () => void refreshes++,
+    });
+    await expired.post("https://example.com/a");
+    expect([calls, refreshes]).toEqual([2, 1]);
+    mockFetch(async () => makeResponse("", (calls++, 401)));
+    calls = 0;
+    const send = () => expired.post("https://example.com/a");
+    expect(await codeOf(send)).toBe("UNAUTHORIZED");
+    expect(calls).toBe(2);
   });
 
   it("retries a network failure", async () => {

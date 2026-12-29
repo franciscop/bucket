@@ -1,5 +1,6 @@
 import type { ReadOptions } from "../lib/abort.ts";
-import { BaseFile, type FileContext } from "../lib/base.ts";
+import { BaseFile } from "../lib/BaseFile.ts";
+import type { FileContext } from "../lib/context.ts";
 import { address } from "../lib/config.ts";
 import type { Http } from "../lib/http.ts";
 import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
@@ -112,13 +113,12 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     });
   }
 
-  protected target(options: WriteOptions) {
+  protected chunks(options: WriteOptions) {
     return multipartS3({
       provider: this.provider,
       url: makeUrl(this.ctx, this.path),
       http: this.#http,
       headers: this.#putHeaders(options),
-      single: (data) => this.put(data, options),
       checksums: isAmazon(this.ctx.url),
       signal: options.signal,
     });

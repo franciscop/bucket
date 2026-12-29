@@ -9,8 +9,9 @@ import { backoff, type Http } from "../lib/http.ts";
 import { metaExtras } from "../lib/meta.ts";
 import { assertWeek } from "../lib/sigv4.ts";
 import { rangeHeaders } from "../lib/range.ts";
-import { BaseFile, type FileContext } from "../lib/base.ts";
-import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
+import { BaseFile } from "../lib/BaseFile.ts";
+import type { FileContext } from "../lib/context.ts";
+import { PART_SIZE, type ChunkedUpload } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 export interface GCSObjectMeta {
@@ -123,14 +124,12 @@ export class GCSFile extends BaseFile<GCSContext> {
   }
 
   // GCS resumable upload: open a session, then PUT sequential ranges. The final
-  // one has the total size in Content-Range, which completes the file, so
-  // finish() is a no-op.
-  protected target(
+  // one has the total size in Content-Range, which completes the file.
+  protected chunks(
     options: WriteOptions,
-  ): ChunkedTarget<{ uri: string; offset: number }, number> {
+  ): ChunkedUpload<{ uri: string; offset: number }, void> {
     return {
       partSize: PART_SIZE,
-      single: (data) => this.put(data, options),
       start: async () => {
         const res = await this.#http.post(
           this.#uploadUrl(
@@ -151,7 +150,7 @@ export class GCSFile extends BaseFile<GCSContext> {
           });
         return { uri, offset: 0 };
       },
-      part: async (ctx, n, data, isLast) => {
+      part: async (ctx, _, data, isLast) => {
         const { signal } = options;
         const end = ctx.offset + data.length;
         const fail = (reason: string): never => {
@@ -188,9 +187,7 @@ export class GCSFile extends BaseFile<GCSContext> {
           kept = now;
         }
         ctx.offset = end;
-        return n;
       },
-      finish: async () => {},
       abort: async (ctx) => {
         // No signal: this cleans up an already-aborted upload, so it has to
         // run or the session is left open.

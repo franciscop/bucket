@@ -4,13 +4,13 @@ import signS3 from "../s3/sign.ts";
 import deleteObjects, { MAX_DELETE } from "../s3/deleteObjects.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
 import { assertName, publicOrigin, resolveKeys } from "../lib/config.ts";
-import { BaseBucket } from "../lib/base.ts";
+import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { B2Bucket, BucketInfo } from "../lib/types.ts";
 import { B2Session } from "./session.ts";
 import { B2File, type B2Context } from "./File.ts";
 import { env } from "../lib/env.ts";
 
-interface B2Config {
+export interface B2Config {
   id?: string;
   secret?: string;
   /** Public origin the bucket is served from, e.g. a CDN in front of B2 (falls
@@ -62,7 +62,7 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
     return {
       type: this.type,
       name: auth.bucketName,
-      url: auth.base,
+      url: `${auth.base}file/${auth.bucketName}`,
       id: auth.bucketId,
     };
   }

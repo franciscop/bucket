@@ -1,4 +1,4 @@
-import { expiresIn } from "./base.ts";
+import { expiresIn } from "./expires.ts";
 
 describe("expiresIn", () => {
   it("reads numbers and durations as seconds", () => {

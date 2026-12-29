@@ -2,9 +2,9 @@
 // differ only in how their config resolves (see s3/index.ts and r2/index.ts)
 // and in whether the storage endpoint doubles as a public URL.
 import { abortable, throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { BaseBucket } from "../lib/base.ts";
+import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
-import { Http } from "../lib/http.ts";
+import { Http, retry } from "../lib/http.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import type { BucketInfo, S3Auth } from "../lib/types.ts";
 import { extractTags, getTag, unescapeXml } from "../lib/xml.ts";
@@ -101,7 +101,8 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
       const batch = files.slice(i, i + MAX_DELETE);
       try {
         const options = { provider, http, url, signal };
-        failed.push(...(await deleteObjects(batch, options)));
+        const remove = () => deleteObjects(batch, options);
+        failed.push(...(await retry(remove, { signal })));
       } catch (err) {
         throwIfAborted(signal);
         // The next batches would likely fail too, so none of them is tried.

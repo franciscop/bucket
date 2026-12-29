@@ -2,7 +2,6 @@ import type { Readable } from "node:stream";
 import { getContentType } from "../lib/contentType.ts";
 import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
 import nanoid from "../lib/nanoid.ts";
-import { destKey } from "../lib/prefix.ts";
 import {
   abortError,
   throwIfAborted,
@@ -12,10 +11,11 @@ import {
 import guardedWritable from "../lib/guardedWritable.ts";
 import promiseToReadable from "../lib/promiseToReadable.ts";
 import { atSize, isEmptyRange } from "../lib/range.ts";
-import { BaseFile, type FileContext } from "../lib/base.ts";
+import { BaseFile } from "../lib/BaseFile.ts";
+import type { FileContext } from "../lib/context.ts";
 import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
-import type { BucketFile, FileInfo, WriteOptions } from "../lib/types.ts";
+import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 // Map a Node filesystem error to a BucketError so `.code` is uniform with the
 // remote providers (ENOENT → NOT_FOUND, permission → FORBIDDEN). A folder is
@@ -46,6 +46,16 @@ export const TMP_FILE = /^\.bucket-[0-9A-Za-z]{21}\.tmp$/;
 
 export interface FSContext extends FileContext {
   root: string;
+}
+
+/** A temporary file that takes the place of the real one on `commit`, so nobody
+ * reads half of a file, and a failure keeps the old one. */
+interface Draft {
+  path: string;
+  mode: number;
+  commit(): Promise<void>;
+  /** Never rejects. */
+  discard(): Promise<void>;
 }
 
 export class FSFile extends BaseFile<FSContext, null> {
@@ -159,81 +169,77 @@ export class FSFile extends BaseFile<FSContext, null> {
     return stat?.isFile() ? stat.mode & 0o777 : undefined;
   }
 
-  // The filesystem has no metadata store, so every write option but the
-  // bytes is dropped. Renamed into place, so a failed write keeps the old file.
-  protected async put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    const tmp = this.#tmp();
+  /** A temporary file for the new content of this one. */
+  async #draft(): Promise<Draft> {
+    const path = this.#tmp();
+    await this.#mkdir();
+    const mode = await this.#mode();
+    return {
+      path,
+      mode: mode ?? 0o666,
+      commit: async () => {
+        // The process can restrict the mode of a new file.
+        if (mode !== undefined) await node.fsp.chmod(path, mode);
+        await this.#replaceWith(path);
+      },
+      discard: () => node.fsp.unlink(path).catch(() => {}),
+    };
+  }
+
+  /** Replaces this file with what `fill` writes in the path that it gets. */
+  async #replace(
+    fill: (path: string, mode: number) => Promise<void>,
+  ): Promise<void> {
+    const draft = await this.#draft();
     try {
-      await this.#mkdir();
-      const mode = await this.#mode();
-      await node.fsp.writeFile(tmp, data, {
-        signal: options.signal,
-        mode: mode ?? 0o666,
-      });
-      // The process can restrict the mode of a new file.
-      if (mode !== undefined) await node.fsp.chmod(tmp, mode);
-      await this.#replaceWith(tmp);
+      await fill(draft.path, draft.mode);
+      await draft.commit();
     } catch (err) {
-      await node.fsp.unlink(tmp).catch(() => {});
+      await draft.discard();
       return writeError(err);
     }
   }
 
-  // The OS-path guard runs on the raw destination, before the base resolves it.
-  copyTo(dest: string | BucketFile, opts?: ReadOptions) {
-    if (typeof dest === "string") assertNotOsPath(this.ctx.root, dest);
-    return super.copyTo(dest, opts);
+  // The filesystem has no metadata store, so only the bytes are kept.
+  protected put(data: Uint8Array, { signal }: WriteOptions): Promise<void> {
+    return this.#replace((path, mode) =>
+      node.fsp.writeFile(path, data, { signal, mode }),
+    );
   }
 
-  protected async copy(key: string): Promise<void> {
-    const dst = this.at(key);
-    const tmp = dst.#tmp();
-    await dst.#mkdir();
-    try {
-      await node.fsp.copyFile(this.#abs, tmp).catch(async (err) => {
+  protected copy(key: string): Promise<void> {
+    return this.at(key).#replace((path) =>
+      node.fsp.copyFile(this.#abs, path).catch(async (err) => {
         // Each system has a different error for copying a folder.
         await this.#assertFile(err);
         return fsError(err);
-      });
-      const mode = await dst.#mode();
-      if (mode !== undefined) await node.fsp.chmod(tmp, mode);
-      await dst.#replaceWith(tmp);
-    } catch (err) {
-      await node.fsp.unlink(tmp).catch(() => {});
-      return writeError(err);
-    }
+      }),
+    );
+  }
+
+  protected destination(dest: string): string {
+    assertNotOsPath(this.ctx.root, dest);
+    return super.destination(dest);
   }
 
   protected same(other: this): boolean {
     return this.#abs === other.#abs;
   }
 
-  // A single atomic rename rather than copy + unlink. It also keeps the file
-  // when both paths lead to it (letter case, a symlinked folder).
-  async moveTo(
-    dest: string | BucketFile,
-    opts?: ReadOptions,
-  ): Promise<BucketFile> {
-    this.assertWhole("moveTo");
-    throwIfAborted(opts?.signal);
-    if (typeof dest === "string") {
-      assertNotOsPath(this.ctx.root, dest);
-      dest = this.at(destKey(this.ctx.prefix, dest, this.name));
-    } else if (!(dest instanceof FSFile)) return super.moveTo(dest, opts);
-    const dst = dest as FSFile;
-    dst.assertWhole("moveTo");
+  // Atomic, and it keeps the file when both paths lead to it (letter case, a
+  // symlinked folder).
+  protected async move(dest: this): Promise<boolean> {
     // A rename would take the folder with everything in it.
     await this.#assertFile();
-    await dst.#mkdir();
+    await dest.#mkdir();
     try {
-      await dst.#replaceWith(this.#abs);
+      await dest.#replaceWith(this.#abs);
+      return true;
     } catch (err) {
-      // Another disk: nothing to rename, so copy and delete
-      if ((err as NodeJS.ErrnoException).code === "EXDEV")
-        return super.moveTo(dst, opts);
+      // Another disk
+      if ((err as NodeJS.ErrnoException).code === "EXDEV") return false;
       return writeError(err);
     }
-    return dst;
   }
 
   protected async delete(): Promise<void> {
@@ -253,7 +259,7 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   // Streams straight from disk instead of buffering the whole file.
-  stream(opts?: ReadOptions): ReadableStream {
+  stream(opts?: ReadOptions): ReadableStream<Uint8Array<ArrayBuffer>> {
     return promiseToReadable(
       async () =>
         node.stream!.Readable.toWeb(
@@ -293,28 +299,17 @@ export class FSFile extends BaseFile<FSContext, null> {
     }
   }
 
-  writable(options?: WriteOptions): WritableStream {
-    this.assertWhole("writable");
-    // Stream into a temp sibling and rename on close: readers never observe
-    // a half-written file, and a failed or aborted write leaves the previous
-    // content (or absence) untouched.
-    let mode: number | undefined;
-    const commit = async () => {
-      if (mode !== undefined) await node.fsp.chmod(tmpPath, mode);
-      await this.#replaceWith(tmpPath);
-    };
-    const tmpPath = this.#tmp();
+  protected sink(options?: WriteOptions): WritableStream<Uint8Array | string> {
+    let draft: Draft | undefined;
     let writer: import("node:fs").WriteStream | null = null;
     let failed: Error | null = null;
 
     return guardedWritable(
       {
         start: async () => {
-          await this.#mkdir();
-          mode = await this.#mode();
-          const stream = node.fs.createWriteStream(tmpPath, {
-            mode: mode ?? 0o666,
-          });
+          draft = await this.#draft();
+          const { path, mode } = draft;
+          const stream = node.fs.createWriteStream(path, { mode });
           await new Promise<void>((resolve, reject) => {
             stream.once("open", () => {
               stream.off("error", reject);
@@ -351,14 +346,14 @@ export class FSFile extends BaseFile<FSContext, null> {
             });
             if (failed) throw failed;
             throwIfAborted(options?.signal);
-            await commit();
+            await draft!.commit();
           } catch (err) {
             writeError(failed ?? err);
           }
         },
         discard: async () => {
           writer?.destroy();
-          await node.fsp.unlink(tmpPath).catch(() => {});
+          await draft?.discard();
         },
       },
       options?.signal,

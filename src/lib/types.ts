@@ -1,6 +1,9 @@
+import type { Readable, Writable } from "node:stream";
+import type { ReadOptions } from "./abort.ts";
+export type { ReadOptions } from "./abort.ts";
+
 /** Metadata returned by `file.info()`; `info()` resolves to `null` when the
  * file does not exist, so every field here is always real. */
-import type { Readable, Writable } from "node:stream";
 export interface FileInfo {
   /** File size in bytes (respects `.slice()` ranges) */
   size: number;
@@ -22,9 +25,9 @@ export interface FileInfo {
 
 /** Metadata returned by `bucket.info()`. Every provider returns the same shape. */
 export interface BucketInfo {
-  /** Provider type, e.g. "S3", "R2", "GCS", "Azure", "B2", "FS" */
+  /** Provider type, e.g. "S3", "R2", "GCS", "Azure", "B2", "FS", "Memory" */
   type: string;
-  /** Bucket, container, or folder name */
+  /** Bucket or container name (the name of the root folder for the filesystem) */
   name: string;
   /** Base URL of the bucket (the root folder path for the filesystem) */
   url: string;
@@ -44,9 +47,6 @@ export type WriteContent =
   | NodeJS.ReadableStream;
 
 /** Options for `file.write()`, `file.writable()`, and `file.nodeWritable()` */
-export type { ReadOptions } from "./abort.ts";
-import type { ReadOptions } from "./abort.ts";
-
 export interface WriteOptions extends ReadOptions {
   /** MIME type (`"image/png"`) or extension (`"png"`, `".png"`),
    * auto-detected from the file extension if omitted */
@@ -65,6 +65,10 @@ export interface UrlOptions {
    * One hour by default. */
   expires?: number | string;
 }
+
+/** What a copy or a move resolves to: the file that it was given, or one like
+ * `Own` for a path. */
+export type Destination<To, Own> = To extends string ? Own : To;
 
 /** A handle to a single file within a bucket. `Read` and `Write` are what the
  * signed URLs resolve to, for the providers that always or never have one. */
@@ -102,16 +106,22 @@ export interface BucketFile<
   /** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
    * The copy keeps the type, cache headers and metadata.
    * Resolves to the destination file. */
-  copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
+  copyTo<To extends string | BucketFile>(
+    dest: To,
+    opts?: ReadOptions,
+  ): Promise<Destination<To, BucketFile<Read, Write>>>;
   /** Moves this file (copy + delete) to a path or a file in any bucket. Throws on a slice.
    * Resolves to the destination file. */
-  moveTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
+  moveTo<To extends string | BucketFile>(
+    dest: To,
+    opts?: ReadOptions,
+  ): Promise<Destination<To, BucketFile<Read, Write>>>;
   /**
    * Renames the file within its current directory, resolving to the renamed
    * file. Throws if `name` contains a `/`, use `moveTo()` to change directories,
    * and on a slice.
    */
-  rename(name: string, opts?: ReadOptions): Promise<BucketFile>;
+  rename(name: string, opts?: ReadOptions): Promise<BucketFile<Read, Write>>;
   /** Deletes the file, resolving to it. Alias: `unlink()` */
   remove(opts?: ReadOptions): Promise<this>;
   /** Alias of `remove()` (Bun `S3File.unlink()`) */
@@ -130,11 +140,11 @@ export interface BucketFile<
   /** Returns a web `ReadableStream` of the file content. Both readers are
    * synchronous and fetch lazily, so a signal has to be given up front here
    * rather than awaited on. */
-  stream(opts?: ReadOptions): ReadableStream;
+  stream(opts?: ReadOptions): ReadableStream<Uint8Array<ArrayBuffer>>;
   /** Returns a Node.js `Readable` of the file content */
   nodeReadable(opts?: ReadOptions): Readable;
   /** Returns a web `WritableStream` that writes to this file */
-  writable(options?: WriteOptions): WritableStream;
+  writable(options?: WriteOptions): WritableStream<Uint8Array | string>;
   /** Returns a Node.js `Writable` that writes to this file */
   nodeWritable(options?: WriteOptions): Writable;
 

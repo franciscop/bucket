@@ -1,7 +1,7 @@
 import BucketError from "../lib/BucketError.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { invalidConfig, publicOrigin } from "../lib/config.ts";
-import { BaseBucket } from "../lib/base.ts";
+import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, FSBucket } from "../lib/types.ts";
 import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
@@ -13,6 +13,15 @@ export interface FSConfig {
    * `http://localhost:3000/static` (falls back to `FS_PUBLIC_URL`). Used by
    * `file.publicUrl()`, which returns null without it. */
   publicUrl?: string;
+}
+
+/** Containers can run as a user that has only a number, without a name. */
+function userName(): string {
+  try {
+    return node.os.userInfo().username;
+  } catch {
+    return String(process.getuid?.() ?? "");
+  }
 }
 
 class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
@@ -39,11 +48,12 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
     throwIfAborted(opts?.signal);
+    const { root } = this.ctx;
     return {
       type: this.type,
-      name: node.path.basename(this.path) || this.path,
-      url: this.path,
-      id: node.os.userInfo().username,
+      name: node.path.basename(root) || root,
+      url: root,
+      id: userName(),
     };
   }
 
@@ -105,7 +115,7 @@ export default function FileSystem(
 ): FSBucket {
   if (!node.fs || !node.path || !node.os)
     throw new BucketError(
-      "FileSystem needs Node, which this runtime does not provide",
+      "FileSystem needs Node.js 20.16 or later, Bun or Deno",
       { code: "INVALID_CONFIG" },
     );
   if (typeof path !== "string" || !path)

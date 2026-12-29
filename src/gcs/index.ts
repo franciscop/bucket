@@ -10,7 +10,7 @@ import { batchDelete } from "../lib/batchDelete.ts";
 import { encodeSegment } from "../lib/urls.ts";
 import { assertName, origin, publicOrigin } from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
-import { BaseBucket } from "../lib/base.ts";
+import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, GCSBucket } from "../lib/types.ts";
 import { GCSFile, type GCSContext, type GCSObjectMeta } from "./File.ts";
 import { env } from "../lib/env.ts";

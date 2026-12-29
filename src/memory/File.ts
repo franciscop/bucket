@@ -1,5 +1,6 @@
 import BucketError from "../lib/BucketError.ts";
-import { BaseFile, type FileContext } from "../lib/base.ts";
+import { BaseFile } from "../lib/BaseFile.ts";
+import type { FileContext } from "../lib/context.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 /** What the Map holds: the bytes plus everything write() was told about them. */

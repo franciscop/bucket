@@ -160,7 +160,7 @@ Retrieves basic information about the bucket:
 await bucket.info();
 ```
 
-Every provider resolves to the same `BucketInfo` shape: the provider `type`, the bucket `name`, its base `url`, and the account or credential `id`.
+Every provider resolves to the same `BucketInfo` shape: the provider `type`, the bucket `name`, its base `url`, and the account or credential `id`. From a [folder](#folder) it still describes the whole bucket.
 
 ```js
 const info = await bucket.info();
@@ -284,7 +284,7 @@ try {
 
 Only errors from this step carry them. If listing the files fails, or you abort, neither is set. It is safe to call it again with the same filter, which finds only the files that are left.
 
-It deletes up to 1000 files per request on S3, R2 and Backblaze, 256 on Azure and 100 on Google Cloud. On the other providers it deletes up to 50 files at the same time. If one of those requests fails on S3 or R2, the next ones are not sent.
+It deletes up to 1000 files per request on S3, R2 and Backblaze, 256 on Azure and 100 on Google Cloud. On the other providers it deletes up to 50 files at the same time. If one of those requests keeps failing on S3 or R2, the next ones are not sent.
 
 Some credentials cannot send these larger requests: the master key on Backblaze, and those without permission to write on Azure. With them it deletes each file in its own request, which is slower for a large folder.
 
@@ -375,19 +375,20 @@ await bucket.create(body);
 await bucket.create(body, { type: "image/png" });
 ```
 
-The name is a 21-character alphanumeric id, unique enough that you never need to check for collisions. Everything else works like [`file.write()`](#filewritebody-options), including the options. Combined with [`.folder()`](#folder) it is the usual way to accept an upload without trusting a client-supplied name:
+The name is a 21-character alphanumeric id, unique enough that you never need to check for collisions. Everything else works like [`file.write()`](#filewritebody-options), including the options. Combine it with [`.folder()`](#folder) to choose where it goes:
 
 ```js
-const file = await bucket.folder("avatars").create(upload);
+const file = await bucket.folder("avatars").create(photo, { type: "png" });
 file.path; // "avatars/V1StGXR8Z5jdHi6BmyT2a.png"
 await db.user.update({ avatar: file.path });
 ```
 
+To store what others upload, always pass a `type` that you checked. Without it, the name of their file decides the extension and the type, which could be a web page. See [Accept an upload](#accept-an-upload).
+
 The extension comes from `type` when you pass one, and otherwise from a name the body carries of its own, which means a `File` or a file from any bucket. A body with neither (a string, a `Buffer`, a bare `Blob`, a stream) gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
 
 ```js
-// A multipart parser gives you the type but no name worth trusting
-await bucket.create(part.body, { type: part.mimetype }); // fO0k2lRz8qWpAx3cVbNmY.png
+await bucket.create(stream, { type: "image/png" }); // fO0k2lRz8qWpAx3cVbNmY.png
 ```
 
 #### Related methods
@@ -640,7 +641,7 @@ Streams can contain bytes or strings, which are stored as UTF-8. Anything else, 
 
 A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file.
 
-Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent):
+Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent). An extension that is not [in the list](#file-types), like a mistyped `"jpgg"`, throws a `BucketError` with code `"INVALID_CONTENT"`. Full types are used as they are, and the name of the file can have any extension:
 
 | Option         | Type                     | Description                                                                |
 | -------------- | ------------------------ | -------------------------------------------------------------------------- |
@@ -661,7 +662,7 @@ await bucket.file("image.jpg").write(data, {
 
 > **Note:** The filesystem has no metadata store, so it ignores every option here except `signal`. Use the [Memory provider](#memory) when developing against metadata: it is the one provider that ignores nothing.
 
-Size is not something you have to think about: anything past ~8 MiB is chunked internally, in bounded memory. See [Large file uploads](#large-file-uploads).
+Anything past ~8 MiB is uploaded in chunks. For files that are too big for the memory, pass a stream. See [Large file uploads](#large-file-uploads).
 
 It resolves to the file itself, so a write can be the start of a chain:
 
@@ -929,7 +930,7 @@ await file.uploadUrl({ expires: 300 }); // or seconds
 It lets a browser upload directly to the bucket without ever seeing your credentials. Same `expires` and `null` rules as `signedUrl()`, plus `null` on Backblaze, whose API has no standalone upload URLs (use `.write()` instead).
 
 ```js
-// Server: hand the browser a one-off upload address
+// Server: hand the browser an upload address
 const url = await bucket.file(`uploads/${crypto.randomUUID()}.jpg`).uploadUrl({
   expires: "5min",
 });
@@ -937,6 +938,10 @@ const url = await bucket.file(`uploads/${crypto.randomUUID()}.jpg`).uploadUrl({
 // Browser: upload straight to the bucket
 await fetch(url, { method: "PUT", body: fileInput.files[0] });
 ```
+
+The browser blocks this unless the bucket allows it. In the CORS settings of your provider, allow the `PUT` method and the `Content-Type` header from the origin of your site, like `https://example.com`. On Azure, allow the `x-ms-blob-type` header as well.
+
+Until it expires, the URL can be used many times, to store any content of any size and type in that path.
 
 Azure also requires a header saying which kind of blob to create:
 
@@ -1261,7 +1266,10 @@ Hardcoding the type only works when you already know it. [`info()`](#fileinfo) r
 ```js
 export default {
   async fetch(req) {
-    const file = bucket.file(new URL(req.url).pathname.slice(1));
+    const path = decodeURIComponent(new URL(req.url).pathname).slice(1);
+    if (!path) return new Response("Not found", { status: 404 });
+
+    const file = bucket.folder("public").file(path);
     const info = await file.info();
     if (!info) return new Response("Not found", { status: 404 });
 
@@ -1276,7 +1284,9 @@ export default {
 };
 ```
 
-That costs one extra round trip to the provider, so skip it when the type is known and a missing file can simply throw. To answer `Range` requests (video scrubbing, resumable downloads) see [`file.slice()`](#fileslice).
+Serve a folder like this one instead of the whole bucket, so that nobody can read your other files. A path that tries to leave it, with `..`, throws a `BucketError`.
+
+Asking for the info costs one extra round trip to the provider, so skip it when the type is known and a missing file can simply throw. To answer `Range` requests (video scrubbing, resumable downloads) see [`file.slice()`](#fileslice).
 
 Proxying spends your server's bandwidth on every byte. When the client can talk to the provider directly, redirect to a [`signedUrl()`](#filesignedurlopts) and let it do the transfer:
 
@@ -1474,7 +1484,7 @@ await bucket.file("notes.txt").write("hello"); // a few bytes
 await bucket.file("backup.tar").write(stream); // tens of gigabytes
 ```
 
-Under ~8 MiB the body goes out as a single request, exactly as it always did. Past that, the upload switches to the provider's own chunked protocol:
+Under ~8 MiB the body goes out as a single request. Past that, the upload switches to the provider's own chunked protocol:
 
 | Provider   | Used internally                                       |
 | ---------- | ----------------------------------------------------- |
@@ -1485,12 +1495,18 @@ Under ~8 MiB the body goes out as a single request, exactly as it always did. Pa
 | Filesystem | Streamed to disk, nothing to chunk                    |
 | Memory     | Held as one buffer, nothing to chunk                  |
 
-Memory stays at roughly one chunk no matter how big the file is, so this streams a file far larger than the machine's RAM:
+A stream, a `Response` or a file from a bucket only needs the memory for about one chunk, so this works with a file far larger than the machine's RAM:
 
 ```js
 import { createReadStream } from "node:fs";
 
 await bucket.file("backup.tar").write(createReadStream("./backup.tar"));
+```
+
+A `Blob` or a `File` is read into memory first. If it can be large, pass its stream and its type:
+
+```js
+await bucket.file("video.mp4").write(blob.stream(), { type: blob.type });
 ```
 
 The same holds for [`writable()`](#filewritable) and [`nodeWritable()`](#filenodewritable), and for copying between providers, where the bytes are streamed rather than buffered:
@@ -1503,7 +1519,7 @@ A write that fails or is aborted partway cleans up the chunks it already uploade
 
 When two large uploads write the same file at once on Azure, only the first to finish succeeds. The other throws a `BucketError` with code `"CONFLICT"`.
 
-Providers cap how many chunks an upload may have, which sets the ceiling: 10,000 on S3, R2 and Backblaze puts it around 78 GB per file, and Azure's 50,000 blocks around 390 GB. A single request would have stopped at ~5 GB, and at whatever fits in memory.
+Providers cap how many chunks an upload may have, which sets the ceiling: 10,000 on S3, R2 and Backblaze puts it around 78 GB per file, and Azure's 50,000 blocks around 390 GB.
 
 ### Combine buckets
 
@@ -1623,35 +1639,6 @@ A few things to know:
 - `Bun.Image` buffers the whole image, so read with `.bytes()`, not `.stream()`.
 - It is Bun only. On Node or other runtimes use `sharp`, which streams and pipes through `.nodeReadable()` / `.nodeWritable()` directly (see [Resize with sharp](#resize-with-sharp) above).
 
-**TypeScript:** `Bun.Image` is not in `@types/bun` yet, so the compiler reports `Property 'Image' does not exist`. Add a small ambient declaration until the types ship:
-
-```ts
-// bun-image.d.ts
-declare namespace Bun {
-  class Image {
-    constructor(input: Uint8Array | ArrayBuffer | Buffer | Blob);
-    metadata(): Promise<{ width: number; height: number; format: string }>;
-    resize(width: number, height?: number): Bun.Image;
-    rotate(deg: number): Bun.Image;
-    flip(): Bun.Image;
-    flop(): Bun.Image;
-    modulate(o: {
-      brightness?: number;
-      saturation?: number;
-      hue?: number;
-    }): Bun.Image;
-    png(): Bun.Image;
-    jpeg(): Bun.Image;
-    webp(): Bun.Image;
-    avif(): Bun.Image;
-    heic(): Bun.Image;
-    toBuffer(): Promise<Buffer>;
-    bytes(): Promise<Uint8Array>;
-    blob(): Promise<Blob>;
-  }
-}
-```
-
 ### File types
 
 `mimes` is the table of extensions and types that [`write()`](#filewritebody-options) uses. You can also use it in your own code:
@@ -1669,6 +1656,7 @@ The extensions are in lowercase and without the dot. If yours is missing, add it
 mimes.glb = "model/gltf-binary";
 
 await bucket.file("chair.glb").write(model); // stored as model/gltf-binary
+await bucket.create(model, { type: "glb" }); // the same, as fO0k2lRz8qWpAx3cVbNmY.glb
 ```
 
 ### Zip files
@@ -1710,7 +1698,7 @@ Each provider also has its own type: `S3Bucket`, `R2Bucket`, `GCSBucket`, `Azure
 
 ### Which runtimes are supported?
 
-Node.js, Bun, and Deno, fully. Cloudflare Workers works with the remote providers. Enable its `nodejs_compat` flag to use `.nodeReadable()` and `.nodeWritable()`, or to read the credentials from the environment instead of passing them. `FS` is not supported on Workers: there is no persistent disk, and recent Workers runtimes expose an in-memory `node:fs`, so writes may appear to succeed and then vanish.
+Node.js 20.16 or later, Bun, and Deno, fully. On Node.js 22, it has to be 22.3 or later. Cloudflare Workers works with the remote providers. Enable its `nodejs_compat` flag to use `.nodeReadable()` and `.nodeWritable()`, or to read the credentials from the environment instead of passing them. `FS` is not supported on Workers: there is no persistent disk, and recent Workers runtimes expose an in-memory `node:fs`, so writes may appear to succeed and then vanish.
 
 Everything else is Web standards: request signing uses **WebCrypto** (`crypto.subtle`), and reads/writes use the Web `fetch`, `Blob`, and Streams APIs, so there is no `node:crypto` dependency. Node's own modules are only needed by the FS provider and the Node streams. For browsers, don't use this library directly (it would expose your credentials); hand the browser [`signedUrl()`](#filesignedurlopts) / [`uploadUrl()`](#fileuploadurlopts) links instead.
 
@@ -1724,15 +1712,20 @@ Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the fil
 
 - `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
+- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body, type or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, `bucket.remove()` on S3 and R2, starting a large upload on S3, R2 and Backblaze, and finishing one on Backblaze.
+Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, and starting a large upload on S3, R2 and Backblaze.
 
-Finishing a large upload on S3 and R2 is tried up to 5 times, since failing there would discard everything already sent.
+These are tried up to 5 times:
 
-Uploads and removals on Backblaze are the exception: they are safe to repeat, so each one is tried up to 5 times. In a large upload, only the part that failed is sent again. Logging in to get a token, and a connection that fails while you are reading a file, are not retried.
+- `bucket.remove()` on S3 and R2, for each group of up to 1000 files.
+- Uploads and removals on Backblaze. In a large upload, only the part that failed is sent again.
+- Finishing a large upload on S3, R2 and Backblaze, since failing there would discard everything already sent. On Backblaze, that is only after a `429` or a `503`.
+- Each part of a [copy over 5 GB](#filecopytopath) on S3 and R2.
+
+Logging in to get a token, and a connection that fails while you are reading a file, are not retried.
 
 ```js
 import { BucketError } from "bucket";

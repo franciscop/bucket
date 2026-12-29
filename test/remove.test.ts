@@ -155,13 +155,13 @@ for (const [name, make] of Object.entries(batched)) {
       expect(failedPaths(err)).toEqual(["f1.txt"]);
     });
 
-    it("stops when a whole request fails", async () => {
+    it("stops when a whole request keeps failing", async () => {
       let requests = 0;
       mockBatched(named(2500), (batch) =>
         ++requests === 1 ? result(batch) : makeResponse("", 503),
       );
       const err = await caught(() => make().remove(/./));
-      expect(requests).toBe(2);
+      expect(requests).toBe(1 + 5);
       expect(err.status).toBe(503);
       expect(err.removed.length).toBe(1000);
       expect(err.failed.length).toBe(1500);

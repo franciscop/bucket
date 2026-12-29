@@ -3,7 +3,8 @@
 import { Readable, Writable } from 'node:stream';
 
 export type BucketErrorCode = "NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN";
-interface FailedFile {
+/** A file that `bucket.remove()` could not remove, and why. */
+export interface FailedFile {
 	file: BucketFile;
 	error: BucketError;
 }
@@ -38,6 +39,8 @@ export interface ReadOptions {
 	/** Aborts the operation. Rejects with a `BucketError` of code `"ABORTED"`. */
 	signal?: AbortSignal;
 }
+/** Metadata returned by `file.info()`; `info()` resolves to `null` when the
+ * file does not exist, so every field here is always real. */
 export interface FileInfo {
 	/** File size in bytes (respects `.slice()` ranges) */
 	size: number;
@@ -58,9 +61,9 @@ export interface FileInfo {
 }
 /** Metadata returned by `bucket.info()`. Every provider returns the same shape. */
 export interface BucketInfo {
-	/** Provider type, e.g. "S3", "R2", "GCS", "Azure", "B2", "FS" */
+	/** Provider type, e.g. "S3", "R2", "GCS", "Azure", "B2", "FS", "Memory" */
 	type: string;
-	/** Bucket, container, or folder name */
+	/** Bucket or container name (the name of the root folder for the filesystem) */
 	name: string;
 	/** Base URL of the bucket (the root folder path for the filesystem) */
 	url: string;
@@ -69,6 +72,7 @@ export interface BucketInfo {
 }
 /** Accepted input types for `file.write()` */
 export type WriteContent = string | ArrayBuffer | ArrayBufferView | Blob | Response | BucketFile | ReadableStream | NodeJS.ReadableStream;
+/** Options for `file.write()`, `file.writable()`, and `file.nodeWritable()` */
 export interface WriteOptions extends ReadOptions {
 	/** MIME type (`"image/png"`) or extension (`"png"`, `".png"`),
 	 * auto-detected from the file extension if omitted */
@@ -86,6 +90,7 @@ export interface UrlOptions {
 	 * One hour by default. */
 	expires?: number | string;
 }
+type Destination<To, Own> = To extends string ? Own : To;
 /** A handle to a single file within a bucket. `Read` and `Write` are what the
  * signed URLs resolve to, for the providers that always or never have one. */
 export interface BucketFile<Read extends string | null = string | null, Write extends string | null = string | null> {
@@ -115,16 +120,16 @@ export interface BucketFile<Read extends string | null = string | null, Write ex
 	/** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
 	 * The copy keeps the type, cache headers and metadata.
 	 * Resolves to the destination file. */
-	copyTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
+	copyTo<To extends string | BucketFile>(dest: To, opts?: ReadOptions): Promise<Destination<To, BucketFile<Read, Write>>>;
 	/** Moves this file (copy + delete) to a path or a file in any bucket. Throws on a slice.
 	 * Resolves to the destination file. */
-	moveTo(dest: string | BucketFile, opts?: ReadOptions): Promise<BucketFile>;
+	moveTo<To extends string | BucketFile>(dest: To, opts?: ReadOptions): Promise<Destination<To, BucketFile<Read, Write>>>;
 	/**
 	 * Renames the file within its current directory, resolving to the renamed
 	 * file. Throws if `name` contains a `/`, use `moveTo()` to change directories,
 	 * and on a slice.
 	 */
-	rename(name: string, opts?: ReadOptions): Promise<BucketFile>;
+	rename(name: string, opts?: ReadOptions): Promise<BucketFile<Read, Write>>;
 	/** Deletes the file, resolving to it. Alias: `unlink()` */
 	remove(opts?: ReadOptions): Promise<this>;
 	/** Alias of `remove()` (Bun `S3File.unlink()`) */
@@ -141,11 +146,11 @@ export interface BucketFile<Read extends string | null = string | null, Write ex
 	/** Returns a web `ReadableStream` of the file content. Both readers are
 	 * synchronous and fetch lazily, so a signal has to be given up front here
 	 * rather than awaited on. */
-	stream(opts?: ReadOptions): ReadableStream;
+	stream(opts?: ReadOptions): ReadableStream<Uint8Array<ArrayBuffer>>;
 	/** Returns a Node.js `Readable` of the file content */
 	nodeReadable(opts?: ReadOptions): Readable;
 	/** Returns a web `WritableStream` that writes to this file */
-	writable(options?: WriteOptions): WritableStream;
+	writable(options?: WriteOptions): WritableStream<Uint8Array | string>;
 	/** Returns a Node.js `Writable` that writes to this file */
 	nodeWritable(options?: WriteOptions): Writable;
 	/** Returns the permanent public URL, or `null` when the provider has no
@@ -227,7 +232,7 @@ export interface FSBucket extends Bucket<BucketFile<null, null>> {
 export interface MemoryBucket extends Bucket<BucketFile<null, null>> {
 	readonly type: "Memory";
 }
-interface FSConfig {
+export interface FSConfig {
 	/** Public origin the directory is served from, e.g. a static mount like
 	 * `http://localhost:3000/static` (falls back to `FS_PUBLIC_URL`). Used by
 	 * `file.publicUrl()`, which returns null without it. */
@@ -251,7 +256,7 @@ interface FSConfig {
  * await bucket.file("hello.txt").write("hello");
  */
 declare function FileSystem$1(path: string, config?: FSConfig): FSBucket;
-interface S3Config {
+export interface S3Config {
 	id?: string;
 	secret?: string;
 	region?: string;
@@ -284,7 +289,7 @@ interface S3Config {
  * await bucket.file("hello.txt").write("hello");
  */
 export function S3(bucket?: string, { id, secret, sessionToken, region, url, publicUrl, }?: S3Config): S3Bucket;
-interface R2Config {
+export interface R2Config {
 	id?: string;
 	secret?: string;
 	region?: string;
@@ -326,7 +331,7 @@ interface R2Config {
  * await bucket.file("hello.txt").write("hello");
  */
 export function CloudflareR2(name?: string, { id, secret, sessionToken, region, account, url, publicUrl, }?: R2Config): R2Bucket;
-interface GCSConfig {
+export interface GCSConfig {
 	/** Service account email, the `client_email` in its JSON file (falls back to
 	 * `GCS_CLIENT_EMAIL`) */
 	clientEmail?: string;
@@ -364,7 +369,7 @@ interface GCSConfig {
  * await bucket.file("hello.txt").write("hello");
  */
 export function GCS(bucket?: string, config?: GCSConfig): GCSBucket;
-interface AzureConfig {
+export interface AzureConfig {
 	/** Storage account name (falls back to `AZURE_ACCOUNT`) */
 	account?: string;
 	/** Base64-encoded storage account key (falls back to `AZURE_KEY`).
@@ -406,7 +411,7 @@ interface AzureConfig {
  * const bucket = Azure("mycontainer", { account: "myaccount", key: "base64key==" });
  */
 export function Azure(container?: string, config?: AzureConfig): AzureBucket;
-interface B2Config {
+export interface B2Config {
 	id?: string;
 	secret?: string;
 	/** Public origin the bucket is served from, e.g. a CDN in front of B2 (falls
@@ -428,7 +433,7 @@ interface B2Config {
  * await bucket.file("hello.txt").write("hello");
  */
 export function Backblaze(name?: string, { id, secret, publicUrl }?: B2Config): B2Bucket;
-interface MemoryConfig {
+export interface MemoryConfig {
 	/** Public origin to pretend the bucket is served from (falls back to
 	 * `MEMORY_PUBLIC_URL`). Used by `file.publicUrl()`, which returns null
 	 * without it. Nothing actually serves these bytes. */

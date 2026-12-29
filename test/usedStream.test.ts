@@ -52,6 +52,30 @@ describe("writing a Node stream", () => {
     expect(codes).toEqual(["INVALID_CONTENT", undefined]);
   });
 
+  it("accepts the classes of the readable-stream package", async () => {
+    // Its streams are not instances of Node's own class.
+    const foreign = (state: object) => ({
+      pipe() {},
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from("ne");
+        yield Buffer.from("w");
+      },
+      ...state,
+    });
+    const file = await old();
+    for (const state of [
+      { readableEnded: true },
+      { destroyed: true },
+      { _readableState: { endEmitted: true } },
+    ]) {
+      const err = await caught(() => file.write(foreign(state) as never));
+      expect(err.code).toBe("INVALID_CONTENT");
+    }
+    expect(await file.text()).toBe("old");
+    await file.write(foreign({}) as never);
+    expect(await file.text()).toBe("new");
+  });
+
   it("accepts an empty one, and one whose start was put back", async () => {
     const file = await old();
     await file.write(Readable.from([]));

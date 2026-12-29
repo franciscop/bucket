@@ -70,10 +70,24 @@ describe("publicUrl is used when configured", () => {
   });
 });
 
+describe("publicUrl can be a path of the current site", () => {
+  it("joins it to the path of the file with a single slash", async () => {
+    for (const [publicUrl, expected] of [
+      ["/", "/a/b.txt"],
+      ["/files", "/files/a/b.txt"],
+      ["/files/", "/files/a/b.txt"],
+    ])
+      for (const bucket of Object.values(withPublic(publicUrl)))
+        expect(await bucket.file("a/b.txt").publicUrl()).toBe(expected);
+  });
+});
+
 describe("publicUrl falls back to the provider's canonical URL", () => {
   it("uses each provider's own URL when unset", async () => {
     expect(
-      await S3("my-bucket", { id: "x", secret: "y" }).file("a.txt").publicUrl(),
+      await S3("my-bucket", { id: "x", secret: "y", region: "us-east-1" })
+        .file("a.txt")
+        .publicUrl(),
     ).toBe("https://my-bucket.s3.us-east-1.amazonaws.com/a.txt");
 
     expect(
@@ -143,7 +157,11 @@ describe("publicUrl encodes the path", () => {
   });
 
   it("encodes the canonical URLs too, not just the configured one", async () => {
-    const bucket = S3("my-bucket", { id: "x", secret: "y" });
+    const bucket = S3("my-bucket", {
+      id: "x",
+      secret: "y",
+      region: "us-east-1",
+    });
     for (const [key, encoded] of awkward) {
       const url = await bucket.file(key).publicUrl();
       expect(url).toBe(

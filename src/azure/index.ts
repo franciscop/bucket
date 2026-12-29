@@ -6,7 +6,7 @@ import { Http, type Authorizer } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
 import { encodeKey } from "../lib/urls.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
-import { BaseBucket } from "../lib/base.ts";
+import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { AzureBucket, BucketInfo } from "../lib/types.ts";
 import { AzureFile, DELETE_HEADERS, type AzureContext } from "./File.ts";
 import { env } from "../lib/env.ts";

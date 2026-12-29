@@ -24,7 +24,14 @@ export { default as mimes } from "./lib/mimes.ts";
 // The same providers as one object, for code that picks a backend at runtime.
 export default { FS, S3, R2, GCS, Azure, B2, Memory };
 
-export type { BucketErrorCode } from "./lib/BucketError.ts";
+export type { BucketErrorCode, FailedFile } from "./lib/BucketError.ts";
+export type { S3Config } from "./s3/index.ts";
+export type { R2Config } from "./r2/index.ts";
+export type { GCSConfig } from "./gcs/index.ts";
+export type { AzureConfig } from "./azure/config.ts";
+export type { B2Config } from "./b2/index.ts";
+export type { FSConfig } from "./fs/index.ts";
+export type { MemoryConfig } from "./memory/index.ts";
 export type {
   Bucket,
   S3Bucket,

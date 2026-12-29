@@ -5,7 +5,7 @@
 
 import chunkedWritable, {
   writeChunked,
-  type ChunkedTarget,
+  type ChunkedUpload,
 } from "./chunkedWritable.ts";
 
 const PART = 100;
@@ -28,12 +28,8 @@ function makeTarget(partSize: number | (() => Promise<number>) = PART) {
         }
       : partSize;
 
-  const target: ChunkedTarget<string, string> = {
+  const chunks: ChunkedUpload<string, string> = {
     partSize: resolvedPartSize,
-    async single(data: Uint8Array) {
-      single = data;
-      events.push(`single:${data.length}`);
-    },
     async start() {
       events.push("start");
       return "CTX";
@@ -57,9 +53,13 @@ function makeTarget(partSize: number | (() => Promise<number>) = PART) {
       events.push("abort");
     },
   };
+  const put = async (data: Uint8Array) => {
+    single = data;
+    events.push(`single:${data.length}`);
+  };
 
   return {
-    target,
+    target: { put, chunks },
     events,
     buffers,
     getSingle: () => single,
@@ -104,6 +104,30 @@ describe("chunkedWritable: single-shot path", () => {
     const t = makeTarget();
     await pump(chunkedWritable(t.target), []);
     expect(t.events).toEqual(["single:0"]);
+  });
+});
+
+describe("chunkedWritable: without chunks", () => {
+  it("puts a body of any size at once", async () => {
+    const { target, events } = makeTarget();
+    await pump(chunkedWritable({ put: target.put }), [
+      pattern(150),
+      pattern(90),
+    ]);
+    await writeChunked({ put: target.put }, pattern(500));
+    expect(events).toEqual(["single:240", "single:500"]);
+  });
+
+  it("needs neither a finish nor an abort", async () => {
+    const { target, events } = makeTarget();
+    const { partSize, start, part } = target.chunks;
+    const bare = { put: target.put, chunks: { partSize, start, part } };
+    await writeChunked(bare, pattern(150));
+    const writer = chunkedWritable(bare).getWriter();
+    await writer.write(pattern(150));
+    await writer.abort();
+    const sent = ["start", "part:1:100"];
+    expect(events).toEqual([...sent, "part:2:50:last", ...sent]);
   });
 });
 
@@ -204,7 +228,7 @@ describe("chunkedWritable: failure handling", () => {
     const writer = chunkedWritable(t.target).getWriter();
     await writer.write(pattern(50));
     await writer.abort(new Error("stop"));
-    expect(t.events).toEqual([]); // no single(), no start(), no abort()
+    expect(t.events).toEqual([]); // no put(), no start(), no abort()
   });
 
   it("aborting after escalation cancels the session", async () => {
@@ -237,7 +261,7 @@ describe("chunkedWritable: failure handling", () => {
 });
 
 describe("writeChunked (buffered bodies)", () => {
-  it("small buffers go through single()", async () => {
+  it("small buffers go through put()", async () => {
     const t = makeTarget();
     await writeChunked(t.target, Buffer.from(pattern(80)));
     expect(t.events).toEqual(["single:80"]);
@@ -399,7 +423,7 @@ describe("chunkedWritable: aborting through the signal", () => {
   it("waits for the cancel before a write after the abort rejects", async () => {
     const t = makeTarget();
     let cancelled = false;
-    t.target.abort = async () => {
+    t.target.chunks.abort = async () => {
       await new Promise((r) => setTimeout(r, 20));
       cancelled = true;
     };

@@ -1,6 +1,8 @@
 // WebCrypto-based primitives so request signing works in any runtime
 // (browsers, Cloudflare Workers, Bun, Node) without `node:crypto`.
 
+import { invalidConfig } from "./config.ts";
+
 const enc = new TextEncoder();
 
 // Uint8Array -> BufferSource. Safe at runtime; works around the strict
@@ -52,19 +54,25 @@ export async function hmacSha256(
 
 // Import a PKCS#8 PEM private key (as used by GCS service accounts) for RSA signing.
 export async function importRsaPkcs8(pem: string): Promise<CryptoKey> {
-  const der = base64ToBytes(
-    pem
-      .replace(/-----BEGIN [^-]+-----/, "")
-      .replace(/-----END [^-]+-----/, "")
-      .replace(/\s+/g, ""),
-  );
-  return crypto.subtle.importKey(
-    "pkcs8",
-    src(der),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  try {
+    const der = base64ToBytes(
+      pem
+        .replace(/-----BEGIN [^-]+-----/, "")
+        .replace(/-----END [^-]+-----/, "")
+        .replace(/\s+/g, ""),
+    );
+    return await crypto.subtle.importKey(
+      "pkcs8",
+      src(der),
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+  } catch {
+    return invalidConfig(
+      'The GCS private key is not valid. It has to be the whole "private_key" of the JSON file, without the quotes around it',
+    );
+  }
 }
 
 export async function rsaSha256(

@@ -32,9 +32,10 @@ export const origin = (what: string, url: string = ""): string => {
   return url.replace(/\/+$/, "");
 };
 
-/** Like origin(), but it can also be a path within the current site. */
+/** Like origin(), but it can also be a path within the current site, where "/"
+ * is its root. */
 export const publicOrigin = (what: string, url: string = ""): string =>
-  /^\/[^\s?#]*$/.test(url) ? url.replace(/\/+$/, "") : origin(what, url);
+  /^\/[^\s?#]*$/.test(url) ? url.replace(/\/+$/, "") || "/" : origin(what, url);
 
 export interface Keys {
   id?: string;

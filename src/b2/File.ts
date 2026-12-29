@@ -5,8 +5,9 @@ import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { abortable, type ReadOptions } from "../lib/abort.ts";
 import { retry, type Http, type SendOptions } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
-import { BaseFile, type FileContext } from "../lib/base.ts";
-import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
+import { BaseFile } from "../lib/BaseFile.ts";
+import type { FileContext } from "../lib/context.ts";
+import { PART_SIZE, type ChunkedUpload } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 import type { B2Auth, B2Session } from "./session.ts";
 
@@ -67,6 +68,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     const auth = await this.#auth(signal);
     const res = await this.#http.get(auth.apiBase + query, {
       signal,
+      tries: 1,
       what: "upload url",
     });
     return (await res.json()) as B2UploadAuth;
@@ -81,23 +83,26 @@ export class B2File extends BaseFile<B2Context, string, null> {
     signal?: AbortSignal,
   ): Promise<string> {
     const sha1 = await sha1hex(data);
-    await retry(async () => {
-      const auth = await this.#uploadAuth(query, signal);
-      const res = await this.#http.post(auth.uploadUrl, {
-        // The URL's own token replaces the account's.
-        auth: false,
-        body: data,
-        headers: {
-          Authorization: auth.authorizationToken,
-          "X-Bz-Content-Sha1": sha1,
-          "Content-Length": String(data.length),
-          ...headers,
-        },
-        signal,
-        what: "upload",
-      });
-      await res.json();
-    }, signal);
+    await retry(
+      async () => {
+        const auth = await this.#uploadAuth(query, signal);
+        const res = await this.#http.post(auth.uploadUrl, {
+          // The URL's own token replaces the account's.
+          auth: false,
+          body: data,
+          headers: {
+            Authorization: auth.authorizationToken,
+            "X-Bz-Content-Sha1": sha1,
+            "Content-Length": String(data.length),
+            ...headers,
+          },
+          signal,
+          what: "upload",
+        });
+        await res.json();
+      },
+      { signal },
+    );
     return sha1;
   }
 
@@ -163,9 +168,9 @@ export class B2File extends BaseFile<B2Context, string, null> {
 
   // B2 large-file upload: b2_start_large_file → b2_upload_part × n →
   // b2_finish_large_file, cancelling on failure so no orphan parts remain.
-  protected target(
+  protected chunks(
     options: WriteOptions,
-  ): ChunkedTarget<{ fileId: string }, string> {
+  ): ChunkedUpload<{ fileId: string }, string> {
     // Built up front, so bad metadata fails before any request is sent.
     const fileInfo = this.#fileInfo(options);
     return {
@@ -175,7 +180,6 @@ export class B2File extends BaseFile<B2Context, string, null> {
         const auth = await this.#auth(options.signal);
         return Math.max(auth.absoluteMinimumPartSize, PART_SIZE);
       },
-      single: (data) => this.put(data, options),
       start: async () => {
         const auth = await this.#auth(options.signal);
         const res = await this.#api(
@@ -201,7 +205,8 @@ export class B2File extends BaseFile<B2Context, string, null> {
         const res = await this.#api(
           "b2_finish_large_file",
           { fileId: ctx.fileId, partSha1Array: parts },
-          { signal: options.signal },
+          // With any other failure it may be finished, and B2 would refuse it.
+          { signal: options.signal, tries: 5, retryOn: [429, 503] },
         );
         await res.json();
       },
@@ -233,23 +238,19 @@ export class B2File extends BaseFile<B2Context, string, null> {
     // stops the path resolving and keeps the history for lifecycle rules.
     // A move relies on this too: it must never destroy history that removing
     // the same file would have kept.
-    await retry(async () => {
-      const res = await this.#api(
-        "b2_hide_file",
-        { bucketId: auth.bucketId, fileName: this.path },
-        { signal: opts?.signal, raw: true },
-      );
-      if (res.ok) return;
-      // Already hidden, or never there: a no-op, and no second hide marker
-      const { code } = (await res
-        .clone()
-        .json()
-        .catch(() => ({}))) as {
-        code?: string;
-      };
-      if (!/already_hidden|file_not_present|no_such_file/.test(code ?? ""))
-        await this.check(res, "b2_hide_file");
-    }, opts?.signal);
+    const res = await this.#api(
+      "b2_hide_file",
+      { bucketId: auth.bucketId, fileName: this.path },
+      { signal: opts?.signal, tries: 5, raw: true },
+    );
+    if (res.ok) return;
+    // Already hidden, or never there: a no-op, and no second hide marker
+    const { code = "" } = (await res
+      .clone()
+      .json()
+      .catch(() => ({}))) as { code?: string };
+    if (!/already_hidden|file_not_present|no_such_file/.test(code))
+      await this.check(res, "b2_hide_file");
   }
 
   protected async canonicalUrl() {

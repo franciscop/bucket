@@ -7,6 +7,15 @@ import type {
   Bucket,
   BucketFile,
   B2Bucket,
+  AzureConfig,
+  B2Config,
+  BucketError,
+  FailedFile,
+  FSConfig,
+  GCSConfig,
+  MemoryConfig,
+  R2Config,
+  S3Config,
   FSBucket,
   S3Bucket,
 } from "../src/index.ts";
@@ -97,3 +106,35 @@ new Blob([await S3("b").file("a.bin").bytes()]);
 // The Node streams are the real ones, not only their shared interface.
 S3("b").file("a.bin").nodeReadable().destroy();
 S3("b").file("a.bin").nodeWritable().destroy();
+
+// The chunks have a type, and so does what goes in.
+const chunk = await file.stream().getReader().read();
+if (chunk.value) new Blob([chunk.value.subarray(1)]);
+void file.writable().getWriter().write("x");
+void file.writable().getWriter().write(new Uint8Array(1));
+// @ts-expect-error Not a chunk
+void file.writable().getWriter().write(1);
+
+// A copy, a move or a rename in the same bucket can still be signed.
+export async function destinations() {
+  const from = S3("b").file("a");
+  const signed: string[] = await Promise.all([
+    (await from.copyTo("b")).signedUrl(),
+    (await from.moveTo("b")).signedUrl(),
+    (await from.rename("b")).signedUrl(),
+  ]);
+  const never: null = await (await from.copyTo(B2("b").file("a"))).uploadUrl();
+  return [signed, never];
+}
+
+export type Configs = [
+  AzureConfig,
+  B2Config,
+  FSConfig,
+  GCSConfig,
+  MemoryConfig,
+  R2Config,
+  S3Config,
+];
+export const failures = (err: BucketError): FailedFile[] | undefined =>
+  err.failed;

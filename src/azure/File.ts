@@ -7,8 +7,9 @@ import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import type { Authorizer, Http } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
-import { BaseFile, type FileContext } from "../lib/base.ts";
-import { PART_SIZE, type ChunkedTarget } from "../lib/chunkedWritable.ts";
+import { BaseFile } from "../lib/BaseFile.ts";
+import type { FileContext } from "../lib/context.ts";
+import { PART_SIZE, type ChunkedUpload } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -85,7 +86,7 @@ export class AzureFile extends BaseFile<AzureContext> {
   // Azure block upload: Put Block × n, then Put Block List to commit. There
   // is no server-side session to open or abort; uncommitted blocks are
   // garbage-collected by Azure after about a week.
-  protected target(options: WriteOptions): ChunkedTarget<string[], string> {
+  protected chunks(options: WriteOptions): ChunkedUpload<null, string> {
     // Random, or two uploads at once would replace each other's blocks. Azure
     // needs all the ids for a file to have the same length, always 6 bytes here.
     const upload = crypto.getRandomValues(new Uint8Array(4));
@@ -95,19 +96,17 @@ export class AzureFile extends BaseFile<AzureContext> {
     const headers = this.#blobHeaders(options);
     return {
       partSize: PART_SIZE,
-      single: (data) => this.put(data, options),
-      start: async () => [],
-      part: async (ids, n, data) => {
+      start: async () => null,
+      part: async (_, n, data) => {
         const id = blockId(n);
         const res = await this.#http.put(
           this.#url(this.path, { comp: "block", blockid: id }),
           { body: data, signal: options.signal, what: "block" },
         );
         await res.text();
-        ids.push(id);
         return id;
       },
-      finish: async (ids) => {
+      finish: async (_, ids) => {
         const res = await this.#http.put(
           this.#url(this.path, { comp: "blocklist" }),
           {
@@ -130,7 +129,6 @@ export class AzureFile extends BaseFile<AzureContext> {
         await this.check(res, "block commit");
         await res.text();
       },
-      abort: async () => {},
     };
   }
 

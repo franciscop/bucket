@@ -94,6 +94,10 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(info.type).toBe(bucket.type);
       });
 
+      it("describes the whole bucket from a folder", async () => {
+        expect(await bucket.folder("a/b").info()).toEqual(await bucket.info());
+      });
+
       it("can list files", async () => {
         const files = await bucket.list();
         expect(Array.isArray(files)).toBe(true);
