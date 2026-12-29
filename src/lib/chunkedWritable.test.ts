@@ -348,6 +348,20 @@ describe("chunkedWritable: chunks of any size", () => {
       }
   });
 
+  it("sends the same bytes with random sizes", async () => {
+    for (let run = 0; run < 200; run++) {
+      const max = [3, 10, 1000, 70_000][run % 4];
+      const chunks = Array.from({ length: 30 }, (_, i) =>
+        pattern(Math.floor(Math.random() * max), i * 7),
+      );
+      const t = makeTarget(run % 3 ? max * 5 : 10_000_000);
+      await pump(chunkedWritable(t.target), chunks);
+      const sent = t.getSingle() ?? Buffer.concat(t.buffers);
+      const sizes = chunks.map((chunk) => chunk.length).join();
+      expect(Buffer.compare(sent, Buffer.concat(chunks)), sizes).toBe(0);
+    }
+  });
+
   it("does not hold more memory than a small file needs", async () => {
     const t = makeTarget();
     await pump(chunkedWritable(t.target), [pattern(10)]);

@@ -91,12 +91,12 @@ class Chunker<Ctx, Part> {
       this.#used += piece.length;
       this.#size += piece.length;
       from += piece.length;
-    }
-    if (this.#pending.length)
+      // Each time, since a chunk can end in another block.
       this.#pending[this.#pending.length - 1] = this.#block.subarray(
         0,
         this.#used,
       );
+    }
   }
 
   async write(chunk: Uint8Array): Promise<void> {

@@ -254,12 +254,11 @@ var Chunker = class {
       this.#used += piece.length;
       this.#size += piece.length;
       from += piece.length;
-    }
-    if (this.#pending.length)
       this.#pending[this.#pending.length - 1] = this.#block.subarray(
         0,
         this.#used
       );
+    }
   }
   async write(chunk) {
     const partSize = await this.#resolvePartSize();

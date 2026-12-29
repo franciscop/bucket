@@ -51,3 +51,17 @@ export async function caught(fn: () => unknown): Promise<any> {
   }
   return null;
 }
+
+/** Chunks with random bytes and sizes, like the ones of a network. */
+export const randomChunks = (max: number, count: number) =>
+  Array.from({ length: count }, () =>
+    crypto.getRandomValues(new Uint8Array(1 + Math.floor(Math.random() * max))),
+  );
+
+export const chunkStream = (chunks: Uint8Array[]) =>
+  new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });

@@ -10,6 +10,7 @@ import {
   textToWebStream,
 } from "./utils.ts";
 import buckets from "./buckets.ts";
+import { chunkStream, randomChunks } from "./helpers.ts";
 
 const streamOf = (...chunks: unknown[]) =>
   new ReadableStream({
@@ -689,6 +690,17 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
     // ── Large / chunked uploads ───────────────────────────────────────────────
 
     describe("large uploads (chunked)", () => {
+      it("keeps every byte of a stream with chunks of any size", async () => {
+        for (const max of [10, 1000, 65536]) {
+          const chunks = randomChunks(max, 40);
+          const file = bucket.file(testFile("bin"));
+          await file.write(chunkStream(chunks));
+          const data = Buffer.from(await file.bytes());
+          expect(data.equals(Buffer.concat(chunks))).toBe(true);
+          await file.remove();
+        }
+      });
+
       // 17 MiB streamed crosses the 8 MiB internal part size twice, so this
       // exercises the provider's chunked upload path (multipart / blocks /
       // resumable) over three parts, driven by the real stream machinery.
