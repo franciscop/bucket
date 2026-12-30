@@ -1,6 +1,8 @@
 // Google can keep only the start of a chunk, and says how much in each reply.
 import { GCS, Memory } from "../src/index.ts";
-import { caught, mockFetch, restoreFetch } from "./helpers.ts";
+import { caught, mockFetch, restoreFetch, skipWaits } from "./helpers.ts";
+
+skipWaits();
 
 const MB = 1 << 20;
 const file = () => GCS("b", { anonymous: true }).file("big.bin");

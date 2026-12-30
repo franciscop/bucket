@@ -7,7 +7,10 @@ import {
   makeResponse,
   mockFetch,
   restoreFetch,
+  skipWaits,
 } from "./helpers.ts";
+
+skipWaits();
 
 const keys = { id: "x", secret: "y" };
 const make = {

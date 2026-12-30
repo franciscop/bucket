@@ -6,6 +6,7 @@ import {
   makeResponse,
   mockFetch,
   restoreFetch,
+  skipWaits,
 } from "./helpers.ts";
 
 const s3 = () => S3("b", { id: "x", secret: "y", url: "https://s3.example" });
@@ -14,15 +15,7 @@ const large = new Uint8Array(9 * 1024 * 1024);
 
 describe("trying again", () => {
   restoreFetch();
-  const { setTimeout } = globalThis;
-  beforeEach(() => {
-    // Except the limit of a login.
-    globalThis.setTimeout = ((fn: () => void, ms: number) =>
-      setTimeout(fn, ms === 30_000 ? ms : 0)) as typeof globalThis.setTimeout;
-  });
-  afterEach(() => {
-    globalThis.setTimeout = setTimeout;
-  });
+  skipWaits();
 
   it("removes the files on S3 after a 503", async () => {
     let calls = 0;

@@ -24,6 +24,23 @@ export function restoreFetch(): void {
   });
 }
 
+/** Skips the waits between retries in the current suite, for the tests that do
+ * not check how long they are. */
+export function skipWaits(): void {
+  const { setTimeout } = globalThis;
+  beforeEach(() => {
+    // Not the short ones of the tests, nor the limit of a login.
+    globalThis.setTimeout = ((fn: () => void, ms = 0) =>
+      setTimeout(
+        fn,
+        ms < 100 || ms === 30_000 ? ms : 0,
+      )) as typeof globalThis.setTimeout;
+  });
+  afterEach(() => {
+    globalThis.setTimeout = setTimeout;
+  });
+}
+
 export function makeResponse(
   body: string | null,
   status = 200,

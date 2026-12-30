@@ -2,7 +2,14 @@
 // error shape are asserted here rather than seven times.
 import BucketError from "./BucketError.ts";
 import { Http, checkStatus } from "./http.ts";
-import { makeResponse, mockFetch, restoreFetch } from "../../test/helpers.ts";
+import {
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+  skipWaits,
+} from "../../test/helpers.ts";
+
+skipWaits();
 
 const http = () =>
   new Http({

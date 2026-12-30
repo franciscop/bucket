@@ -6,7 +6,10 @@ import {
   makeResponse,
   mockFetch,
   restoreFetch,
+  skipWaits,
 } from "./helpers.ts";
+
+skipWaits();
 
 const s3 = () => S3("b", { id: "x", secret: "y" });
 const error = (code: string) =>

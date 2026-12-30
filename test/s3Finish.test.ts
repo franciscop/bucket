@@ -1,6 +1,14 @@
 // The last request of a large upload: failing there discards everything sent.
 import { R2, S3 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+  skipWaits,
+} from "./helpers.ts";
+
+skipWaits();
 
 const keys = { id: "x", secret: "y", url: "https://s3.example" };
 const SIZE = 9 * 1024 * 1024;

@@ -6,7 +6,10 @@ import {
   makeResponse,
   mockFetch,
   restoreFetch,
+  skipWaits,
 } from "./helpers.ts";
+
+skipWaits();
 
 const json = (data: unknown, headers = {}) =>
   makeResponse(JSON.stringify(data), 200, headers);

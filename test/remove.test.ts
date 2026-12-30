@@ -10,7 +10,10 @@ import {
   makeResponse,
   mockFetch,
   restoreFetch,
+  skipWaits,
 } from "./helpers.ts";
+
+skipWaits();
 
 const keys = { id: "x", secret: "my-secret" };
 const perFile = {

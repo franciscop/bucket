@@ -3,7 +3,14 @@
 
 import S3 from "./index.ts";
 import BucketError from "../lib/BucketError.ts";
-import { caught, makeResponse, mockFetch } from "../../test/helpers.ts";
+import {
+  caught,
+  makeResponse,
+  mockFetch,
+  skipWaits,
+} from "../../test/helpers.ts";
+
+skipWaits();
 
 // All tests use mocked fetch, no real credentials needed.
 

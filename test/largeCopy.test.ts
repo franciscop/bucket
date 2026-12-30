@@ -1,6 +1,14 @@
 // S3 refuses to copy over 5 GB at once, so those are copied in parts.
 import { R2, S3 } from "../src/index.ts";
-import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+  skipWaits,
+} from "./helpers.ts";
+
+skipWaits();
 
 const GB = 1024 ** 3;
 const keys = { id: "x", secret: "y", url: "https://s3.example" };
@@ -116,20 +124,13 @@ for (const [name, make] of Object.entries({ S3, R2 }))
     });
 
     it("sends a part up to 5 times", async () => {
-      const { setTimeout } = globalThis;
-      globalThis.setTimeout = ((fn: () => void) =>
-        setTimeout(fn, 0)) as typeof globalThis.setTimeout;
-      try {
-        const { count } = serve({
-          size: 5.5 * GB,
-          part: (n) => (n === 2 ? error("SlowDown", 503) : null),
-        });
-        const err = await caught(() => file().copyTo("copy.mp4"));
-        expect(err.status).toBe(503);
-        expect(count("part") - 5).toBe(5);
-      } finally {
-        globalThis.setTimeout = setTimeout;
-      }
+      const { count } = serve({
+        size: 5.5 * GB,
+        part: (n) => (n === 2 ? error("SlowDown", 503) : null),
+      });
+      const err = await caught(() => file().copyTo("copy.mp4"));
+      expect(err.status).toBe(503);
+      expect(count("part") - 5).toBe(5);
     });
 
     it("cleans up and keeps the source when a part fails", async () => {

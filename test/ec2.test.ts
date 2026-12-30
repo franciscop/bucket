@@ -25,6 +25,14 @@ const lost = (init?: RequestInit) =>
 
 describe("an EC2 machine that does not answer", () => {
   restoreFetch();
+  // The limit of each request, without waiting for all of it.
+  const { timeout } = AbortSignal;
+  beforeEach(() => {
+    AbortSignal.timeout = (ms) => timeout.call(AbortSignal, ms / 100);
+  });
+  afterEach(() => {
+    AbortSignal.timeout = timeout;
+  });
 
   it("gets the keys without the token", async () => {
     const paths: string[] = [];
@@ -37,7 +45,7 @@ describe("an EC2 machine that does not answer", () => {
     });
     expect(await S3("b").file("a.txt").text()).toBe("hello");
     expect(paths).toEqual(["/latest/api/token", ROLES, ROLES + "app"]);
-  }, 10_000);
+  });
 
   it("says what to change when the token is required", async () => {
     mockFetch(async (url, init) =>
@@ -48,12 +56,12 @@ describe("an EC2 machine that does not answer", () => {
     const err = await caught(() => S3("b").file("a.txt").text());
     expect(err).toMatchObject({ code: "UNAUTHORIZED", status: 401 });
     expect(err.message).toContain("hop limit");
-  }, 10_000);
+  });
 
   it("stops waiting when it is not an EC2 machine", async () => {
     mockFetch(async (_, init) => lost(init));
     const err = await caught(() => S3("b").file("a.txt").text());
     expect(err.code).toBe("NETWORK");
     expect(err.message).toContain("AWS_ACCESS_KEY_ID");
-  }, 10_000);
+  });
 });
