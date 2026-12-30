@@ -10,7 +10,7 @@ import chunkedWritable, {
   type ChunkedUpload,
   type Uploader,
 } from "./chunkedWritable.ts";
-import { isFile, toBody } from "./content.ts";
+import { isFile, isJson, toBody } from "./content.ts";
 import { assertType } from "./contentType.ts";
 import { hide, type FileContext } from "./context.ts";
 import { expiresIn } from "./expires.ts";
@@ -262,6 +262,11 @@ export abstract class BaseFile<
   ): Promise<WriteOptions> {
     if (file instanceof Blob || file instanceof Response)
       return { ...options, type: this.meta(options, file).type ?? undefined };
+    if (isJson(file))
+      return {
+        ...options,
+        type: this.meta(options).type ?? "application/json",
+      };
     if (!isFile(file)) return options;
     if (!this.storesMeta) return options;
     if (file instanceof BaseFile && !file.storesMeta) return options;

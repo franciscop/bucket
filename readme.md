@@ -44,6 +44,8 @@ First install the library:
 npm install bucket
 ```
 
+It is an ES module, so load it with `import`. TypeScript has to be 5.7 or later.
+
 Then decide which bucket you're going to use, and grab its credentials. Put them in a gitignored `.env`, let's say S3, so put these variables:
 
 ```sh
@@ -79,12 +81,12 @@ const bucket = S3("bucket-name", {
 });
 ```
 
-To use it, see the next section [Bucket API](#bucket-api), but here's a quick example reading and writing a JSON file:
+To use it, see the next section [Bucket API](#bucket-api), but here's a quick example writing and reading a JSON file:
 
 ```ts
-const data = await bucket.file("test.json").json();
-// data is a JS object here, since we're parsing it as .json()
-await bucket.file("output.json").write(JSON.stringify(data));
+await bucket.file("user.json").write({ name: "Alice" });
+const user = await bucket.file("user.json").json();
+console.log(user.name); // "Alice"
 ```
 
 ## Bucket API
@@ -372,6 +374,7 @@ Writes the body under a random file name, resolving to the new file:
 ```js
 await bucket.create(body);
 await bucket.create(body, { type: "image/png" });
+await bucket.create({ name: "Alice" }); // as JSON
 ```
 
 The name is a 21-character alphanumeric id, unique enough that you never need to check for collisions. Everything else works like [`file.write()`](#filewritebody-options), including the options. Combine it with [`.folder()`](#folder) to choose where it goes:
@@ -384,7 +387,7 @@ await db.user.update({ avatar: file.path });
 
 To store what others upload, always pass a `type` that you checked. Without it, the name of their file decides the extension and the type, which could be a web page. See [Accept an upload](#accept-an-upload).
 
-The extension comes from `type` when you pass one, and there is none if the type is not [in the list](#file-types). Without a `type`, it comes from a name the body carries of its own, which means a `File` or a file from any bucket. A body with neither (a string, a `Buffer`, a bare `Blob`, a stream) gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
+The extension comes from `type` when you pass one, and there is none if the type is not [in the list](#file-types). Without a `type`, it comes from a name the body carries of its own, which means a `File` or a file from any bucket, and it is `.json` for objects and arrays. A body with neither (a string, a `Buffer`, a bare `Blob`, a stream) gets an id with no extension, since guessing one from the bytes would be wrong as often as right.
 
 ```js
 await bucket.create(stream, { type: "image/png" }); // fO0k2lRz8qWpAx3cVbNmY.png
@@ -629,6 +632,7 @@ Writes content to the file, replacing anything already there:
 
 ```js
 await file.write("hello world"); // string
+await file.write({ name: "Alice" }); // object or array, as JSON
 await file.write(new Uint8Array([1, 2, 3])); // Buffer, ArrayBuffer, any binary type
 await file.write(blob); // Blob or File
 await file.write(await fetch(url)); // the body of a Response, streamed
@@ -636,7 +640,9 @@ await file.write(stream); // web ReadableStream or Node.js Readable
 await file.write(bucket.file("original.txt")); // another BucketFile (copies it)
 ```
 
-Streams can contain bytes or strings, which are stored as UTF-8. Anything else, whether in a stream or as the content itself, throws a `BucketError` with code `"INVALID_CONTENT"`. Call `JSON.stringify()` on objects first.
+Plain objects and arrays are written with `JSON.stringify()`, with the type `application/json` unless the file extension or the `type` option says otherwise. They cannot have files or other binary data in them. Read them back with [`.json()`](#filejson).
+
+Streams can contain bytes or strings, which are stored as UTF-8. Anything else, like `null`, a number, a `Map` or an instance of your own class, throws a `BucketError` with code `"INVALID_CONTENT"`.
 
 A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file.
 
@@ -940,7 +946,19 @@ await fetch(url, { method: "PUT", body: fileInput.files[0] });
 
 The browser blocks this unless the bucket allows it. In the CORS settings of your provider, allow the `PUT` method and the `Content-Type` header from the origin of your site, like `https://example.com`. On Azure, allow the `x-ms-blob-type` header as well.
 
-Until it expires, the URL can be used many times, to store any content of any size and type in that path. Check the `size` and `type` with [`.info()`](#fileinfo) before you use the file or show it to others.
+Until it expires, the URL can be used many times, to store any content of any size and type in that path. That includes replacing the file after you check it, so copy it to a path of your own first, and only check and use the copy:
+
+```js
+const upload = bucket.file(`uploads/${id}.jpg`); // the one with the uploadUrl()
+const photo = await upload.copyTo(`/photos/${id}.jpg`);
+const { size, type } = await photo.info();
+if (type !== "image/jpeg" || size > 10 * 1024 * 1024) {
+  await photo.remove();
+  throw new Error("Not a valid photo");
+}
+```
+
+The one in `uploads/` can be written again until the URL expires, so delete that folder later, for example with a lifecycle rule.
 
 Azure also requires a header saying which kind of blob to create:
 
@@ -1123,7 +1141,7 @@ const bucket = R2("my-bucket", {
 });
 ```
 
-The endpoint is derived from `account`: `https://<account>.r2.cloudflarestorage.com/my-bucket`. Pass `url` instead for a custom endpoint or an emulator, without the bucket name, which gets appended. For a bucket with a jurisdiction the `url` is `https://<account>.eu.r2.cloudflarestorage.com`. Giving both is fine if they agree; if they disagree, or if neither is set, the constructor throws a `BucketError` with code `"INVALID_CONFIG"`.
+The endpoint is derived from `account`: `https://<account>.r2.cloudflarestorage.com/my-bucket`. Pass `url` instead for a custom endpoint, without the bucket name, which gets appended. For a bucket with a jurisdiction the `url` is `https://<account>.eu.r2.cloudflarestorage.com`. Giving both is fine if they agree; if they disagree, or if neither is set, the constructor throws a `BucketError` with code `"INVALID_CONFIG"`.
 
 R2's storage endpoint is never publicly readable, so `file.publicUrl()` returns `null` unless you set `publicUrl` to the bucket's public domain (the `r2.dev` subdomain or a custom domain configured in Cloudflare):
 
@@ -1171,6 +1189,8 @@ The credentials are the first of these that is available:
 | `privateKey`  | `GCS_PRIVATE_KEY`                |
 | credentials   | `GOOGLE_APPLICATION_CREDENTIALS` |
 | `publicUrl`   | `GCS_PUBLIC_URL`                 |
+
+Give the service account the "Storage Object User" role on the bucket. With "Storage Object Creator" it can write new files, but not overwrite them. On Compute Engine, the virtual machine also needs the "Read Write" or the "Full" scope for Storage, since by default it can only read.
 
 Signing uses the private key directly, so `signedUrl()` and `uploadUrl()` return `null` under the metadata server. The user credentials written by `gcloud auth application-default login` are not supported, since they have no private key: `GOOGLE_APPLICATION_CREDENTIALS` has to point to a service-account JSON file.
 
@@ -1373,6 +1393,8 @@ export default {
 
 Leave SVG out of the list, since it can contain scripts too. The content can still be something else, but browsers will not run it as a page.
 
+`req.formData()` keeps the whole request in memory, so limit its size in your server, like with `maxRequestBodySize` in Bun. For large files, use one of the streaming examples below.
+
 ### Fastify uploads
 
 `@fastify/multipart` gives you each file as a Node stream in `part.file`, so it never has to fit in memory:
@@ -1392,10 +1414,10 @@ const fail = (statusCode, message) => {
 
 app.register(multipart, {
   attachFieldsToBody: "keyValues",
-  limits: { fileSize: 10 * 1024 * 1024 }, // 1 MB by default
+  limits: { files: 1, fileSize: 10 * 1024 * 1024 },
   async onFile(part) {
     const type = part.mimetype;
-    if (!IMAGES.includes(type)) {
+    if (part.fieldname !== "profile" || !IMAGES.includes(type)) {
       part.file.resume(); // Or the next request of this client can hang
       fail(415, "Not an image");
     }
@@ -1409,7 +1431,10 @@ app.register(multipart, {
 });
 
 app.post("/upload", async (req) => {
-  return { path: req.body.profile.path }; // req.body.profile is a BucketFile
+  const { profile } = req.body ?? {};
+  // Without a file, it is whatever the client wrote there
+  if (typeof profile?.info !== "function") fail(400, "Not an image");
+  return { path: profile.path }; // profile is a BucketFile
 });
 ```
 
@@ -1463,6 +1488,7 @@ function bucketStorage(bucket) {
 
 const upload = multer({
   storage: bucketStorage(bucket.folder("uploads")),
+  limits: { files: 1, fileSize: 10 * 1024 * 1024 },
   fileFilter(req, file, callback) {
     callback(null, IMAGES.includes(file.mimetype));
   },
@@ -1471,6 +1497,11 @@ const upload = multer({
 app.post("/upload", upload.single("profile"), (req, res) => {
   if (!req.file) return res.status(400).send("Not an image");
   res.json({ path: req.file.path }); // req.file.bucketFile is the BucketFile
+});
+
+app.use((error, req, res, next) => {
+  if (error.code !== "LIMIT_FILE_SIZE") return next(error);
+  res.status(413).send("The image is too large");
 });
 ```
 
@@ -1481,14 +1512,18 @@ The same engine works with NestJS, whose `FileInterceptor` takes a Multer `stora
 Formidable's `fileWriteStreamHandler` has to return a `Writable` synchronously, so bridge it with a `PassThrough` and keep the upload's promise on the file that Formidable hands you:
 
 ```js
-import formidable from "formidable";
+import formidable, { multipart } from "formidable";
 import { PassThrough } from "node:stream";
 
 const IMAGES = ["image/png", "image/jpeg", "image/webp"];
 const uploads = bucket.folder("uploads");
 
 const form = formidable({
-  filter: (part) => IMAGES.includes(part.mimetype),
+  enabledPlugins: [multipart], // The others skip the filter
+  maxFiles: 1,
+  maxFileSize: 10 * 1024 * 1024,
+  filter: ({ name, mimetype }) =>
+    name === "profile" && IMAGES.includes(mimetype),
   fileWriteStreamHandler(file) {
     const stream = new PassThrough();
     file.bucketFile = uploads.create(stream, { type: file.mimetype });
@@ -1503,7 +1538,7 @@ const profile = await files.profile[0].bucketFile;
 console.log(profile.path); // "uploads/81K2ladhL1tVdNrDvhPLR.png"
 ```
 
-Putting the promise on `file` rather than on a variable outside the handler keeps each upload tied to its own field, so a form with several files works unchanged. Await every one of them, since that is where you see the ones that failed.
+Putting the promise on `file` rather than on a variable outside the handler keeps each upload tied to its own field, so for a form with several files you only have to raise `maxFiles` and accept their names in `filter`. Await every one of them, since that is where you see the ones that failed.
 
 ### Large file uploads
 
@@ -1685,10 +1720,10 @@ mimes.xyz; // undefined
 The extensions are in lowercase and without the dot. If yours is missing, add it when your app starts, and every bucket will use it:
 
 ```js
-mimes.usdz = "model/vnd.usdz+zip";
+mimes.dwg = "image/vnd.dwg";
 
-await bucket.file("chair.usdz").write(model); // stored as model/vnd.usdz+zip
-await bucket.create(model, { type: "usdz" }); // the same, as fO0k2lRz8qWpAx3cVbNmY.usdz
+await bucket.file("house.dwg").write(drawing); // stored as image/vnd.dwg
+await bucket.create(drawing, { type: "dwg" }); // the same, as fO0k2lRz8qWpAx3cVbNmY.dwg
 ```
 
 ### Zip files
@@ -1752,7 +1787,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the fil
 
 - `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it rather than on its first request, and for an invalid `expires`. `"INVALID_CONTENT"` means the body, type or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
+- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it, and for an invalid `expires`. What can only be known by logging in fails on the first request, like a Backblaze key that needs a bucket name. `"INVALID_CONTENT"` means the body, type or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
@@ -1803,7 +1838,7 @@ Backblaze B2 is always versioned, so it hides instead of deleting even when you 
 
 ### Can I cancel an operation?
 
-Yes. Every method that does I/O takes an `AbortSignal`, and an aborted operation rejects rather than resolving:
+Yes. Every method that reads, writes or lists takes an `AbortSignal`, and an aborted operation rejects rather than resolving. The ones that create a URL, like `signedUrl()`, do not take it:
 
 ```js
 const controller = new AbortController();

@@ -1,5 +1,5 @@
 import { env } from "../lib/env.ts";
-import { loginError, request } from "../lib/http.ts";
+import { oauthError, request } from "../lib/http.ts";
 
 const RESOURCE = "resource=https://storage.azure.com/";
 
@@ -29,10 +29,10 @@ export async function fetchIdentityToken(
   const [url, headers] = tokenRequest(clientId);
   const res = await request("Azure", "identity token", url, { headers });
   if (!res.ok)
-    throw loginError(
+    throw await oauthError(
       "Azure",
-      "Azure Managed Identity token fetch failed: " + res.status,
-      res.status,
+      "Azure Managed Identity token fetch failed",
+      res,
     );
   const data = (await res.json()) as {
     access_token: string;

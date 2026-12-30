@@ -1,7 +1,7 @@
 import { Memory, mimes } from "../src/index.ts";
 
 describe("mimes", () => {
-  afterEach(() => delete mimes.usdz);
+  afterEach(() => delete mimes.dwg);
 
   it("has the type of each extension", () => {
     expect(mimes.png).toBe("image/png");
@@ -9,9 +9,9 @@ describe("mimes", () => {
   });
 
   it("can be extended, for every bucket", async () => {
-    const file = Memory().file("chair.usdz");
+    const file = Memory().file("house.dwg");
     expect((await (await file.write("x")).info())!.type).toBeNull();
-    mimes.usdz = "model/vnd.usdz+zip";
-    expect((await (await file.write("x")).info())!.type).toBe(mimes.usdz);
+    mimes.dwg = "image/vnd.dwg";
+    expect((await (await file.write("x")).info())!.type).toBe(mimes.dwg);
   });
 });

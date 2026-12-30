@@ -119,28 +119,38 @@ async function podKeys(url: string, region: string) {
   return readKeys(await get(url, { headers }), "container", region);
 }
 
+/** The machine answers at once, or never. In ms. */
+const MAX_WAIT = 3000;
+
 /** EC2, which needs a token of its own (IMDSv2) except on old setups. */
 async function machineKeys(region: string) {
   const imds = "http://169.254.169.254/latest";
   const roles = `${imds}/meta-data/iam/security-credentials/`;
   let headers: Record<string, string> = {};
+  let lost = false;
   try {
     const res = await get(`${imds}/api/token`, {
+      signal: AbortSignal.timeout(MAX_WAIT),
       method: "PUT",
       headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" },
     });
     if (res.ok) headers = { "X-aws-ec2-metadata-token": await res.text() };
-  } catch {}
-  const res = await get(roles, { headers }).catch((err) => {
+  } catch {
+    lost = true;
+  }
+  const signal = AbortSignal.timeout(MAX_WAIT);
+  const res = await get(roles, { headers, signal }).catch((err) => {
     throw new BucketError(
       'S3 needs an "id" and "secret" as options, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment, or a role when it runs on AWS',
-      { provider: "S3", code: err.code, cause: err },
+      { provider: "S3", code: "NETWORK", cause: err },
     );
   });
   if (!res.ok)
     throw loginError(
       "S3",
-      "No IAM role found. Is this an EC2 instance with an instance profile?",
+      lost && res.status === 401
+        ? "S3 could not get the token of this EC2 instance. In a container, set the metadata response hop limit of the instance to 2"
+        : "No IAM role found. Is this an EC2 instance with an instance profile?",
       res.status,
     );
   const role = (await res.text()).trim().split("\n")[0];

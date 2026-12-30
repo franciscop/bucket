@@ -117,3 +117,53 @@ describe("Azure Managed Identity", () => {
     expect((await login()).url).toEndWith("&client_id=my-id");
   });
 });
+
+describe("a login that is refused", () => {
+  restoreFetch();
+
+  it("gives the reason of the service", async () => {
+    mockFetch(async () =>
+      Response.json(
+        { error: "invalid_request", error_description: "Identity not found" },
+        { status: 400 },
+      ),
+    );
+    for (const make of [buckets.GCS, buckets.Azure]) {
+      const err = await caught(() => make().file("a.txt").text());
+      expect(err.code).toBe("UNAUTHORIZED");
+      expect(err.message).toEndWith(
+        ": 400 (invalid_request, Identity not found)",
+      );
+    }
+  });
+
+  it("works without a reason, and with one that is not JSON", async () => {
+    for (const body of ["", "<html>", "null", '{"error":{"a":1}}']) {
+      mockFetch(async () => new Response(body, { status: 403 }));
+      const err = await caught(() => buckets.Azure().file("a.txt").text());
+      expect(err.code).toBe("UNAUTHORIZED");
+      expect(err.message).toEndWith(": 403");
+    }
+  });
+
+  it("is not UNAUTHORIZED while Azure updates its service", async () => {
+    mockFetch(async () => new Response("", { status: 410 }));
+    const err = await caught(() => buckets.Azure().file("a.txt").text());
+    expect(err).toMatchObject({ code: "UNKNOWN", status: 410 });
+  });
+});
+
+describe("listing a folder with a space on Azure", () => {
+  restoreFetch();
+
+  it("sends it as %20, and a real + apart", async () => {
+    const urls: string[] = [];
+    mockFetch(async (url) => {
+      urls.push(url);
+      return new Response("<R/>");
+    });
+    const bucket = Azure("c", { account: "a", key: "eA==" });
+    await bucket.folder("my photos/a+b").list();
+    expect(urls[0]).toEndWith("prefix=my%20photos%2Fa%2Bb%2F");
+  });
+});

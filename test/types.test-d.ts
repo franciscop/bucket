@@ -59,6 +59,20 @@ void bucket.count(/./, { signal });
 void bucket.remove(/./, { signal });
 void bucket.create("x", { signal });
 
+// Objects and arrays, also the ones with an interface.
+interface User {
+  name: string;
+}
+declare const user: User;
+void file.write(user);
+void file.write([user, user]);
+void file.write(["a", "b"] as const);
+void bucket.create({ name: "Alice" });
+// @ts-expect-error It needs an await
+void file.write(Promise.resolve(user));
+// @ts-expect-error Not an object
+void file.write(5);
+
 // Every reader and stream is callable with no arguments at all.
 void file.text();
 void file.stream();
@@ -83,14 +97,13 @@ export async function providers() {
   const never: null = await b2.folder("a").file("a").uploadUrl(opts);
   const kept: string = await (await s3.create("x")).slice(0, 1).signedUrl(opts);
   const [listed] = await b2.list();
-  const path: string = fs.folder("a").path;
   // @ts-expect-error GCS has no key to sign with under the metadata server
   const maybe: string = await GCS("b").file("a").signedUrl(opts);
-  // @ts-expect-error Only the filesystem has it
-  void s3.path;
+  // @ts-expect-error Only the files have one
+  void fs.folder("a").path;
   // @ts-expect-error The internals are not public
   void s3.ctx;
-  return [any, names, always, never, kept, listed.path, path, maybe];
+  return [any, names, always, never, kept, listed.path, maybe];
 }
 
 // Changing them would point the handle to another file.

@@ -25,7 +25,7 @@ buckets["Memory"] = {
 
 // ── Real buckets: they hit the network or an emulator, so they are opt-in. ───
 // Set EXPENSIVE=true (plus the matching credentials / endpoint, see .env.sample)
-// to run them. Without EXPENSIVE only the FileSystem suite runs.
+// to run them. Without EXPENSIVE only FileSystem and Memory run.
 
 if (process.env.EXPENSIVE === "true") {
   if (

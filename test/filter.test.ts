@@ -8,6 +8,7 @@ import { join } from "node:path";
 
 import FileSystem from "../src/fs/index.ts";
 import { assertFilter, requireFilter } from "../src/lib/filter.ts";
+import { caught } from "./helpers.ts";
 
 const dirs: string[] = [];
 const freshBucket = () => {
@@ -48,23 +49,17 @@ describe("filter validation", () => {
   });
 
   it("names the alternatives, so the message is actionable", async () => {
-    try {
-      requireFilter(undefined);
-    } catch (err) {
-      const message = (err as Error).message;
-      expect(message).toContain(".remove(/./)");
-      expect(message).toContain(".folder(");
-      expect(message).toContain("RegExp");
-    }
+    const { message } = await caught(() => requireFilter(undefined));
+    expect(message).toContain(".remove(/./)");
+    expect(message).toContain(".folder(");
+    expect(message).toContain("RegExp");
   });
 
   it("is raised before any provider is involved", async () => {
-    try {
-      requireFilter("hello");
-    } catch (err) {
-      expect((err as { provider?: string }).provider).toBeUndefined();
-      expect((err as { status?: number }).status).toBeUndefined();
-    }
+    const err = await caught(() => requireFilter("hello"));
+    expect(err.code).toBe("INVALID_FILTER");
+    expect(err.provider).toBeUndefined();
+    expect(err.status).toBeUndefined();
   });
 });
 

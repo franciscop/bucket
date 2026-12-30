@@ -310,13 +310,19 @@ describe("B2 bucket resolution at auth", () => {
   it("explains that listBuckets is needed when the key lacks it", async () => {
     withAuth(login({ capabilities: ["listFiles"], buckets: null }));
     const bucket = Backblaze("test-bucket", CREDS);
-    await expect(bucket.info()).rejects.toThrow(/listBuckets/);
+    await expect(bucket.info()).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      message: expect.stringMatching(/listBuckets/),
+    });
   });
 
   it("asks for a bucket name when the key does not imply one", async () => {
     withAuth(UNRESTRICTED_AUTH);
     const bucket = Backblaze("", CREDS);
-    await expect(bucket.info()).rejects.toThrow(/needs a bucket name/);
+    await expect(bucket.info()).rejects.toMatchObject({
+      code: "INVALID_CONFIG",
+      message: expect.stringMatching(/needs a bucket name/),
+    });
   });
 
   it("says so when the bucket does not exist", async () => {
@@ -326,9 +332,10 @@ describe("B2 bucket resolution at auth", () => {
       return Promise.resolve(makeResponse("{}"));
     });
     const bucket = Backblaze("missing-bucket", CREDS);
-    await expect(bucket.info()).rejects.toThrow(
-      /"missing-bucket" does not exist/,
-    );
+    await expect(bucket.info()).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      message: expect.stringMatching(/"missing-bucket" does not exist/),
+    });
   });
 
   it("refuses a name the restricted key cannot access", async () => {
@@ -336,9 +343,10 @@ describe("B2 bucket resolution at auth", () => {
     // different buckets, so this must fail loudly instead.
     withAuth(AUTH_RESPONSE);
     const bucket = Backblaze("some-other-bucket", CREDS);
-    await expect(bucket.info()).rejects.toThrow(
-      /restricted to the bucket "test-bucket"/,
-    );
+    await expect(bucket.info()).rejects.toMatchObject({
+      code: "FORBIDDEN",
+      message: expect.stringMatching(/restricted to the bucket "test-bucket"/),
+    });
   });
 
   it("finds the bucket of a key for several", async () => {

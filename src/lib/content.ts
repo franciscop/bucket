@@ -1,6 +1,6 @@
 // What write() accepts, turned into bytes or into a web stream.
 import type { Readable } from "node:stream";
-import { asBytes } from "./bytes.ts";
+import { asBytes, toBytes } from "./bytes.ts";
 import BucketError from "./BucketError.ts";
 import { stream } from "./node.ts";
 import type { BucketFile, WriteContent } from "./types.ts";
@@ -12,6 +12,30 @@ const invalid = (message: string, cause?: unknown): never => {
 /** Whether it is a file, from this library or anything with its methods. */
 export const isFile = (content: unknown): content is BucketFile =>
   typeof (content as BucketFile)?.info === "function";
+
+/** Whether it is written as JSON: a list or an object without a class, also
+ * from another realm, like the ones that some test runners create. */
+export function isJson(content: unknown): boolean {
+  if (Array.isArray(content)) return true;
+  if (typeof content !== "object" || !content || isFile(content)) return false;
+  const proto = Object.getPrototypeOf(content);
+  return !proto || !Object.getPrototypeOf(proto);
+}
+
+function fromJson(content: object): Uint8Array {
+  // Most likely a mistake, like the whole `req.file` instead of its `buffer`.
+  for (const value of Object.values(content))
+    if (value instanceof Blob || (typeof value === "object" && asBytes(value)))
+      invalid("JSON cannot have binary data. Write each file on its own");
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(content);
+  } catch (err) {
+    invalid(`Could not write it as JSON: ${(err as Error).message}`, err);
+  }
+  // From an object with its own toJSON().
+  return toBytes(text ?? invalid("Could not write it as JSON"));
+}
 
 const isWebStream = (content: unknown): content is ReadableStream =>
   typeof (content as ReadableStream)?.pipeTo === "function";
@@ -38,9 +62,8 @@ function fromNode(content: Readable): ReadableStream {
       content.errored ?? undefined,
     );
   const { PassThrough, Readable, pipeline } = stream!;
-  if (content instanceof Readable)
-    return Readable.toWeb(content) as unknown as ReadableStream;
-  // Reading it directly would take one that was cut for a complete one.
+  // Not directly: toWeb() crashes with text that has to wait, can wait forever
+  // for a Duplex, and takes a cut stream of another library for a complete one.
   const source = new PassThrough({ objectMode: true });
   pipeline(content, source, () => {});
   return Readable.toWeb(source) as unknown as ReadableStream;
@@ -66,7 +89,8 @@ export async function toBody(
     return content;
   }
   if (stream && isNodeReadable(content)) return fromNode(content);
+  if (isJson(content)) return fromJson(content as object);
   return invalid(
-    "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
+    "write() needs a string, object, array, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
   );
 }

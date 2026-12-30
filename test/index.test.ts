@@ -587,9 +587,18 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await file.text()).toBe("before");
       });
 
+      it("writes objects and arrays as JSON", async () => {
+        const file = bucket.file(testFile("json"));
+        for (const data of [{ name: "Zoë", tags: [1, null] }, ["a", "b"]]) {
+          await file.write(data);
+          expect(await file.json()).toEqual(data);
+          expect((await file.info())!.type).toBe("application/json");
+        }
+      });
+
       it("rejects anything else as the content", async () => {
         const file = bucket.file(testFile());
-        for (const content of [1, { a: 1 }, new Date(), null, undefined])
+        for (const content of [1, new Date(), new Map(), null, undefined])
           await expect(file.write(content as never)).rejects.toMatchObject({
             code: "INVALID_CONTENT",
           });

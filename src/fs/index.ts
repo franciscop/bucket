@@ -18,8 +18,8 @@ export interface FSConfig {
 class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
   readonly type = "FS";
 
-  // OS directory of the current scope (the root plus the folder prefix).
-  get path(): string {
+  // The folder on the disk, including the path of any folder().
+  get #dir(): string {
     return node.path.join(this.ctx.root, this.ctx.prefix);
   }
 
@@ -50,14 +50,14 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
   // Null when the folder does not exist, or is a file.
   async #entries(attempt = 1): Promise<import("node:fs").Dirent[] | null> {
     try {
-      return await node.fsp.readdir(this.path, {
+      return await node.fsp.readdir(this.#dir, {
         recursive: true,
         withFileTypes: true,
       });
     } catch (err) {
       const { code } = err as NodeJS.ErrnoException;
       if (code !== "ENOENT" && code !== "ENOTDIR") return fsError(err);
-      const stat = await node.fsp.stat(this.path).catch(() => null);
+      const stat = await node.fsp.stat(this.#dir).catch(() => null);
       if (!stat?.isDirectory()) return null;
       // Node also fails when a subfolder is deleted while it reads.
       if (attempt >= 5) return fsError(err);
@@ -75,7 +75,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
         const dir =
           (d as unknown as { parentPath?: string }).parentPath ??
           (d as unknown as { path: string }).path;
-        const rel = node.path.relative(this.path, node.path.join(dir, d.name));
+        const rel = node.path.relative(this.#dir, node.path.join(dir, d.name));
         return prefix + rel.split(node.path.sep).join("/");
       });
     return { keys: keys.sort() };

@@ -121,8 +121,24 @@ export const loginError = (provider: string, message: string, status: number) =>
   new BucketError(message, {
     provider,
     status,
-    code: RETRIABLE.has(status) ? undefined : "UNAUTHORIZED",
+    // Azure answers 410 while it updates its service.
+    code: RETRIABLE.has(status) || status === 410 ? undefined : "UNAUTHORIZED",
   });
+
+/** The same for a login with OAuth, whose answer says what is wrong. */
+export async function oauthError(
+  provider: string,
+  message: string,
+  res: Response,
+): Promise<BucketError> {
+  const data = await res.json().catch(() => null);
+  const { error, error_description: details } = Object(data);
+  const reason = [error, details]
+    .filter((text) => text && typeof text === "string")
+    .join(", ");
+  const end = reason && ` (${reason.slice(0, 500)})`;
+  return loginError(provider, `${message}: ${res.status}${end}`, res.status);
+}
 
 /** Rethrows a failed connection as ABORTED or NETWORK. Without an abort, a
  * TimeoutError is the runtime's own limit. */

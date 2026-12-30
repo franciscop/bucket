@@ -33,9 +33,19 @@ export interface BucketInfo {
   url: string;
 }
 
+/** What `file.write()` stores as JSON. It cannot be checked in more detail, or
+ * your own interfaces would not fit. */
+export interface JsonObject {
+  [key: string]: any;
+  /** Not a promise, which needs an `await` first. */
+  then?: never;
+}
+
 /** Accepted input types for `file.write()` */
 export type WriteContent =
   | string
+  | JsonObject
+  | readonly unknown[]
   | ArrayBuffer
   | ArrayBufferView
   | Blob
@@ -189,7 +199,8 @@ export interface Bucket<F extends BucketFile = BucketFile> {
   /**
    * Writes the content under a random file name, resolving to the new file.
    * The extension comes from `options.type`, or from a name the content
-   * carries of its own (a `File`, or a file from any bucket).
+   * carries of its own (a `File`, or a file from any bucket), or it is
+   * `.json` for objects and arrays.
    */
   create(content: WriteContent, options?: WriteOptions): Promise<F>;
   /** Returns a folder: a copy of this bucket scoped to the given path prefix */
@@ -221,8 +232,6 @@ export interface B2Bucket extends Bucket<BucketFile<string, null>> {
 /** What `FS()` returns. */
 export interface FSBucket extends Bucket<BucketFile<null, null>> {
   readonly type: "FS";
-  /** The folder in the disk, including the path of any `folder()`. */
-  readonly path: string;
 }
 /** What `Memory()` returns. */
 export interface MemoryBucket extends Bucket<BucketFile<null, null>> {

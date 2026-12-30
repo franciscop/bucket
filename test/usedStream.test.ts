@@ -2,9 +2,9 @@
 import http from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
-import { Readable, type Writable } from "node:stream";
+import { PassThrough, Readable, type Writable } from "node:stream";
 
-import { Memory } from "../src/index.ts";
+import { Memory, S3 } from "../src/index.ts";
 import { caught } from "./helpers.ts";
 
 const drain = async (stream: Readable) => {
@@ -121,6 +121,35 @@ describe("writing a Node stream", () => {
       expect(await caught(() => file.write(stream))).toBe(reason as never);
       expect(await file.text()).toBe("old");
     });
+  });
+
+  it("waits for a slow upload when it has an encoding", async () => {
+    const { fetch } = globalThis;
+    let size = 0;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      if (init?.body instanceof Uint8Array) size += init.body.length;
+      await new Promise((done) => setTimeout(done, 20));
+      return new Response("<R><UploadId>u</UploadId></R>");
+    }) as typeof globalThis.fetch;
+    try {
+      const stream = new PassThrough().setEncoding("utf8");
+      const writing = S3("b", {
+        id: "x",
+        secret: "y",
+        url: "https://a.example",
+      })
+        .file("a.csv")
+        .write(stream);
+      const chunk = Buffer.alloc(64 * 1024, "a");
+      for (let i = 0; i < 300; i++)
+        if (!stream.write(chunk))
+          await new Promise((done) => stream.once("drain", done));
+      stream.end();
+      await writing;
+      expect(size).toBe(300 * chunk.length);
+    } finally {
+      globalThis.fetch = fetch;
+    }
   });
 
   it("accepts an empty one, and one whose start was put back", async () => {

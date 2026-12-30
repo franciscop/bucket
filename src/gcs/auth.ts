@@ -1,6 +1,6 @@
 import { invalidConfig } from "../lib/config.ts";
 import { env } from "../lib/env.ts";
-import { loginError, request } from "../lib/http.ts";
+import { oauthError, request } from "../lib/http.ts";
 import { fs } from "../lib/node.ts";
 import { importRsaPkcs8, rsaSha256, toBase64Url } from "../lib/webcrypto.ts";
 
@@ -61,12 +61,7 @@ export async function getAccessToken(auth: GCSAuth): Promise<[string, number]> {
       }),
     },
   );
-  if (!res.ok)
-    throw loginError(
-      "GCS",
-      "GCS token exchange failed: " + res.status,
-      res.status,
-    );
+  if (!res.ok) throw await oauthError("GCS", "GCS token exchange failed", res);
   return withExpiry((await res.json()) as TokenResponse);
 }
 
@@ -79,12 +74,7 @@ export async function getMetadataToken(): Promise<[string, number]> {
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
     { headers: { "Metadata-Flavor": "Google" } },
   );
-  if (!res.ok)
-    throw loginError(
-      "GCS",
-      "GCS metadata server error: " + res.status,
-      res.status,
-    );
+  if (!res.ok) throw await oauthError("GCS", "GCS metadata server error", res);
   return withExpiry((await res.json()) as TokenResponse);
 }
 

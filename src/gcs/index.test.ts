@@ -68,14 +68,12 @@ const GCS_LIST_RESPONSE = JSON.stringify({
       contentType: "text/plain",
       size: "5",
       updated: "2024-01-01T00:00:00Z",
-      mediaLink: "",
     },
     {
       name: "data/world.json",
       contentType: "application/json",
       size: "25",
       updated: "2024-01-02T00:00:00Z",
-      mediaLink: "",
     },
   ],
 });
@@ -310,7 +308,6 @@ describe("GCS file().info()", () => {
               contentType: "text/plain",
               size: "5",
               updated: "2024-01-01T00:00:00Z",
-              mediaLink: "",
             }),
           ),
         );
@@ -354,7 +351,6 @@ describe("GCS file().exists()", () => {
             contentType: "text/plain",
             size: "5",
             updated: "",
-            mediaLink: "",
           }),
         ),
       ),

@@ -1,11 +1,12 @@
 // Runs the published bundle on Node, since every other test runs on Bun.
 // CI only, see .github/workflows.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { Duplex, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { after, describe, it } from "node:test";
 
@@ -98,6 +99,41 @@ it("sends a large Azure upload without headers that it did not sign", async () =
   await bucket.file("large.bin").write(new Uint8Array(9 * 1024 * 1024));
   // Two parts, and the list that joins them.
   assert.deepEqual(types, [undefined, undefined, undefined]);
+});
+
+it("waits for a slow upload of a text stream", async () => {
+  const sizes = [];
+  const server = createServer(async (req, res) => {
+    let size = 0;
+    for await (const chunk of req) size += chunk.length;
+    sizes.push(size);
+    setTimeout(() => res.writeHead(201).end(), 30);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/account`;
+  const bucket = Azure("c", { account: "account", key: "a2V5", url });
+  const path = join(dir, "large.csv");
+  await writeFile(path, "a,b,c\n".repeat(3_000_000));
+  await bucket.file("large.csv").write(createReadStream(path, "utf8"));
+  // The last one is the list that joins the parts.
+  const sent = sizes.slice(0, -1).reduce((sum, size) => sum + size, 0);
+  assert.equal(sent, 18_000_000);
+});
+
+it("writes a two-way stream whose other way stays open", async () => {
+  for (const closes of [false, true]) {
+    const stream = new Duplex({
+      read() {},
+      write: (_chunk, _encoding, done) => done(),
+      autoDestroy: false,
+    });
+    stream.push("hello");
+    stream.push(null);
+    if (closes) setTimeout(() => stream.destroy(), 50);
+    const file = await Memory().file("a.txt").write(stream);
+    assert.equal(await file.text(), "hello");
+  }
 });
 
 it("signs URLs", async () => {

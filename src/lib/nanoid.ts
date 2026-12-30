@@ -1,3 +1,4 @@
+import { isJson } from "./content.ts";
 import { getExtension } from "./contentType.ts";
 import type { WriteContent, WriteOptions } from "./types.ts";
 
@@ -18,9 +19,9 @@ export default function nanoid(size = 21): string {
   return id;
 }
 
-// The extension comes from an explicit `type` option, or else from a name the
-// body carries (a File, or another BucketFile). Anything else would be
-// guesswork, so the name stays bare.
+// The extension comes from an explicit `type` option, or else from what is
+// written as JSON or a name the body carries (a File, or another BucketFile).
+// Anything else would be guesswork, so the name stays bare.
 export function randomName(
   content: WriteContent,
   options?: WriteOptions,
@@ -28,6 +29,8 @@ export function randomName(
   // Never from the name then: whoever uploads "x.html" as a type that is allowed
   // but not in the list would choose the extension.
   if (options?.type?.trim()) return nanoid() + getExtension(options.type);
+  // Before the name, which is only data there.
+  if (isJson(content)) return nanoid() + ".json";
   const named = content as { name?: unknown };
   const source = typeof named?.name === "string" ? named.name : "";
   const dot = source.lastIndexOf(".");

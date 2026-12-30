@@ -18,7 +18,7 @@ import {
 import signS3 from "./sign.ts";
 
 /** Builds the context a bucket and its files share. */
-export function s3Context(config: S3LikeConfig, prefix = ""): S3Context {
+export function s3Context(config: S3LikeConfig): S3Context {
   // A custom endpoint (MinIO, Spaces, Ceph, R2) has the bucket in the path, and
   // AWS in the host, except that its certificate does not cover a name with dots.
   const { name, region } = config;
@@ -34,7 +34,7 @@ export function s3Context(config: S3LikeConfig, prefix = ""): S3Context {
   });
   return {
     provider: config.type,
-    prefix,
+    prefix: "",
     publicUrl: config.publicUrl,
     config,
     url,

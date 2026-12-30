@@ -22,7 +22,6 @@ export interface GCSObjectMeta {
   generation?: string;
   cacheControl?: string;
   contentDisposition?: string;
-  mediaLink: string;
   metadata?: Record<string, string>;
 }
 

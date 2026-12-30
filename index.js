@@ -145,6 +145,126 @@ function requireFilter(filter) {
   invalid(filter, "remove");
 }
 
+// src/lib/bytes.ts
+var encoder = new TextEncoder();
+var toBytes = (data) => typeof data === "string" ? encoder.encode(data) : data;
+function asBytes(data) {
+  if (typeof data === "string" || data instanceof Uint8Array)
+    return toBytes(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data))
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return null;
+}
+function chunkBytes(chunk) {
+  const data = asBytes(chunk);
+  if (data) return data;
+  throw new BucketError("A stream to write can only contain bytes or strings", {
+    code: "INVALID_CONTENT"
+  });
+}
+var ChunkEncoder = class {
+  #half = "";
+  encode(chunk) {
+    if (typeof chunk !== "string") {
+      const data = chunkBytes(chunk);
+      return this.#half ? concat([this.end(), data]) : data;
+    }
+    const text = this.#half + chunk;
+    const cut = /[\ud800-\udbff]$/.test(text) ? text.length - 1 : text.length;
+    this.#half = text.slice(cut);
+    return toBytes(text.slice(0, cut));
+  }
+  /** What was still waiting. */
+  end() {
+    const half = this.#half;
+    this.#half = "";
+    return toBytes(half);
+  }
+};
+function concat(chunks) {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+  let offset2 = 0;
+  for (const c of chunks) {
+    out.set(c, offset2);
+    offset2 += c.byteLength;
+  }
+  return out;
+}
+
+// src/lib/node.ts
+var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
+var stream = load("node:stream");
+var fs = load("node:fs");
+var path = load("node:path");
+var fsp = fs?.promises;
+
+// src/lib/content.ts
+var invalid2 = (message, cause) => {
+  throw new BucketError(message, { code: "INVALID_CONTENT", cause });
+};
+var isFile = (content) => typeof content?.info === "function";
+function isJson(content) {
+  if (Array.isArray(content)) return true;
+  if (typeof content !== "object" || !content || isFile(content)) return false;
+  const proto = Object.getPrototypeOf(content);
+  return !proto || !Object.getPrototypeOf(proto);
+}
+function fromJson(content) {
+  for (const value of Object.values(content))
+    if (value instanceof Blob || typeof value === "object" && asBytes(value))
+      invalid2("JSON cannot have binary data. Write each file on its own");
+  let text;
+  try {
+    text = JSON.stringify(content);
+  } catch (err) {
+    invalid2(`Could not write it as JSON: ${err.message}`, err);
+  }
+  return toBytes(text ?? invalid2("Could not write it as JSON"));
+}
+var isWebStream = (content) => typeof content?.pipeTo === "function";
+var isNodeReadable = (content) => {
+  const { pipe, [Symbol.asyncIterator]: iterate } = Object(content);
+  return typeof pipe === "function" && typeof iterate === "function";
+};
+var isUsed = (content) => {
+  const { _readableState: state } = content;
+  return content.readableEnded || content.destroyed || !!state?.endEmitted;
+};
+function fromNode(content) {
+  if (isUsed(content))
+    invalid2(
+      "The stream to write was already read or destroyed",
+      content.errored ?? void 0
+    );
+  const { PassThrough, Readable, pipeline } = stream;
+  const source = new PassThrough({ objectMode: true });
+  pipeline(content, source, () => {
+  });
+  return Readable.toWeb(source);
+}
+async function toBody(content) {
+  const bytes = asBytes(content);
+  if (bytes) return bytes;
+  if (content instanceof Blob)
+    return new Uint8Array(await content.arrayBuffer());
+  if (content instanceof Response) {
+    if (content.bodyUsed || content.body?.locked)
+      invalid2("The Response to write was already read");
+    return content.body ?? new Uint8Array(0);
+  }
+  if (isFile(content)) return content.stream();
+  if (isWebStream(content)) {
+    if (content.locked) invalid2("The stream to write is already being read");
+    return content;
+  }
+  if (stream && isNodeReadable(content)) return fromNode(content);
+  if (isJson(content)) return fromJson(content);
+  return invalid2(
+    "write() needs a string, object, array, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket"
+  );
+}
+
 // src/lib/mimes.ts
 var mimes = {
   aac: "audio/aac",
@@ -230,6 +350,7 @@ var mimes = {
   apk: "application/vnd.android.package-archive",
   cjs: "text/javascript",
   dmg: "application/x-apple-diskimage",
+  dng: "image/x-adobe-dng",
   eml: "message/rfc822",
   exe: "application/vnd.microsoft.portable-executable",
   flac: "audio/flac",
@@ -249,22 +370,30 @@ var mimes = {
   m4v: "video/x-m4v",
   map: "application/json",
   mkv: "video/x-matroska",
+  mobi: "application/x-mobipocket-ebook",
   mov: "video/quicktime",
   mpd: "application/dash+xml",
+  msi: "application/x-msi",
   ndjson: "application/x-ndjson",
+  numbers: "application/vnd.apple.numbers",
+  obj: "model/obj",
   ogg: "audio/ogg",
+  pages: "application/vnd.apple.pages",
   parquet: "application/vnd.apache.parquet",
   psd: "image/vnd.adobe.photoshop",
+  sql: "application/sql",
   sqlite: "application/vnd.sqlite3",
   srt: "application/x-subrip",
   stl: "model/stl",
   tgz: "application/gzip",
   toml: "application/toml",
   tsv: "text/tab-separated-values",
+  usdz: "model/vnd.usdz+zip",
   vcf: "text/vcard",
   vtt: "text/vtt",
   wasm: "application/wasm",
   webmanifest: "application/manifest+json",
+  wma: "audio/x-ms-wma",
   wmv: "video/x-ms-wmv",
   xz: "application/x-xz",
   yaml: "application/yaml",
@@ -344,6 +473,7 @@ function nanoid(size = 21) {
 }
 function randomName(content, options) {
   if (options?.type?.trim()) return nanoid() + getExtension(options.type);
+  if (isJson(content)) return nanoid() + ".json";
   const named = content;
   const source = typeof named?.name === "string" ? named.name : "";
   const dot = source.lastIndexOf(".");
@@ -362,11 +492,11 @@ async function pool(items, size, fn) {
 }
 
 // src/lib/prefix.ts
-var invalid2 = (path2) => {
+var invalid3 = (path2) => {
   throw new BucketError(`Invalid path: "${path2}"`, { code: "INVALID_PATH" });
 };
 var resolvePath = (base, path2) => {
-  if (typeof path2 !== "string" || path2.includes("\\")) invalid2(path2);
+  if (typeof path2 !== "string" || path2.includes("\\")) invalid3(path2);
   const out = !path2.startsWith("/") && base ? base.split("/") : [];
   for (const segment of path2.split("/")) {
     if (!segment || segment === ".") continue;
@@ -382,14 +512,14 @@ var resolvePath = (base, path2) => {
 };
 var fileKey = (prefix, name) => {
   const key = resolvePath(prefix, name);
-  if (!key || prefix && !key.startsWith(prefix + "/")) invalid2(name);
+  if (!key || prefix && !key.startsWith(prefix + "/")) invalid3(name);
   return key;
 };
 var folderKey = resolvePath;
 var destKey = (prefix, dest, name) => {
-  if (["", ".", ".."].includes(dest) || /\/\.\.?$/.test(dest)) invalid2(dest);
+  if (["", ".", ".."].includes(dest) || /\/\.\.?$/.test(dest)) invalid3(dest);
   const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
-  if (!key) invalid2(dest);
+  if (!key) invalid3(dest);
   return key;
 };
 function scope(prefix, filter) {
@@ -528,60 +658,6 @@ function assertNotOsPath(root, path2) {
     `"${path2}" looks like an OS path; paths are relative to the bucket ("${root}")` + (rest ? `. Did you mean "${rest}"?` : ""),
     { code: "INVALID_PATH" }
   );
-}
-
-// src/lib/node.ts
-var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
-var stream = load("node:stream");
-var fs = load("node:fs");
-var path = load("node:path");
-var fsp = fs?.promises;
-
-// src/lib/bytes.ts
-var encoder = new TextEncoder();
-var toBytes = (data) => typeof data === "string" ? encoder.encode(data) : data;
-function asBytes(data) {
-  if (typeof data === "string" || data instanceof Uint8Array)
-    return toBytes(data);
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data))
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  return null;
-}
-function chunkBytes(chunk) {
-  const data = asBytes(chunk);
-  if (data) return data;
-  throw new BucketError("A stream to write can only contain bytes or strings", {
-    code: "INVALID_CONTENT"
-  });
-}
-var ChunkEncoder = class {
-  #half = "";
-  encode(chunk) {
-    if (typeof chunk !== "string") {
-      const data = chunkBytes(chunk);
-      return this.#half ? concat([this.end(), data]) : data;
-    }
-    const text = this.#half + chunk;
-    const cut = /[\ud800-\udbff]$/.test(text) ? text.length - 1 : text.length;
-    this.#half = text.slice(cut);
-    return toBytes(text.slice(0, cut));
-  }
-  /** What was still waiting. */
-  end() {
-    const half = this.#half;
-    this.#half = "";
-    return toBytes(half);
-  }
-};
-function concat(chunks) {
-  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
-  let offset2 = 0;
-  for (const c of chunks) {
-    out.set(c, offset2);
-    offset2 += c.byteLength;
-  }
-  return out;
 }
 
 // src/lib/guardedWritable.ts
@@ -860,55 +936,6 @@ async function writeChunked(uploader, data) {
   await chunker.close();
 }
 
-// src/lib/content.ts
-var invalid3 = (message, cause) => {
-  throw new BucketError(message, { code: "INVALID_CONTENT", cause });
-};
-var isFile = (content) => typeof content?.info === "function";
-var isWebStream = (content) => typeof content?.pipeTo === "function";
-var isNodeReadable = (content) => {
-  const { pipe, [Symbol.asyncIterator]: iterate } = Object(content);
-  return typeof pipe === "function" && typeof iterate === "function";
-};
-var isUsed = (content) => {
-  const { _readableState: state } = content;
-  return content.readableEnded || content.destroyed || !!state?.endEmitted;
-};
-function fromNode(content) {
-  if (isUsed(content))
-    invalid3(
-      "The stream to write was already read or destroyed",
-      content.errored ?? void 0
-    );
-  const { PassThrough, Readable, pipeline } = stream;
-  if (content instanceof Readable)
-    return Readable.toWeb(content);
-  const source = new PassThrough({ objectMode: true });
-  pipeline(content, source, () => {
-  });
-  return Readable.toWeb(source);
-}
-async function toBody(content) {
-  const bytes = asBytes(content);
-  if (bytes) return bytes;
-  if (content instanceof Blob)
-    return new Uint8Array(await content.arrayBuffer());
-  if (content instanceof Response) {
-    if (content.bodyUsed || content.body?.locked)
-      invalid3("The Response to write was already read");
-    return content.body ?? new Uint8Array(0);
-  }
-  if (isFile(content)) return content.stream();
-  if (isWebStream(content)) {
-    if (content.locked) invalid3("The stream to write is already being read");
-    return content;
-  }
-  if (stream && isNodeReadable(content)) return fromNode(content);
-  return invalid3(
-    "write() needs a string, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket"
-  );
-}
-
 // src/lib/parse.ts
 var times = /^(-?(?:\d+\.?\d*|\d*\.?\d+)(?:e[-+]?\d+)?)\s*([\p{L}]*)$/iu;
 var units = /* @__PURE__ */ Object.create(null);
@@ -1029,8 +1056,16 @@ var cleanupSignal = () => AbortSignal.timeout(1e4);
 var loginError = (provider, message, status) => new BucketError(message, {
   provider,
   status,
-  code: RETRIABLE.has(status) ? void 0 : "UNAUTHORIZED"
+  // Azure answers 410 while it updates its service.
+  code: RETRIABLE.has(status) || status === 410 ? void 0 : "UNAUTHORIZED"
 });
+async function oauthError(provider, message, res) {
+  const data = await res.json().catch(() => null);
+  const { error, error_description: details } = Object(data);
+  const reason = [error, details].filter((text) => text && typeof text === "string").join(", ");
+  const end = reason && ` (${reason.slice(0, 500)})`;
+  return loginError(provider, `${message}: ${res.status}${end}`, res.status);
+}
 function connectionError(err, provider, what, signal) {
   if (err instanceof BucketError) throw err;
   throwIfAborted(signal);
@@ -1424,6 +1459,11 @@ var BaseFile = class _BaseFile {
   async inherit(file, options) {
     if (file instanceof Blob || file instanceof Response)
       return { ...options, type: this.meta(options, file).type ?? void 0 };
+    if (isJson(file))
+      return {
+        ...options,
+        type: this.meta(options).type ?? "application/json"
+      };
     if (!isFile(file)) return options;
     if (!this.storesMeta) return options;
     if (file instanceof _BaseFile && !file.storesMeta) return options;
@@ -1868,8 +1908,8 @@ var FSFile = class extends BaseFile {
 // src/fs/index.ts
 var FileSystemBucket = class extends BaseBucket {
   type = "FS";
-  // OS directory of the current scope (the root plus the folder prefix).
-  get path() {
+  // The folder on the disk, including the path of any folder().
+  get #dir() {
     return path.join(this.ctx.root, this.ctx.prefix);
   }
   make(key) {
@@ -1895,14 +1935,14 @@ var FileSystemBucket = class extends BaseBucket {
   // Null when the folder does not exist, or is a file.
   async #entries(attempt = 1) {
     try {
-      return await fsp.readdir(this.path, {
+      return await fsp.readdir(this.#dir, {
         recursive: true,
         withFileTypes: true
       });
     } catch (err) {
       const { code } = err;
       if (code !== "ENOENT" && code !== "ENOTDIR") return fsError(err);
-      const stat = await fsp.stat(this.path).catch(() => null);
+      const stat = await fsp.stat(this.#dir).catch(() => null);
       if (!stat?.isDirectory()) return null;
       if (attempt >= 5) return fsError(err);
       return this.#entries(attempt + 1);
@@ -1914,7 +1954,7 @@ var FileSystemBucket = class extends BaseBucket {
     if (!raw) return { keys: [] };
     const keys = raw.filter((d) => d.isFile() && !TMP_FILE.test(d.name)).map((d) => {
       const dir = d.parentPath ?? d.path;
-      const rel = path.relative(this.path, path.join(dir, d.name));
+      const rel = path.relative(this.#dir, path.join(dir, d.name));
       return prefix + rel.split(path.sep).join("/");
     });
     return { keys: keys.sort() };
@@ -2428,7 +2468,7 @@ async function signS3(req, auth) {
 }
 
 // src/s3/Bucket.ts
-function s3Context(config, prefix = "") {
+function s3Context(config) {
   const { name, region } = config;
   const aws = `s3.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`;
   const host = config.endpoint || name.includes(".") && `https://${aws}`;
@@ -2440,7 +2480,7 @@ function s3Context(config, prefix = "") {
   });
   return {
     provider: config.type,
-    prefix,
+    prefix: "",
     publicUrl: config.publicUrl,
     config,
     url,
@@ -2586,28 +2626,33 @@ async function podKeys(url, region) {
   const headers = token ? { Authorization: token } : {};
   return readKeys(await get(url, { headers }), "container", region);
 }
+var MAX_WAIT2 = 3e3;
 async function machineKeys(region) {
   const imds = "http://169.254.169.254/latest";
   const roles = `${imds}/meta-data/iam/security-credentials/`;
   let headers = {};
+  let lost = false;
   try {
     const res2 = await get(`${imds}/api/token`, {
+      signal: AbortSignal.timeout(MAX_WAIT2),
       method: "PUT",
       headers: { "X-aws-ec2-metadata-token-ttl-seconds": "21600" }
     });
     if (res2.ok) headers = { "X-aws-ec2-metadata-token": await res2.text() };
   } catch {
+    lost = true;
   }
-  const res = await get(roles, { headers }).catch((err) => {
+  const signal = AbortSignal.timeout(MAX_WAIT2);
+  const res = await get(roles, { headers, signal }).catch((err) => {
     throw new BucketError(
       'S3 needs an "id" and "secret" as options, AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment, or a role when it runs on AWS',
-      { provider: "S3", code: err.code, cause: err }
+      { provider: "S3", code: "NETWORK", cause: err }
     );
   });
   if (!res.ok)
     throw loginError(
       "S3",
-      "No IAM role found. Is this an EC2 instance with an instance profile?",
+      lost && res.status === 401 ? "S3 could not get the token of this EC2 instance. In a container, set the metadata response hop limit of the instance to 2" : "No IAM role found. Is this an EC2 instance with an instance profile?",
       res.status
     );
   const role = (await res.text()).trim().split("\n")[0];
@@ -2750,12 +2795,7 @@ async function getAccessToken(auth) {
       })
     }
   );
-  if (!res.ok)
-    throw loginError(
-      "GCS",
-      "GCS token exchange failed: " + res.status,
-      res.status
-    );
+  if (!res.ok) throw await oauthError("GCS", "GCS token exchange failed", res);
   return withExpiry(await res.json());
 }
 async function getMetadataToken() {
@@ -2765,12 +2805,7 @@ async function getMetadataToken() {
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
     { headers: { "Metadata-Flavor": "Google" } }
   );
-  if (!res.ok)
-    throw loginError(
-      "GCS",
-      "GCS metadata server error: " + res.status,
-      res.status
-    );
+  if (!res.ok) throw await oauthError("GCS", "GCS metadata server error", res);
   return withExpiry(await res.json());
 }
 function readServiceAccount(path2) {
@@ -3493,10 +3528,10 @@ async function fetchIdentityToken(clientId) {
   const [url, headers] = tokenRequest(clientId);
   const res = await request("Azure", "identity token", url, { headers });
   if (!res.ok)
-    throw loginError(
+    throw await oauthError(
       "Azure",
-      "Azure Managed Identity token fetch failed: " + res.status,
-      res.status
+      "Azure Managed Identity token fetch failed",
+      res
     );
   const data = await res.json();
   return [data.access_token, (Number(data.expires_on) - 60) * 1e3];
@@ -3665,7 +3700,8 @@ var AzureInstance = class extends BaseBucket {
     const params = new URLSearchParams({ restype: "container", comp: "list" });
     if (prefix) params.set("prefix", prefix);
     if (cursor) params.set("marker", cursor);
-    const res = await this.ctx.http.get(`${url}/${container}?${params}`, {
+    const query = String(params).replaceAll("+", "%20");
+    const res = await this.ctx.http.get(`${url}/${container}?${query}`, {
       signal: opts?.signal,
       what: "list"
     });
@@ -3703,8 +3739,9 @@ function Azure(container = env.AZURE_CONTAINER || "", config = {}) {
 
 // src/b2/session.ts
 var API_VERSION_URL = "/b2api/v4/";
-var authError = (message, status) => {
-  throw new BucketError(message, { provider: "B2", status });
+var authError = (message, why) => {
+  const reason = typeof why === "number" ? { status: why } : { code: why };
+  throw new BucketError(message, { provider: "B2", ...reason });
 };
 var isRejected = (e) => e instanceof BucketError && e.status === 401;
 async function login(id, secret) {
@@ -3725,19 +3762,25 @@ function pickBucket(allowed, name) {
   if (bucket) return { id: bucket.id, name: bucket.name || name };
   const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
   const those = allowed.length === 1 ? "bucket" : "buckets";
+  if (!name)
+    invalidConfig(
+      `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`
+    );
   return authError(
-    name ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"` : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`
+    `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"`,
+    "FORBIDDEN"
   );
 }
 async function findBucket(data, name) {
   const { apiUrl, allowed } = data.apiInfo.storageApi;
   if (!name)
-    authError(
+    invalidConfig(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET"
     );
   if (allowed?.capabilities?.includes("listBuckets") === false)
     authError(
-      `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`
+      `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`,
+      "FORBIDDEN"
     );
   const account = encodeURIComponent(data.accountId);
   const query = `accountId=${account}&bucketName=${encodeURIComponent(name)}`;
@@ -3756,7 +3799,8 @@ async function findBucket(data, name) {
   const found = buckets?.find((b) => b.bucketName === name);
   if (!found)
     return authError(
-      `B2 bucket "${name}" does not exist, or this key cannot access it`
+      `B2 bucket "${name}" does not exist, or this key cannot access it`,
+      "NOT_FOUND"
     );
   return { id: found.bucketId, name };
 }

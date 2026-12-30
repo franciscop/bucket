@@ -4,7 +4,8 @@
 // copies by reference, so one refresh serves a bucket and every folder of it.
 import { toBytes } from "../lib/bytes.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
-import BucketError from "../lib/BucketError.ts";
+import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
+import { invalidConfig } from "../lib/config.ts";
 import { request } from "../lib/http.ts";
 
 const API_VERSION_URL = "/b2api/v4/";
@@ -41,8 +42,9 @@ interface B2AuthResponse {
   };
 }
 
-const authError = (message: string, status?: number): never => {
-  throw new BucketError(message, { provider: "B2", status });
+const authError = (message: string, why: number | BucketErrorCode): never => {
+  const reason = typeof why === "number" ? { status: why } : { code: why };
+  throw new BucketError(message, { provider: "B2", ...reason });
 };
 
 type Bucket = { id: string; name: string };
@@ -76,10 +78,13 @@ function pickBucket(
   if (bucket) return { id: bucket.id, name: bucket.name || name };
   const names = allowed.map((b) => `"${b.name ?? b.id}"`).join(", ");
   const those = allowed.length === 1 ? "bucket" : "buckets";
+  if (!name)
+    invalidConfig(
+      `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`,
+    );
   return authError(
-    name
-      ? `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"`
-      : `B2 needs a bucket name, since this key works for several: ${names}. Pass one to Backblaze() or set B2_BUCKET`,
+    `B2 key is restricted to the ${those} ${names}, so it cannot be used for "${name}"`,
+    "FORBIDDEN",
   );
 }
 
@@ -87,12 +92,13 @@ function pickBucket(
 async function findBucket(data: B2AuthResponse, name: string): Promise<Bucket> {
   const { apiUrl, allowed } = data.apiInfo.storageApi;
   if (!name)
-    authError(
+    invalidConfig(
       "B2 needs a bucket name: this key is not restricted to a single bucket, so pass one to Backblaze() or set B2_BUCKET",
     );
   if (allowed?.capabilities?.includes("listBuckets") === false)
     authError(
       `B2 cannot resolve the bucket "${name}": this key is not restricted to a bucket and lacks the "listBuckets" capability. Use a bucket-restricted key, or grant it listBuckets.`,
+      "FORBIDDEN",
     );
   const account = encodeURIComponent(data.accountId);
   const query = `accountId=${account}&bucketName=${encodeURIComponent(name)}`;
@@ -114,6 +120,7 @@ async function findBucket(data: B2AuthResponse, name: string): Promise<Bucket> {
   if (!found)
     return authError(
       `B2 bucket "${name}" does not exist, or this key cannot access it`,
+      "NOT_FOUND",
     );
   return { id: found.bucketId, name };
 }

@@ -102,7 +102,9 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
     const params = new URLSearchParams({ restype: "container", comp: "list" });
     if (prefix) params.set("prefix", prefix);
     if (cursor) params.set("marker", cursor);
-    const res = await this.ctx.http.get(`${url}/${container}?${params}`, {
+    // Like Microsoft's libraries: a "+" may not be read as a space here.
+    const query = String(params).replaceAll("+", "%20");
+    const res = await this.ctx.http.get(`${url}/${container}?${query}`, {
       signal: opts?.signal,
       what: "list",
     });
