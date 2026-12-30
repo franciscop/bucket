@@ -5,7 +5,7 @@ import {
   type GCSAuth,
 } from "./auth.ts";
 import { checkOptions, type ReadOptions } from "../lib/abort.ts";
-import { Http } from "../lib/http.ts";
+import { Http, readJson } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
 import {
   assertOptions,
@@ -136,10 +136,10 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
       `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o?${params}`,
       { signal: opts?.signal, what: "list" },
     );
-    const data = (await res.json()) as {
+    const data = await readJson<{
       items?: GCSObjectMeta[];
       nextPageToken?: string;
-    };
+    }>(res, this.ctx.provider, "list");
     return {
       keys: (data.items ?? []).map((item) => item.name),
       next: data.nextPageToken,

@@ -9,7 +9,7 @@ import {
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
 import { invalidConfig } from "../lib/config.ts";
-import { Http, isTransient, retry } from "../lib/http.ts";
+import { Http, isTransient, retry, strangeAnswer } from "../lib/http.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import type { BucketInfo, S3Auth } from "../lib/types.ts";
 import { extractTags, getTag, unescapeXml } from "../lib/xml.ts";
@@ -103,6 +103,8 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
       what: "list",
     });
     const xml = await res.text();
+    if (!/<ListBucketResult\b/.test(xml))
+      throw strangeAnswer(this.ctx.provider, "list");
     return {
       keys: extractTags(xml, "Contents").map((item) =>
         unescapeXml(getTag(item, "Key")),

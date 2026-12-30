@@ -16,7 +16,8 @@ describe("copyTo() a file", () => {
     const sent: string[] = [];
     mockFetch(async (_, init) => {
       sent.push(init?.method ?? "GET");
-      return new Response(init?.method === "HEAD" ? null : `{"done":true}`);
+      const body = `{"done":true,"xml":"<CopyObjectResult/>"}`;
+      return new Response(init?.method === "HEAD" ? null : body);
     });
     return sent;
   };
@@ -29,6 +30,32 @@ describe("copyTo() a file", () => {
       expect(await bucket.file("a.txt").copyTo(dest)).toBe(dest);
       expect(sent).toEqual([name === "GCS" ? "POST" : "PUT"]);
     });
+
+  it("refuses a slice as the destination", async () => {
+    const bucket = s3();
+    const sent = requests();
+    const dest = bucket.file("b.txt").slice(0, 3);
+    const err = await caught(() => bucket.file("a.txt").copyTo(dest));
+    expect(err.code).toBe("INVALID_CONTENT");
+    expect(sent).toEqual([]);
+  });
+
+  it("keeps the source of a move aborted after the copy", async () => {
+    const controller = new AbortController();
+    const sent: string[] = [];
+    mockFetch(async (_, init) => {
+      sent.push(init!.method!);
+      const res = new Response("<CopyObjectResult/>");
+      const text = res.text.bind(res);
+      res.text = () => text().finally(() => controller.abort());
+      return res;
+    });
+    const { signal } = controller;
+    const file = s3().file("a.txt");
+    const err = await caught(() => file.moveTo("b.txt", { signal }));
+    expect(err.code).toBe("ABORTED");
+    expect(sent).toEqual(["PUT"]);
+  });
 
   it("continues a large one on GCS until it is done", async () => {
     const tokens: (string | null)[] = [];

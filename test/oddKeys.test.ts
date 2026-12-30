@@ -22,15 +22,19 @@ function serve(key: string) {
     if (url.includes("b2_list_file_names"))
       return Response.json({ files: [{ fileName: key }], nextFileName: null });
     if (url.includes("list-type="))
-      return new Response(`<Contents><Key>${key}</Key></Contents>`);
+      return new Response(
+        `<ListBucketResult><Contents><Key>${key}</Key></Contents></ListBucketResult>`,
+      );
     if (url.includes("comp=list"))
-      return new Response(`<Blob><Name>${key}</Name></Blob>`);
+      return new Response(
+        `<EnumerationResults><Blob><Name>${key}</Name></Blob></EnumerationResults>`,
+      );
     if (url.includes("maxResults="))
       return Response.json({ items: [{ name: key }] });
     sent.push({ method: init?.method ?? "GET", path: pathname, body });
     if (url.includes("delete="))
       return new Response(`<Deleted><Key>${key}</Key></Deleted>`);
-    return Response.json({});
+    return Response.json({ xml: "<CopyObjectResult/>" });
   });
   return sent;
 }
@@ -115,8 +119,8 @@ describe("listing in pages", () => {
       markers.push(marker);
       return new Response(
         marker
-          ? "<Blob><Name>b</Name></Blob><NextMarker/>"
-          : "<Blob><Name>a</Name></Blob><NextMarker>a&amp;b</NextMarker>",
+          ? "<EnumerationResults><Blob><Name>b</Name></Blob><NextMarker/></EnumerationResults>"
+          : "<EnumerationResults><Blob><Name>a</Name></Blob><NextMarker>a&amp;b</NextMarker></EnumerationResults>",
       );
     });
     expect(await buckets.Azure().count()).toBe(2);

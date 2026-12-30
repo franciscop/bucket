@@ -387,7 +387,7 @@ var fsp = fs?.promises;
 var invalid = (message, cause) => {
   throw new BucketError(message, { code: "INVALID_CONTENT", cause });
 };
-var isFile = (content) => typeof content?.info === "function";
+var isFile = (content) => typeof content?.info === "function" && typeof content.stream === "function";
 function isJson(content) {
   if (Array.isArray(content)) return true;
   if (typeof content !== "object" || !content || isFile(content)) return false;
@@ -396,9 +396,12 @@ function isJson(content) {
   return !proto || !Object.getPrototypeOf(proto);
 }
 function fromJson(content) {
-  for (const value of Object.values(content))
+  for (const value of Object.values(content)) {
     if (value instanceof Blob || typeof value === "object" && asBytes(value))
       invalid("JSON cannot have binary data. Write each file on its own");
+    if (typeof value?.then === "function")
+      invalid("JSON cannot have a promise, which needs an await first");
+  }
   let text;
   try {
     text = JSON.stringify(content);
@@ -698,6 +701,153 @@ function randomName(content, options) {
   return nanoid() + (/^\.[a-zA-Z0-9]{1,12}$/.test(ext) ? ext : "");
 }
 
+// src/lib/parse.ts
+var times = /^(-?(?:\d+\.?\d*|\d*\.?\d+)(?:e[-+]?\d+)?)\s*([\p{L}]*)$/iu;
+var units = /* @__PURE__ */ Object.create(null);
+units.millisecond = units.msec = units.ms = 1e-3;
+units.second = units.sec = units.s = units[""] = 1;
+units.minute = units.min = units.m = units.s * 60;
+units.hour = units.hr = units.h = units.m * 60;
+units.day = units.d = units.h * 24;
+units.week = units.wk = units.w = units.d * 7;
+units.year = units.yr = units.y = units.d * 365.25;
+units.month = units.b = units.y / 12;
+function parse(str) {
+  if (str === null || str === void 0) return null;
+  if (typeof str === "number") return str;
+  if (typeof str !== "string") {
+    throw new Error(`Not a string: ${str} (${typeof str})`);
+  }
+  const cleaned = str.trim().toLowerCase().replace(/[,_]/g, "");
+  const [, value, unit] = times.exec(cleaned) || [];
+  if (value === void 0 || unit === void 0) return null;
+  const seconds = units[unit] ?? units[unit.replace(/s$/, "")];
+  if (seconds === void 0) return null;
+  return Math.round(seconds * parseFloat(value) * 1e3) / 1e3;
+}
+
+// src/lib/meta.ts
+var invalidCache = (cache) => {
+  throw new BucketError(
+    `Invalid cache: ${JSON.stringify(cache)}. Use seconds, a duration like "1h", or a header like "private, max-age=60"`,
+    { code: "INVALID_CONTENT" }
+  );
+};
+function cacheHeader(cache) {
+  if (cache == null) return void 0;
+  const isText = typeof cache === "string";
+  const seconds = isText || typeof cache === "number" ? parse(cache) : NaN;
+  if (isText && seconds === null) return cache;
+  if (seconds !== null && seconds >= 0 && seconds < Infinity)
+    return `max-age=${Math.round(seconds)}`;
+  return invalidCache(cache);
+}
+var DIRECTIVE = /^[a-z][\w-]*(=("[^"]*"|[^\s,;"]+))?$/i;
+function assertWriteOptions(options, owner = "write()") {
+  assertOptions(
+    owner,
+    options,
+    ["type", "cache", "disposition", "metadata", "signal"],
+    "INVALID_CONTENT"
+  );
+  for (const key of ["type", "disposition"])
+    if (options[key] != null && typeof options[key] !== "string")
+      throw new BucketError(
+        `The option "${key}" must be a string, got ${typeof options[key]}`,
+        { code: "INVALID_CONTENT" }
+      );
+  const header = cacheHeader(options.cache);
+  const words = header?.match(/([^,"]|"[^"]*"?)+/g) ?? [];
+  if (!words.every((word) => DIRECTIVE.test(word.trim())))
+    invalidCache(options.cache);
+  assertType(options.type);
+}
+var changesInfo = (options) => [options.type, options.cache, options.disposition, options.metadata].some(
+  (value) => value != null
+);
+var keepInfo = (options, info) => ({
+  ...options,
+  type: options.type ?? info.type ?? void 0,
+  cache: options.cache ?? info.cache,
+  disposition: options.disposition ?? info.disposition,
+  metadata: options.metadata ?? info.metadata
+});
+function writeMeta(path2, options = {}, content) {
+  for (const [key, value] of Object.entries(options.metadata ?? {}))
+    if (typeof value !== "string")
+      throw new BucketError(
+        `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
+        { code: "INVALID_CONTENT" }
+      );
+  return {
+    type: resolveContentType(path2, content, options) ?? null,
+    cache: cacheHeader(options.cache),
+    disposition: options.disposition,
+    metadata: Object.fromEntries(
+      Object.entries(options.metadata ?? {}).map(([k, v]) => [
+        k.toLowerCase(),
+        v
+      ])
+    )
+  };
+}
+var HEADER_SAFE = /^[\x20-\x7e]*$/;
+var HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
+function assertHeaderSafe(field, value, provider) {
+  if (HEADER_SAFE.test(value)) return;
+  throw new BucketError(
+    `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,
+    { code: "INVALID_CONTENT" }
+  );
+}
+function metaHeaders(meta, names) {
+  const { provider } = names;
+  if (meta.type) assertHeaderSafe("type", meta.type, provider);
+  if (meta.cache) assertHeaderSafe("cache", meta.cache, provider);
+  if (meta.disposition)
+    assertHeaderSafe("disposition", meta.disposition, provider);
+  for (const [k, v] of Object.entries(meta.metadata)) {
+    if (!HEADER_NAME.test(k))
+      throw new BucketError(
+        `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
+        { code: "INVALID_CONTENT" }
+      );
+    assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
+  }
+  const out = {};
+  if (names.type && meta.type) out[names.type] = meta.type;
+  if (names.cache && meta.cache) out[names.cache] = meta.cache;
+  if (names.disposition && meta.disposition)
+    out[names.disposition] = meta.disposition;
+  if (names.metaPrefix !== void 0)
+    for (const [k, v] of Object.entries(meta.metadata))
+      out[names.metaPrefix + k] = v;
+  return out;
+}
+function metaExtras(cache, disposition) {
+  return {
+    ...cache ? { cache } : {},
+    ...disposition ? { disposition } : {}
+  };
+}
+function infoFromHeaders(headers, metaPrefix, version) {
+  const metadata = {};
+  for (const [key, value] of headers)
+    if (key.startsWith(metaPrefix))
+      metadata[key.slice(metaPrefix.length)] = value;
+  return {
+    size: parseInt(headers.get("content-length") ?? "0", 10),
+    type: headers.get("content-type"),
+    modified: new Date(headers.get("last-modified") ?? Date.now()),
+    version: headers.get(version),
+    metadata,
+    ...metaExtras(
+      headers.get("cache-control"),
+      headers.get("content-disposition")
+    )
+  };
+}
+
 // src/lib/pool.ts
 async function pool(items, size, fn) {
   const queue = items.values();
@@ -736,7 +886,10 @@ var fileKey = (prefix, name) => {
   if (!key || prefix && !key.startsWith(prefix + "/")) invalid3(name);
   return key;
 };
-var folderKey = resolvePath;
+var folderKey = (prefix, path2) => {
+  if (path2 === "") invalid3(path2, 'use folder(".") for this same folder');
+  return resolvePath(prefix, path2);
+};
 var destKey = (prefix, dest, name) => {
   if (endsInFolder(dest) && !dest.endsWith("/")) invalid3(dest);
   const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
@@ -862,10 +1015,11 @@ var BaseBucket = class {
       }
     );
   }
-  async create(content, options) {
+  async create(content, options = {}) {
     let file;
     try {
       throwIfAborted(options?.signal);
+      assertWriteOptions(options, "create()");
       file = this.file(randomName(content, options));
     } catch (err) {
       discard(content);
@@ -985,31 +1139,6 @@ function clip(body, { start: start2, end = Infinity }, fail) {
   });
 }
 
-// src/lib/parse.ts
-var times = /^(-?(?:\d+\.?\d*|\d*\.?\d+)(?:e[-+]?\d+)?)\s*([\p{L}]*)$/iu;
-var units = /* @__PURE__ */ Object.create(null);
-units.millisecond = units.msec = units.ms = 1e-3;
-units.second = units.sec = units.s = units[""] = 1;
-units.minute = units.min = units.m = units.s * 60;
-units.hour = units.hr = units.h = units.m * 60;
-units.day = units.d = units.h * 24;
-units.week = units.wk = units.w = units.d * 7;
-units.year = units.yr = units.y = units.d * 365.25;
-units.month = units.b = units.y / 12;
-function parse(str) {
-  if (str === null || str === void 0) return null;
-  if (typeof str === "number") return str;
-  if (typeof str !== "string") {
-    throw new Error(`Not a string: ${str} (${typeof str})`);
-  }
-  const cleaned = str.trim().toLowerCase().replace(/[,_]/g, "");
-  const [, value, unit] = times.exec(cleaned) || [];
-  if (value === void 0 || unit === void 0) return null;
-  const seconds = units[unit] ?? units[unit.replace(/s$/, "")];
-  if (seconds === void 0) return null;
-  return Math.round(seconds * parseFloat(value) * 1e3) / 1e3;
-}
-
 // src/lib/expires.ts
 var expiresIn = (opts = {}) => {
   const isOptions = typeof opts === "object" && opts !== null;
@@ -1019,7 +1148,8 @@ var expiresIn = (opts = {}) => {
       { code: "INVALID_CONFIG" }
     );
   const { expires = 3600 } = opts;
-  const seconds = parse(expires);
+  const isValid = typeof expires === "number" || typeof expires === "string";
+  const seconds = isValid ? parse(expires) : null;
   if (seconds !== null && seconds > 0 && seconds < Infinity)
     return Math.ceil(seconds);
   const got = typeof expires === "string" ? `"${expires}"` : expires;
@@ -1143,6 +1273,14 @@ async function readToken(provider, res) {
     });
   return data;
 }
+var strangeAnswer = (provider, what) => new BucketError(
+  `${provider} ${what} error: the answer is not from ${provider}. Check that the "url" option is the address of its API`,
+  { provider }
+);
+var readJson = (res, provider, what) => res.json().catch((err) => {
+  if (err instanceof BucketError) throw err;
+  throw strangeAnswer(provider, what);
+});
 function connectionError(err, provider, what, signal) {
   if (err instanceof BucketError) throw err;
   throwIfAborted(signal);
@@ -1292,128 +1430,6 @@ var Http = class _Http {
     return retry(attempt, { tries, signal, when });
   }
 };
-
-// src/lib/meta.ts
-var invalidCache = (cache) => {
-  throw new BucketError(
-    `Invalid cache: ${JSON.stringify(cache)}. Use seconds, a duration like "1h", or a header like "private, max-age=60"`,
-    { code: "INVALID_CONTENT" }
-  );
-};
-function cacheHeader(cache) {
-  if (cache == null) return void 0;
-  const isText = typeof cache === "string";
-  const seconds = isText || typeof cache === "number" ? parse(cache) : NaN;
-  if (isText && seconds === null) return cache;
-  if (seconds !== null && seconds >= 0 && seconds < Infinity)
-    return `max-age=${Math.round(seconds)}`;
-  return invalidCache(cache);
-}
-var DIRECTIVE = /^[a-z][\w-]*(=("[^"]*"|[^\s,;"]+))?$/i;
-function assertWriteOptions(options, owner = "write()") {
-  assertOptions(
-    owner,
-    options,
-    ["type", "cache", "disposition", "metadata", "signal"],
-    "INVALID_CONTENT"
-  );
-  for (const key of ["type", "disposition"])
-    if (options[key] != null && typeof options[key] !== "string")
-      throw new BucketError(
-        `The option "${key}" must be a string, got ${typeof options[key]}`,
-        { code: "INVALID_CONTENT" }
-      );
-  const header = cacheHeader(options.cache);
-  const words = header?.match(/([^,"]|"[^"]*"?)+/g) ?? [];
-  if (!words.every((word) => DIRECTIVE.test(word.trim())))
-    invalidCache(options.cache);
-  assertType(options.type);
-}
-var changesInfo = (options) => [options.type, options.cache, options.disposition, options.metadata].some(
-  (value) => value != null
-);
-var keepInfo = (options, info) => ({
-  ...options,
-  type: options.type ?? info.type ?? void 0,
-  cache: options.cache ?? info.cache,
-  disposition: options.disposition ?? info.disposition,
-  metadata: options.metadata ?? info.metadata
-});
-function writeMeta(path2, options = {}, content) {
-  for (const [key, value] of Object.entries(options.metadata ?? {}))
-    if (typeof value !== "string")
-      throw new BucketError(
-        `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
-        { code: "INVALID_CONTENT" }
-      );
-  return {
-    type: resolveContentType(path2, content, options) ?? null,
-    cache: cacheHeader(options.cache),
-    disposition: options.disposition,
-    metadata: Object.fromEntries(
-      Object.entries(options.metadata ?? {}).map(([k, v]) => [
-        k.toLowerCase(),
-        v
-      ])
-    )
-  };
-}
-var HEADER_SAFE = /^[\x20-\x7e]*$/;
-var HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
-function assertHeaderSafe(field, value, provider) {
-  if (HEADER_SAFE.test(value)) return;
-  throw new BucketError(
-    `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,
-    { code: "INVALID_CONTENT" }
-  );
-}
-function metaHeaders(meta, names) {
-  const { provider } = names;
-  if (meta.type) assertHeaderSafe("type", meta.type, provider);
-  if (meta.cache) assertHeaderSafe("cache", meta.cache, provider);
-  if (meta.disposition)
-    assertHeaderSafe("disposition", meta.disposition, provider);
-  for (const [k, v] of Object.entries(meta.metadata)) {
-    if (!HEADER_NAME.test(k))
-      throw new BucketError(
-        `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
-        { code: "INVALID_CONTENT" }
-      );
-    assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
-  }
-  const out = {};
-  if (names.type && meta.type) out[names.type] = meta.type;
-  if (names.cache && meta.cache) out[names.cache] = meta.cache;
-  if (names.disposition && meta.disposition)
-    out[names.disposition] = meta.disposition;
-  if (names.metaPrefix !== void 0)
-    for (const [k, v] of Object.entries(meta.metadata))
-      out[names.metaPrefix + k] = v;
-  return out;
-}
-function metaExtras(cache, disposition) {
-  return {
-    ...cache ? { cache } : {},
-    ...disposition ? { disposition } : {}
-  };
-}
-function infoFromHeaders(headers, metaPrefix, version) {
-  const metadata = {};
-  for (const [key, value] of headers)
-    if (key.startsWith(metaPrefix))
-      metadata[key.slice(metaPrefix.length)] = value;
-  return {
-    size: parseInt(headers.get("content-length") ?? "0", 10),
-    type: headers.get("content-type"),
-    modified: new Date(headers.get("last-modified") ?? Date.now()),
-    version: headers.get(version),
-    metadata,
-    ...metaExtras(
-      headers.get("cache-control"),
-      headers.get("content-disposition")
-    )
-  };
-}
 
 // src/lib/urls.ts
 var rfc3986 = (s) => encodeURIComponent(s).replace(
@@ -2563,7 +2579,10 @@ var S3LikeFile = class extends BaseFile {
         tries: 1,
         what: "COPY"
       });
-      assertDone(await res.text(), this.provider, "COPY");
+      const xml = await res.text();
+      assertDone(xml, this.provider, "COPY");
+      if (!/<CopyObjectResult\b/.test(xml))
+        throw strangeAnswer(this.provider, "COPY");
     };
     try {
       await retry(copy, { tries: 3, signal });
@@ -2726,6 +2745,8 @@ var S3LikeBucket = class extends BaseBucket {
       what: "list"
     });
     const xml = await res.text();
+    if (!/<ListBucketResult\b/.test(xml))
+      throw strangeAnswer(this.ctx.provider, "list");
     return {
       keys: extractTags(xml, "Contents").map(
         (item) => unescapeXml(getTag(item, "Key"))
@@ -3245,7 +3266,8 @@ var GCSFile = class extends BaseFile {
       ok: [404],
       what: "info"
     });
-    return res.status === 404 ? null : await res.json();
+    if (res.status === 404) return null;
+    return readJson(res, this.provider, "info");
   }
   async stat(opts) {
     const meta = await this.#object(opts);
@@ -3384,9 +3406,12 @@ Content-Type: ${type ?? "application/octet-stream"}\r
       body: JSON.stringify({
         contentEncoding: old.contentEncoding,
         contentLanguage: old.contentLanguage,
+        customTime: old.customTime,
         // Sent even when it is empty, or it could keep the original one.
         metadata: {},
-        ...this.at(key).#meta(keepInfo(opts, toInfo(old)))
+        ...this.at(key).#meta(keepInfo(opts, toInfo(old))),
+        // As they are, since other tools can have capital letters in the keys.
+        ...opts.metadata == null && { metadata: old.metadata }
       })
     };
     const url = `${this.#url}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
@@ -3398,7 +3423,11 @@ Content-Type: ${type ?? "application/octet-stream"}\r
         signal: opts.signal,
         what: "COPY"
       });
-      const data = await res.json();
+      const data = await readJson(
+        res,
+        this.provider,
+        "COPY"
+      );
       if (data.done) return;
       token = data.rewriteToken ?? "";
     } while (token);
@@ -3513,7 +3542,7 @@ var GCSInstance = class extends BaseBucket {
       `${this.ctx.url}/storage/v1/b/${this.ctx.bucket}/o?${params}`,
       { signal: opts?.signal, what: "list" }
     );
-    const data = await res.json();
+    const data = await readJson(res, this.ctx.provider, "list");
     return {
       keys: (data.items ?? []).map((item) => item.name),
       next: data.nextPageToken
@@ -4032,6 +4061,8 @@ var AzureInstance = class extends BaseBucket {
       what: "list"
     });
     const xml = await res.text();
+    if (!/<EnumerationResults\b/.test(xml))
+      throw strangeAnswer(this.ctx.provider, "list");
     return {
       // An account with a hierarchical namespace lists its folders too.
       keys: extractTags(xml, "Blob").filter((item) => getTag(item, "ResourceType") !== "directory").map((item) => unescapeXml(getTag(item, "Name"))),
@@ -4513,7 +4544,7 @@ var BackblazeInstance = class extends BaseBucket {
       signal: opts?.signal,
       what: "list"
     });
-    const data = await res.json();
+    const data = await readJson(res, this.ctx.provider, "list");
     return { keys: data.files.map((f) => f.fileName), next: data.nextFileName };
   }
   // Only the S3-compatible API deletes in batches. It also hides the files, but
@@ -4529,7 +4560,9 @@ var BackblazeInstance = class extends BaseBucket {
       if (batches)
         try {
           const options = { provider, http, url, signal };
-          const missed = await deleteObjects(left, options);
+          const missed = await retry(() => deleteObjects(left, options), {
+            signal
+          });
           left = missed.map(({ file }) => file);
         } catch (err) {
           throwIfAborted(signal);

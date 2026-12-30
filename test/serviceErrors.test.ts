@@ -1,5 +1,5 @@
 // Answers that need more than their status to be understood.
-import { Azure, B2, S3 } from "../src/index.ts";
+import { Azure, B2, BucketError, GCS, S3 } from "../src/index.ts";
 import {
   b2Login,
   caught,
@@ -53,6 +53,31 @@ describe("the errors of a service", () => {
     expect(err).toMatchObject({ code: "UNAUTHORIZED", status: 400 });
   });
 
+  it("explains a web page instead of an answer", async () => {
+    const sent: string[] = [];
+    mockFetch(async (url, init) => {
+      if (url.includes("b2_authorize_account")) return Response.json(b2Login());
+      sent.push(init?.method ?? "GET");
+      return makeResponse("<!doctype html><p>Welcome</p>");
+    });
+    for (const [name, bucket] of Object.entries({
+      S3: s3(),
+      GCS: GCS("b", { anonymous: true }),
+      Azure: Azure("c", { account: "a", key: "eA==", url: "" }),
+      B2: B2("b", { id: "x", secret: "y" }),
+    }))
+      for (const run of [() => bucket.list(), () => bucket.remove(/./)]) {
+        const err = await caught(run);
+        expect(err).toBeInstanceOf(BucketError);
+        expect(err.message).toContain(`the answer is not from ${name}`);
+      }
+    // Or the move would delete the only copy.
+    sent.length = 0;
+    const err = await caught(() => s3().file("a").moveTo("b"));
+    expect(err.message).toContain("the answer is not from S3");
+    expect(sent).toEqual(["PUT"]);
+  });
+
   it("does not list the folders of Azure as files", async () => {
     const entry = (name: string, type: string) =>
       `<Blob><Name>${name}</Name><Properties><ResourceType>${type}</ResourceType></Properties></Blob>`;
@@ -60,7 +85,7 @@ describe("the errors of a service", () => {
     mockFetch(async (url, init) => {
       if (init?.method === "DELETE") deleted.push(new URL(url).pathname);
       return makeResponse(
-        entry("photos", "directory") + entry("photos/a.jpg", "file"),
+        `<EnumerationResults>${entry("photos", "directory")}${entry("photos/a.jpg", "file")}</EnumerationResults>`,
       );
     });
     const bucket = Azure("c", { account: "a", key: "eA==", url: "" });

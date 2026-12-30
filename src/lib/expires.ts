@@ -12,7 +12,8 @@ export const expiresIn = (opts: UrlOptions = {}): number => {
       { code: "INVALID_CONFIG" },
     );
   const { expires = 3600 } = opts;
-  const seconds = parse(expires);
+  const isValid = typeof expires === "number" || typeof expires === "string";
+  const seconds = isValid ? parse(expires) : null;
   // The providers only take whole seconds.
   if (seconds !== null && seconds > 0 && seconds < Infinity)
     return Math.ceil(seconds);

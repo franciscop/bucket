@@ -12,7 +12,8 @@ const invalid = (message: string, cause?: unknown): never => {
 
 /** Whether it is a file, from this library or anything with its methods. */
 export const isFile = (content: unknown): content is BucketFile =>
-  typeof (content as BucketFile)?.info === "function";
+  typeof (content as BucketFile)?.info === "function" &&
+  typeof (content as BucketFile).stream === "function";
 
 /** Whether it is written as JSON: a list or an object without a class, also
  * from another realm, like the ones that some test runners create. */
@@ -27,9 +28,12 @@ export function isJson(content: unknown): boolean {
 export function fromJson(content: unknown): Uint8Array {
   // Most likely a mistake, like the whole `req.file` instead of its `buffer`.
   // Only the first level, since going through all of it is slow.
-  for (const value of Object.values(content as object))
+  for (const value of Object.values(content as object)) {
     if (value instanceof Blob || (typeof value === "object" && asBytes(value)))
       invalid("JSON cannot have binary data. Write each file on its own");
+    if (typeof value?.then === "function")
+      invalid("JSON cannot have a promise, which needs an await first");
+  }
   let text: string | undefined;
   try {
     text = JSON.stringify(content);

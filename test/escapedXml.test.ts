@@ -13,8 +13,8 @@ describe("escaped answers of S3-compatible services", () => {
       tokens.push(token);
       return makeResponse(
         token
-          ? "<R><Contents><Key>z</Key></Contents></R>"
-          : "<R><IsTruncated>true</IsTruncated><Contents><Key>a&amp;b</Key></Contents><NextContinuationToken>a&amp;b</NextContinuationToken></R>",
+          ? "<ListBucketResult><Contents><Key>z</Key></Contents></ListBucketResult>"
+          : "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a&amp;b</Key></Contents><NextContinuationToken>a&amp;b</NextContinuationToken></ListBucketResult>",
       );
     });
     const names = (await bucket.list()).map((file) => file.name);

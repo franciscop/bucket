@@ -33,14 +33,14 @@ const named = (n: number) => Array.from({ length: n }, (_, i) => `f${i}.txt`);
 const failedPaths = (err: BucketError) => paths(err.failed!.map((f) => f.file));
 
 const listing = (names: string[]) =>
-  "<List>" +
+  "<ListBucketResult><EnumerationResults>" +
   names
     .map(
       (n) =>
         `<Contents><Key>${n}</Key></Contents><Blob><Name>${n}</Name></Blob>`,
     )
     .join("") +
-  "</List>";
+  "</EnumerationResults></ListBucketResult>";
 
 /** Lists `names`, and answers each single-file delete with `remove(name)`. */
 function mockPerFile(
@@ -199,6 +199,19 @@ for (const [name, make] of Object.entries(batched)) {
       expect(err.removed.length).toBe(1000);
       expect(err.failed.length).toBe(1500);
       expect(err.message).toContain("and 1495 more");
+    });
+
+    it("adds the files refused before a request that fails", async () => {
+      let requests = 0;
+      mockBatched(named(1500), (batch) =>
+        ++requests === 1
+          ? result(batch.slice(1), [["f0.txt", "AccessDenied"]])
+          : makeResponse("", 403),
+      );
+      const err = await caught(() => make().remove(/./));
+      expect(requests).toBe(2);
+      expect(failedPaths(err)).toEqual(["f0.txt", ...named(1500).slice(1000)]);
+      expect(err.removed.length).toBe(999);
     });
 
     it("wraps a lost connection", async () => {

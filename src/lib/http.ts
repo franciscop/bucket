@@ -192,6 +192,24 @@ export async function readToken<T extends { access_token: string }>(
   return data;
 }
 
+/** The error for a 200 that something else answered, like a web page. */
+export const strangeAnswer = (provider: string, what: string) =>
+  new BucketError(
+    `${provider} ${what} error: the answer is not from ${provider}. Check that the "url" option is the address of its API`,
+    { provider },
+  );
+
+/** The JSON of an answer, whose parser's error would not say what is wrong. */
+export const readJson = <T>(
+  res: Response,
+  provider: string,
+  what: string,
+): Promise<T> =>
+  res.json().catch((err) => {
+    if (err instanceof BucketError) throw err;
+    throw strangeAnswer(provider, what);
+  });
+
 /** Rethrows a failed connection as ABORTED or NETWORK. Without an abort, a
  * TimeoutError is the runtime's own limit. */
 export function connectionError(

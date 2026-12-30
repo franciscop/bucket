@@ -47,7 +47,7 @@ describe("the role of an EKS pod", () => {
         return makeResponse(role());
       }
       sent = new Headers(init?.headers);
-      return makeResponse("");
+      return makeResponse("<ListBucketResult/>");
     });
     const bucket = S3("b", { region: "us-west-2" });
     await bucket.list();
@@ -68,7 +68,7 @@ describe("the role of an EKS pod", () => {
     irsa();
     const tokens: (string | null)[] = [];
     mockFetch(async (url, init) => {
-      if (!url.includes("sts.")) return makeResponse("");
+      if (!url.includes("sts.")) return makeResponse("<ListBucketResult/>");
       tokens.push(
         new URLSearchParams(String(init?.body)).get("WebIdentityToken"),
       );
@@ -79,6 +79,36 @@ describe("the role of an EKS pod", () => {
     writeFileSync(token, "second");
     await bucket.list();
     expect(tokens).toEqual(["first+token", "second"]);
+  });
+
+  it("gets new keys a minute before the old ones expire", async () => {
+    irsa();
+    for (const [seconds, logins] of [
+      [50, 2],
+      [90, 1],
+    ]) {
+      let asked = 0;
+      mockFetch(async (url) => {
+        if (!url.includes("sts.")) return makeResponse("<ListBucketResult/>");
+        asked++;
+        return makeResponse(role(seconds / 60));
+      });
+      const bucket = S3("b");
+      await bucket.list();
+      await bucket.list();
+      expect(asked).toBe(logins);
+    }
+  });
+
+  it("tries again when the login is busy", async () => {
+    irsa();
+    let asked = 0;
+    mockFetch(async (url) => {
+      if (!url.includes("sts.")) return makeResponse("<ListBucketResult/>");
+      return asked++ ? makeResponse(role()) : makeResponse("", 503);
+    });
+    expect(await S3("b").list()).toEqual([]);
+    expect(asked).toBe(2);
   });
 
   it("explains why the role was refused, without the token", async () => {
@@ -107,7 +137,7 @@ describe("the role of an EKS pod", () => {
     irsa();
     mockFetch(async (url) => {
       expect(url).not.toContain("sts.");
-      return makeResponse("");
+      return makeResponse("<ListBucketResult/>");
     });
     await S3("b", { id: "x", secret: "y" }).list();
   });
@@ -119,7 +149,8 @@ describe("the role of an EKS pod", () => {
     env.AWS_CONTAINER_AUTHORIZATION_TOKEN = "other";
     let auth: string | null = null;
     mockFetch(async (url, init) => {
-      if (!url.includes("169.254.170.23")) return makeResponse("");
+      if (!url.includes("169.254.170.23"))
+        return makeResponse("<ListBucketResult/>");
       auth = new Headers(init?.headers).get("authorization");
       return Response.json({
         AccessKeyId: "i",

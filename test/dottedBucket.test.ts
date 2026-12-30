@@ -34,7 +34,7 @@ describe("S3 bucket addresses", () => {
       mockFetch(async (url, init) => {
         sent.push(url.split("?")[0]);
         source ??= new Headers(init!.headers).get("x-amz-copy-source");
-        return new Response("<ListBucketResult></ListBucketResult>");
+        return new Response("<ListBucketResult/><CopyObjectResult/>");
       });
       const bucket = make(name);
       const file = bucket.file("a.txt");

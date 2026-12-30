@@ -55,7 +55,7 @@ for (const [name, { make, max, id, url: batchUrl, path }] of Object.entries(
                 JSON.stringify({ items: names.map((name) => ({ name })) }),
               )
             : makeResponse(
-                names.map((n) => `<Blob><Name>${n}</Name></Blob>`).join(""),
+                `<EnumerationResults>${names.map((n) => `<Blob><Name>${n}</Name></Blob>`).join("")}</EnumerationResults>`,
               );
         expect(url).toBe(batchUrl);
         const body = await new Response(init.body).text();

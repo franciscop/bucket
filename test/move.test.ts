@@ -47,7 +47,8 @@ function mockRemote(): string[] {
           }),
         ),
       );
-    return Promise.resolve(makeResponse("{}"));
+    const body = init?.method === "PUT" ? "<CopyObjectResult/>" : "{}";
+    return Promise.resolve(makeResponse(body));
   });
   return deletes;
 }
@@ -64,6 +65,16 @@ describe("moving a remote file onto itself", () => {
     "S3 default and explicit AWS endpoints": () => [
       s3().file("f"),
       s3("b", "https://s3.us-east-1.amazonaws.com").file("f"),
+    ],
+    "S3 default and explicit endpoints in China": () => [
+      s3("b", "", "cn-north-1").file("f"),
+      s3("b", "https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1").file("f"),
+    ],
+    "S3 default and explicit endpoints in the European Sovereign Cloud": () => [
+      s3("b", "", "eusc-de-east-1").file("f"),
+      s3("b", "https://s3.eusc-de-east-1.amazonaws.eu", "eusc-de-east-1").file(
+        "f",
+      ),
     ],
     "R2 separate instances": () => [r2().file("f"), r2().file("f")],
     "R2 through the S3 provider": () => [

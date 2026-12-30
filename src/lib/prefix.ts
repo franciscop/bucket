@@ -48,7 +48,11 @@ export const fileKey = (prefix: string, name: string): string => {
 // Prefix for `bucket.folder(path)`: pure navigation. "../" climbs to the
 // parent folder, a leading "/" anchors at the bucket root, and only the bucket
 // root itself is impassable. "" means the bucket root.
-export const folderKey = resolvePath;
+export const folderKey = (prefix: string, path: string): string => {
+  // An empty variable would then list, or delete, the parent folder.
+  if (path === "") invalid(path, 'use folder(".") for this same folder');
+  return resolvePath(prefix, path);
+};
 
 // Key for a copyTo()/moveTo() string destination: navigates like folder(),
 // and a trailing "/" means "into that folder, keeping the file name".

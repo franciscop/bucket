@@ -2,7 +2,7 @@ import { signAzure } from "./sign.ts";
 import { toBytes } from "../lib/bytes.ts";
 import { unescapeXml, extractTags, getTag } from "../lib/xml.ts";
 import { checkOptions, type ReadOptions } from "../lib/abort.ts";
-import { Http, type Authorizer } from "../lib/http.ts";
+import { Http, strangeAnswer, type Authorizer } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
@@ -109,6 +109,8 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
       what: "list",
     });
     const xml = await res.text();
+    if (!/<EnumerationResults\b/.test(xml))
+      throw strangeAnswer(this.ctx.provider, "list");
     return {
       // An account with a hierarchical namespace lists its folders too.
       keys: extractTags(xml, "Blob")

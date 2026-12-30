@@ -5,7 +5,7 @@ import BucketError from "../lib/BucketError.ts";
 import { address } from "../lib/config.ts";
 import { encodeSegment, publicUrlFrom } from "../lib/urls.ts";
 import type { ReadOptions } from "../lib/abort.ts";
-import { backoff, cleanupSignal, type Http } from "../lib/http.ts";
+import { backoff, cleanupSignal, readJson, type Http } from "../lib/http.ts";
 import {
   assertHeaderSafe,
   changesInfo,
@@ -30,6 +30,7 @@ export interface GCSObjectMeta {
   contentDisposition?: string;
   contentEncoding?: string;
   contentLanguage?: string;
+  customTime?: string;
   metadata?: Record<string, string>;
 }
 
@@ -85,7 +86,8 @@ export class GCSFile extends BaseFile<GCSContext> {
       ok: [404],
       what: "info",
     });
-    return res.status === 404 ? null : ((await res.json()) as GCSObjectMeta);
+    if (res.status === 404) return null;
+    return readJson<GCSObjectMeta>(res, this.provider, "info");
   }
 
   protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
@@ -230,9 +232,12 @@ export class GCSFile extends BaseFile<GCSContext> {
       body: JSON.stringify({
         contentEncoding: old.contentEncoding,
         contentLanguage: old.contentLanguage,
+        customTime: old.customTime,
         // Sent even when it is empty, or it could keep the original one.
         metadata: {},
         ...this.at(key).#meta(keepInfo(opts, toInfo(old))),
+        // As they are, since other tools can have capital letters in the keys.
+        ...(opts.metadata == null && { metadata: old.metadata }),
       }),
     };
     const url = `${this.#url}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
@@ -245,10 +250,11 @@ export class GCSFile extends BaseFile<GCSContext> {
         signal: opts.signal,
         what: "COPY",
       });
-      const data = (await res.json()) as {
-        done?: boolean;
-        rewriteToken?: string;
-      };
+      const data = await readJson<{ done?: boolean; rewriteToken?: string }>(
+        res,
+        this.provider,
+        "COPY",
+      );
       if (data.done) return;
       token = data.rewriteToken ?? "";
     } while (token);

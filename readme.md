@@ -312,7 +312,7 @@ bucket.folder("public");
 bucket.folder("public/css").folder("../"); // the parent folder, "public"
 ```
 
-It behaves like any other bucket, but it only sees that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.remove()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`.
+It behaves like any other bucket, but it only sees that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.remove()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder(".")` is the same folder, `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`. So does an empty name, since an empty variable would otherwise open the parent folder.
 
 ```js
 const assets = bucket.folder("public");
@@ -320,7 +320,7 @@ await assets.file("favicon.ico").write(icon); // stored at "public/favicon.ico"
 const styles = await assets.folder("css").list(); // only files under "public/css/"
 ```
 
-Since `folder()` can navigate anywhere in the bucket, check any name that comes from a user before passing it. Otherwise `"../admin"` opens another folder, and an empty name opens the parent one:
+Since `folder()` can navigate anywhere in the bucket, check any name that comes from a user before passing it. Otherwise `"../admin"` opens another folder, and `"."` or `"/"` a parent one:
 
 ```js
 if (!/^[\w-]+$/.test(username)) throw new Error("Invalid username");
@@ -1018,6 +1018,8 @@ Symlinks inside the folder are followed when you read them by name, even to outs
 
 Upper and lower case follow the rules of the disk. On macOS and Windows `a.txt` and `A.txt` are usually the same file, while on Linux and on the remote providers they are two.
 
+A name cannot be a file and a folder at the same time, as it can on the remote providers: with a file `users/1`, writing `users/1/avatar.png` throws a `BucketError` with code `"CONFLICT"`.
+
 `list()` skips linked files and folders, so `bucket.remove()` never deletes what is inside of a linked folder. Opening that folder by its name does reach it: `bucket.folder("link").remove(/./)` deletes the files inside, even if they are outside of the bucket.
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
@@ -1695,7 +1697,7 @@ sharp runs anywhere Node does. On Bun, [`Bun.Image`](#resize-with-bunimage) does
 
 ### Resize with `Bun.Image`
 
-Bun ships a native image processor, [`Bun.Image`](https://bun.sh/docs/api/image), with no dependencies. It reads `Uint8Array` / `Buffer` / `ArrayBuffer` / `Blob` and outputs the same, so it plugs straight into a bucket file: read the bytes, transform, then write the result back.
+Bun ships a native image processor, [`Bun.Image`](https://bun.com/docs/runtime/image), with no dependencies. It reads `Uint8Array` / `Buffer` / `ArrayBuffer` / `Blob` and outputs the same, so it plugs straight into a bucket file: read the bytes, transform, then write the result back.
 
 ```js
 const src = bucket.file("photos/original.jpg");

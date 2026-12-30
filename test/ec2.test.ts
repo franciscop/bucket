@@ -27,8 +27,13 @@ describe("an EC2 machine that does not answer", () => {
   restoreFetch();
   // The limit of each request, without waiting for all of it.
   const { timeout } = AbortSignal;
+  let limits: number[] = [];
   beforeEach(() => {
-    AbortSignal.timeout = (ms) => timeout.call(AbortSignal, ms / 100);
+    limits = [];
+    AbortSignal.timeout = (ms) => {
+      limits.push(ms);
+      return timeout.call(AbortSignal, ms / 100);
+    };
   });
   afterEach(() => {
     AbortSignal.timeout = timeout;
@@ -63,5 +68,6 @@ describe("an EC2 machine that does not answer", () => {
     const err = await caught(() => S3("b").file("a.txt").text());
     expect(err.code).toBe("NETWORK");
     expect(err.message).toContain("AWS_ACCESS_KEY_ID");
+    expect(limits).toEqual([3000, 3000]);
   });
 });

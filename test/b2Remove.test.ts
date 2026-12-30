@@ -82,11 +82,21 @@ describe("B2 bucket.remove() in batches", () => {
 
   it("goes one by one for only the batch that failed", async () => {
     const { batches, hidden } = mockB2(named(2500), {
-      batch: (keys, n) => (n === 1 ? makeResponse("", 503) : confirm(keys)),
+      batch: (keys) =>
+        keys[0] === "f0.txt" ? makeResponse("", 503) : confirm(keys),
     });
     await make().remove(/./);
-    expect(batches.length).toBe(3);
+    expect(batches.length).toBe(5 + 2);
     expect(hidden.length).toBe(1000);
+  });
+
+  it("tries a batch again before going one by one", async () => {
+    const { batches, hidden } = mockB2(named(1000), {
+      batch: (keys, n) => (n === 1 ? makeResponse("", 503) : confirm(keys)),
+    });
+    expect((await make().remove(/./)).length).toBe(1000);
+    expect(batches.length).toBe(2);
+    expect(hidden).toEqual([]);
   });
 
   it("goes one by one for the files a batch did not remove", async () => {

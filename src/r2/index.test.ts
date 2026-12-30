@@ -474,7 +474,7 @@ describe("R2 file().copyTo()", () => {
       capturedMethod = init?.method;
       capturedCopySource =
         new Headers(init?.headers).get("x-amz-copy-source") ?? undefined;
-      return Promise.resolve(makeResponse(null, 200));
+      return Promise.resolve(makeResponse("<CopyObjectResult/>"));
     });
     await bucket.file("src.txt").copyTo("dst.txt");
     expect(capturedMethod).toBe("PUT");
@@ -497,7 +497,9 @@ describe("R2 file().moveTo()", () => {
     mockFetch((_, init) => {
       methods.push(init?.method ?? "GET");
       return Promise.resolve(
-        makeResponse(null, init?.method === "DELETE" ? 204 : 200),
+        init?.method === "DELETE"
+          ? makeResponse(null, 204)
+          : makeResponse("<CopyObjectResult/>"),
       );
     });
     await bucket.file("src.txt").moveTo("dst.txt");
@@ -521,7 +523,9 @@ describe("R2 file().rename()", () => {
     mockFetch((url, init) => {
       capturedUrls.push(url as string);
       return Promise.resolve(
-        makeResponse(null, init?.method === "DELETE" ? 204 : 200),
+        init?.method === "DELETE"
+          ? makeResponse(null, 204)
+          : makeResponse("<CopyObjectResult/>"),
       );
     });
     await bucket.file("dir/old.txt").rename("new.txt");

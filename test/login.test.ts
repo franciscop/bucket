@@ -228,10 +228,34 @@ describe("listing a folder with a space on Azure", () => {
     const urls: string[] = [];
     mockFetch(async (url) => {
       urls.push(url);
-      return new Response("<R/>");
+      return new Response("<EnumerationResults/>");
     });
     const bucket = Azure("c", { account: "a", key: "eA==" });
     await bucket.folder("my photos/a+b").list();
     expect(urls[0]).toEndWith("prefix=my%20photos%2Fa%2Bb%2F");
+  });
+});
+
+describe("the token of an Azure identity", () => {
+  restoreFetch();
+
+  it("is replaced a minute before it expires", async () => {
+    for (const [seconds, logins] of [
+      [50, 2],
+      [90, 1],
+    ]) {
+      let asked = 0;
+      mockFetch(async (url) => {
+        if (!url.includes("/identity/"))
+          return new Response("<EnumerationResults/>");
+        asked++;
+        const expires_on = String(Date.now() / 1000 + seconds);
+        return Response.json({ access_token: "token", expires_on });
+      });
+      const bucket = Azure("c", { account: "a" });
+      await bucket.list();
+      await bucket.list();
+      expect(asked).toBe(logins);
+    }
   });
 });

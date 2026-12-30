@@ -389,6 +389,8 @@ describe("Azure file().signedUrl()", () => {
     expect(url).toContain(TEST_ACCOUNT);
     expect(url).toContain("sig=");
     expect(url).toContain("sp=r");
+    const end = Date.parse(new URL(url!).searchParams.get("se")!);
+    expect(Math.abs(end - Date.now() - 3600_000)).toBeLessThan(5000);
   });
 });
 
@@ -401,6 +403,8 @@ describe("Azure file().uploadUrl()", () => {
     const url = await bucket.file("file.txt").uploadUrl({ expires: 3600 });
     expect(url).toContain("sig=");
     expect(url).toContain("sp=w");
+    const end = Date.parse(new URL(url!).searchParams.get("se")!);
+    expect(Math.abs(end - Date.now() - 3600_000)).toBeLessThan(5000);
   });
 });
 

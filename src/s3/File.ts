@@ -2,7 +2,7 @@ import type { ReadOptions } from "../lib/abort.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
 import type { FileContext } from "../lib/context.ts";
 import { address } from "../lib/config.ts";
-import { retry, type Http } from "../lib/http.ts";
+import { retry, strangeAnswer, type Http } from "../lib/http.ts";
 import {
   changesInfo,
   infoFromHeaders,
@@ -164,7 +164,10 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
         what: "COPY",
       });
       // A move deletes the source next, so the copy has to be there.
-      assertDone(await res.text(), this.provider, "COPY");
+      const xml = await res.text();
+      assertDone(xml, this.provider, "COPY");
+      if (!/<CopyObjectResult\b/.test(xml))
+        throw strangeAnswer(this.provider, "COPY");
     };
     try {
       await retry(copy, { tries: 3, signal });

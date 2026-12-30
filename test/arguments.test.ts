@@ -102,6 +102,39 @@ for (const [name, bucket] of Object.entries({
       expect(await file.text()).toBe("x");
     });
 
+    it("explains the most common mistakes", async () => {
+      const file = await bucket.file("mistakes.txt").write("x");
+      const mistakes: Record<string, [() => unknown, string]> = {
+        "an empty folder": [() => bucket.folder(""), "INVALID_PATH"],
+        "a missing await": [
+          () => file.write({ text: file.text() }),
+          "INVALID_CONTENT",
+        ],
+        "a missing await in a list": [
+          () => file.write([file.text()]),
+          "INVALID_CONTENT",
+        ],
+        "a bucket as the content": [
+          () => file.write(bucket),
+          "INVALID_CONTENT",
+        ],
+        "a wrong type": [
+          () => bucket.create("x", { type: 5 }),
+          "INVALID_CONTENT",
+        ],
+        "a date as expires": [
+          () => file.signedUrl({ expires: new Date() }),
+          "INVALID_CONFIG",
+        ],
+      };
+      for (const [name, [run, code]] of Object.entries(mistakes))
+        expect([name, await codeOf(run)]).toEqual([name, code]);
+      expect(() => bucket.folder("")).toThrow('folder(".")');
+      expect(await file.text()).toBe("x");
+      const files = await bucket.folder("docs").folder(".").list();
+      expect(files).toEqual([]);
+    });
+
     it("explains the filter of each method", async () => {
       for (const method of ["list", "count", "scan"]) {
         const err = await caught(() => bucket[method]("*.txt"));

@@ -1068,6 +1068,8 @@ describe("B2 file().signedUrl()", () => {
     });
     await bucket.file("hello.txt").signedUrl({ expires: "30min" });
     expect(capturedBody["validDurationInSeconds"]).toBe(1800);
+    // Without it, the URL would open any file of the bucket.
+    expect(capturedBody["fileNamePrefix"]).toBe("hello.txt");
   });
 });
 

@@ -4,7 +4,7 @@ import {
   throwIfAborted,
   type ReadOptions,
 } from "../lib/abort.ts";
-import { Http, isTransient } from "../lib/http.ts";
+import { Http, isTransient, readJson, retry } from "../lib/http.ts";
 import signS3 from "../s3/sign.ts";
 import deleteObjects, { MAX_DELETE } from "../s3/deleteObjects.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
@@ -89,10 +89,10 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
       signal: opts?.signal,
       what: "list",
     });
-    const data = (await res.json()) as {
+    const data = await readJson<{
       files: { fileName: string }[];
       nextFileName?: string;
-    };
+    }>(res, this.ctx.provider, "list");
     return { keys: data.files.map((f) => f.fileName), next: data.nextFileName };
   }
 
@@ -109,7 +109,9 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
       if (batches)
         try {
           const options = { provider, http, url, signal };
-          const missed = await deleteObjects(left, options);
+          const missed = await retry(() => deleteObjects(left, options), {
+            signal,
+          });
           left = missed.map(({ file }) => file as B2File);
         } catch (err) {
           throwIfAborted(signal);

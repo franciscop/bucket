@@ -161,7 +161,7 @@ describe("copies with other options", () => {
         sent.push({ step, headers: new Headers(init?.headers), body });
         return init?.method === "HEAD"
           ? makeResponse(null, 200, { ...stored, ...headers })
-          : Response.json({ done: true, ...json });
+          : Response.json({ done: true, xml: "<CopyObjectResult/>", ...json });
       });
       return sent;
     };
@@ -188,7 +188,8 @@ describe("copies with other options", () => {
           size: "5",
           contentType: meta.type,
           contentEncoding: "gzip",
-          metadata: meta.metadata,
+          customTime: "2026-01-01T00:00:00Z",
+          metadata: { firebaseTokens: "ana" },
         },
       );
       const file = GCS("b", { anonymous: true }).file("a.txt");
@@ -198,8 +199,9 @@ describe("copies with other options", () => {
         name: "b.html",
         contentType: meta.type,
         contentEncoding: "gzip",
+        customTime: "2026-01-01T00:00:00Z",
         cacheControl: "max-age=3600",
-        metadata: meta.metadata,
+        metadata: { firebaseTokens: "ana" },
       });
       await file.copyTo("b.html", { metadata: {} });
       expect(sent[3].body.metadata).toEqual({});

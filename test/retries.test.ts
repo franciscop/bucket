@@ -21,7 +21,9 @@ describe("trying again", () => {
     let calls = 0;
     mockFetch(async (_, init) => {
       if (init?.method !== "POST")
-        return makeResponse("<Contents><Key>a</Key></Contents>");
+        return makeResponse(
+          "<ListBucketResult><Contents><Key>a</Key></Contents></ListBucketResult>",
+        );
       return calls++
         ? makeResponse("<Deleted><Key>a</Key></Deleted>")
         : makeResponse("", 503);

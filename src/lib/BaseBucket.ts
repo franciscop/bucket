@@ -12,6 +12,7 @@ import { discard } from "./content.ts";
 import { hide, type FileContext } from "./context.ts";
 import { assertFilter, requireFilter } from "./filter.ts";
 import { randomName } from "./nanoid.ts";
+import { assertWriteOptions } from "./meta.ts";
 import { pool } from "./pool.ts";
 import { fileKey, folderKey, scope } from "./prefix.ts";
 import type {
@@ -183,10 +184,11 @@ export abstract class BaseBucket<
     );
   }
 
-  async create(content: WriteContent, options?: WriteOptions): Promise<F> {
+  async create(content: WriteContent, options: WriteOptions = {}): Promise<F> {
     let file: F;
     try {
       throwIfAborted(options?.signal);
+      assertWriteOptions(options, "create()");
       file = this.file(randomName(content, options));
     } catch (err) {
       discard(content);
