@@ -1441,25 +1441,86 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         }
       });
 
-      it("round-trips cacheControl and disposition via info()", async () => {
+      it("round-trips cache and disposition via info()", async () => {
         const name = testFile("txt");
         await bucket.file(name).write("x", {
-          cacheControl: "max-age=60",
+          cache: "max-age=60",
           disposition: "inline",
         });
         const info = await bucket.file(name).info();
         // The filesystem has no metadata store, so it reports neither.
         if (bucket.type === "FS") {
-          expect(info!.cacheControl).toBeUndefined();
+          expect(info!.cache).toBeUndefined();
           expect(info!.disposition).toBeUndefined();
         } else {
-          expect(`${bucket.type}: ${info!.cacheControl}`).toBe(
+          expect(`${bucket.type}: ${info!.cache}`).toBe(
             `${bucket.type}: max-age=60`,
           );
           expect(`${bucket.type}: ${info!.disposition}`).toBe(
             `${bucket.type}: inline`,
           );
         }
+      });
+
+      it("copyTo() and moveTo() change only the options passed", async () => {
+        const src = bucket.file(testFile("txt"));
+        const metadata = { foo: "bar" };
+        await src.write("x", { cache: 60, disposition: "inline", metadata });
+        const describe = async (file: typeof src) => {
+          expect(await file.text()).toBe("x");
+          const info = (await file.info())!;
+          return [info.type, info.cache, info.disposition, info.metadata.foo];
+        };
+        const stored = bucket.type !== "FS";
+        const { type } = (await src.info())!;
+
+        const a = await src.copyTo(testFile("html"), { cache: "1h" });
+        if (stored)
+          expect(await describe(a)).toEqual([
+            type,
+            "max-age=3600",
+            "inline",
+            "bar",
+          ]);
+        const b = await a.moveTo(testFile("html"), {
+          type: "png",
+          // The GCS emulator ignores an empty one.
+          metadata: bucket.type === "GCS" ? { other: "1" } : {},
+        });
+        expect(await a.exists()).toBe(false);
+        if (stored)
+          expect(await describe(b)).toEqual([
+            "image/png",
+            "max-age=3600",
+            "inline",
+            undefined,
+          ]);
+        const c = await b.copyTo(testFile("html"), { metadata: { foo: "2" } });
+        if (stored) expect((await describe(c))[3]).toBe("2");
+        if (stored) expect((await describe(src))[1]).toBe("max-age=60");
+      });
+
+      it("copyTo() with options keeps a file compressed", async () => {
+        const src = bucket.file(testFile("txt"));
+        const url = await src.uploadUrl({ expires: 60 });
+        if (!url) return;
+        const headers: Record<string, string> =
+          bucket.type === "Azure"
+            ? {
+                "x-ms-blob-type": "BlockBlob",
+                "x-ms-blob-content-encoding": "gzip",
+              }
+            : { "content-encoding": "gzip" };
+        const body = Bun.gzipSync("compressed");
+        const res = await fetch(url, {
+          method: "PUT",
+          body,
+          headers,
+        } as RequestInit);
+        expect(`${bucket.type} ${res.status}`).toMatch(/ 20[01]$/);
+        const copy = await src.copyTo(testFile("txt"), { cache: "1h" });
+        expect(await copy.text()).toBe("compressed");
+        await src.remove();
       });
 
       it("rejects non-ASCII metadata where it travels as headers", async () => {

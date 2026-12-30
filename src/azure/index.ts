@@ -1,7 +1,7 @@
 import { signAzure } from "./sign.ts";
 import { toBytes } from "../lib/bytes.ts";
 import { unescapeXml, extractTags, getTag } from "../lib/xml.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { checkOptions, type ReadOptions } from "../lib/abort.ts";
 import { Http, type Authorizer } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
@@ -88,7 +88,7 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
   }
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { container, url } = this.ctx;
     return {
       type: this.type,

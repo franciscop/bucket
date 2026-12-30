@@ -4,7 +4,7 @@ import {
   loadAuth,
   type GCSAuth,
 } from "./auth.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { checkOptions, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
 import {
@@ -119,7 +119,7 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
   }
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { bucket, url } = this.ctx;
     return {
       type: this.type,

@@ -27,44 +27,6 @@ var BucketError = class extends Error {
   }
 };
 
-// src/lib/abort.ts
-function abortError(signal) {
-  const reason = signal?.reason;
-  const err = new BucketError(reason?.message || "The operation was aborted", {
-    code: "ABORTED",
-    cause: reason
-  });
-  err.name = reason?.name || "AbortError";
-  return err;
-}
-function throwIfAborted(signal) {
-  if (signal?.aborted) throw abortError(signal);
-}
-function rethrow(err, signal) {
-  if (signal?.aborted) throw abortError(signal);
-  const name = err?.name;
-  if (name === "AbortError" || name === "TimeoutError")
-    throw abortError({ reason: err });
-  throw err;
-}
-async function withAbort(signal, fn) {
-  throwIfAborted(signal);
-  try {
-    return await fn();
-  } catch (err) {
-    rethrow(err, signal);
-  }
-}
-function abortable(work, signal) {
-  if (!signal) return work;
-  return new Promise((resolve, reject) => {
-    const abort2 = () => reject(abortError(signal));
-    if (signal.aborted) abort2();
-    signal.addEventListener("abort", abort2, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort2));
-  });
-}
-
 // src/lib/env.ts
 var runtime = globalThis;
 var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
@@ -73,12 +35,25 @@ var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
 var invalidConfig = (message) => {
   throw new BucketError(message, { code: "INVALID_CONFIG" });
 };
-function assertOptions(provider, config, known) {
-  for (const [key, value] of Object.entries(config))
+function assertOptions(owner, options, known, code = "INVALID_CONFIG") {
+  const names = `"${known.join('", "')}"`;
+  if (Object.prototype.toString.call(options) !== "[object Object]")
+    throw new BucketError(
+      `${owner} takes an object of options, with any of ${names}`,
+      { code }
+    );
+  for (const [key, value] of Object.entries(options))
     if (value !== void 0 && !known.includes(key))
-      invalidConfig(
-        `${provider} does not have the option "${key}", only "${known.join('", "')}"`
+      throw new BucketError(
+        `${owner} does not have the option "${key}", only ${names}`,
+        { code }
       );
+  const { signal } = options;
+  if (signal != null && typeof signal.aborted !== "boolean")
+    throw new BucketError(
+      'The option "signal" must be an AbortSignal, like controller.signal',
+      { code }
+    );
 }
 var address = (url) => {
   const { host, pathname } = new URL(url);
@@ -127,6 +102,51 @@ var resolveKeys = (name, own, vars, optional = false) => {
       invalidConfig(`${name} "${key}" has spaces or invalid characters`);
   return { id, secret, sessionToken };
 };
+
+// src/lib/abort.ts
+function abortError(signal) {
+  const reason = signal?.reason;
+  const err = new BucketError(reason?.message || "The operation was aborted", {
+    code: "ABORTED",
+    cause: reason
+  });
+  err.name = reason?.name || "AbortError";
+  return err;
+}
+function assertReadOptions(opts) {
+  if (opts != null) assertOptions("This method", opts, ["signal"]);
+}
+function checkOptions(opts) {
+  assertReadOptions(opts);
+  throwIfAborted(opts?.signal);
+}
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw abortError(signal);
+}
+function rethrow(err, signal) {
+  if (signal?.aborted) throw abortError(signal);
+  const name = err?.name;
+  if (name === "AbortError" || name === "TimeoutError")
+    throw abortError({ reason: err });
+  throw err;
+}
+async function withAbort(signal, fn) {
+  throwIfAborted(signal);
+  try {
+    return await fn();
+  } catch (err) {
+    rethrow(err, signal);
+  }
+}
+function abortable(work, signal) {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort2 = () => reject(abortError(signal));
+    if (signal.aborted) abort2();
+    signal.addEventListener("abort", abort2, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort2));
+  });
+}
 
 // src/lib/bytes.ts
 var encoder = new TextEncoder();
@@ -421,6 +441,8 @@ async function toBody(content) {
   if (content instanceof Blob)
     return content.size > PART_SIZE ? content.stream() : new Uint8Array(await content.arrayBuffer());
   if (content instanceof Response) {
+    if (content.status >= 400)
+      invalid(`The Response to write failed with a ${content.status}`);
     if (content.bodyUsed || content.body?.locked)
       invalid("The Response to write was already read");
     return content.body ?? new Uint8Array(0);
@@ -786,7 +808,7 @@ var BaseBucket = class {
   }
   scan(filter, opts) {
     assertFilter(filter, "scan");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     return this.iterate(filter, opts);
   }
   async *iterate(filter, opts) {
@@ -799,7 +821,7 @@ var BaseBucket = class {
   }
   async list(filter, opts) {
     assertFilter(filter, "list");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const files = [];
     for await (const page of this.pages(filter, opts))
       for (const file of page) files.push(file);
@@ -807,14 +829,14 @@ var BaseBucket = class {
   }
   async count(filter, opts) {
     assertFilter(filter, "count");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     let total = 0;
     for await (const page of this.pages(filter, opts)) total += page.length;
     return total;
   }
   async remove(filter, opts) {
     requireFilter(filter);
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const files = await this.list(filter, opts);
     if (!files.length) return [];
     const errors = /* @__PURE__ */ new Map();
@@ -991,7 +1013,7 @@ function parse(str) {
 // src/lib/expires.ts
 var expiresIn = (opts = {}) => {
   const isOptions = typeof opts === "object" && opts !== null;
-  if (!isOptions || !("expires" in opts) && Object.keys(opts).length)
+  if (!isOptions || Object.keys(opts).some((key) => key !== "expires"))
     throw new BucketError(
       `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
       { code: "INVALID_CONFIG" }
@@ -1272,6 +1294,51 @@ var Http = class _Http {
 };
 
 // src/lib/meta.ts
+var invalidCache = (cache) => {
+  throw new BucketError(
+    `Invalid cache: ${JSON.stringify(cache)}. Use seconds, a duration like "1h", or a header like "private, max-age=60"`,
+    { code: "INVALID_CONTENT" }
+  );
+};
+function cacheHeader(cache) {
+  if (cache == null) return void 0;
+  const isText = typeof cache === "string";
+  const seconds = isText || typeof cache === "number" ? parse(cache) : NaN;
+  if (isText && seconds === null) return cache;
+  if (seconds !== null && seconds >= 0 && seconds < Infinity)
+    return `max-age=${Math.round(seconds)}`;
+  return invalidCache(cache);
+}
+var DIRECTIVE = /^[a-z][\w-]*(=("[^"]*"|[^\s,;"]+))?$/i;
+function assertWriteOptions(options, owner = "write()") {
+  assertOptions(
+    owner,
+    options,
+    ["type", "cache", "disposition", "metadata", "signal"],
+    "INVALID_CONTENT"
+  );
+  for (const key of ["type", "disposition"])
+    if (options[key] != null && typeof options[key] !== "string")
+      throw new BucketError(
+        `The option "${key}" must be a string, got ${typeof options[key]}`,
+        { code: "INVALID_CONTENT" }
+      );
+  const header = cacheHeader(options.cache);
+  const words = header?.match(/([^,"]|"[^"]*"?)+/g) ?? [];
+  if (!words.every((word) => DIRECTIVE.test(word.trim())))
+    invalidCache(options.cache);
+  assertType(options.type);
+}
+var changesInfo = (options) => [options.type, options.cache, options.disposition, options.metadata].some(
+  (value) => value != null
+);
+var keepInfo = (options, info) => ({
+  ...options,
+  type: options.type ?? info.type ?? void 0,
+  cache: options.cache ?? info.cache,
+  disposition: options.disposition ?? info.disposition,
+  metadata: options.metadata ?? info.metadata
+});
 function writeMeta(path2, options = {}, content) {
   for (const [key, value] of Object.entries(options.metadata ?? {}))
     if (typeof value !== "string")
@@ -1281,7 +1348,7 @@ function writeMeta(path2, options = {}, content) {
       );
   return {
     type: resolveContentType(path2, content, options) ?? null,
-    cacheControl: options.cacheControl,
+    cache: cacheHeader(options.cache),
     disposition: options.disposition,
     metadata: Object.fromEntries(
       Object.entries(options.metadata ?? {}).map(([k, v]) => [
@@ -1303,8 +1370,7 @@ function assertHeaderSafe(field, value, provider) {
 function metaHeaders(meta, names) {
   const { provider } = names;
   if (meta.type) assertHeaderSafe("type", meta.type, provider);
-  if (meta.cacheControl)
-    assertHeaderSafe("cacheControl", meta.cacheControl, provider);
+  if (meta.cache) assertHeaderSafe("cache", meta.cache, provider);
   if (meta.disposition)
     assertHeaderSafe("disposition", meta.disposition, provider);
   for (const [k, v] of Object.entries(meta.metadata)) {
@@ -1317,8 +1383,7 @@ function metaHeaders(meta, names) {
   }
   const out = {};
   if (names.type && meta.type) out[names.type] = meta.type;
-  if (names.cacheControl && meta.cacheControl)
-    out[names.cacheControl] = meta.cacheControl;
+  if (names.cache && meta.cache) out[names.cache] = meta.cache;
   if (names.disposition && meta.disposition)
     out[names.disposition] = meta.disposition;
   if (names.metaPrefix !== void 0)
@@ -1326,9 +1391,9 @@ function metaHeaders(meta, names) {
       out[names.metaPrefix + k] = v;
   return out;
 }
-function metaExtras(cacheControl, disposition) {
+function metaExtras(cache, disposition) {
   return {
-    ...cacheControl ? { cacheControl } : {},
+    ...cache ? { cache } : {},
     ...disposition ? { disposition } : {}
   };
 }
@@ -1392,7 +1457,8 @@ var BaseFile = class _BaseFile {
   chunks(_options) {
     return null;
   }
-  /** Copies this file to an already-resolved key in the same bucket. */
+  /** Copies this file to an already-resolved key in the same bucket, keeping
+   * what the options do not change. */
   async _copy(key, opts) {
     await this.at(key).write(this, opts);
   }
@@ -1467,7 +1533,7 @@ var BaseFile = class _BaseFile {
     );
   }
   async get(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
       return (await this.fromStart(opts)).get(opts);
     if (this.range && isEmptyRange(this.range))
@@ -1492,7 +1558,7 @@ var BaseFile = class _BaseFile {
     }
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const info = await this.stat(opts);
     throwIfAborted(opts?.signal);
     if (!info) return null;
@@ -1519,9 +1585,9 @@ var BaseFile = class _BaseFile {
   }
   async write(content, options = {}) {
     let body;
-    await withAbort(options.signal, async () => {
+    await withAbort(options?.signal, async () => {
       this.assertWhole("write");
-      assertType(options.type);
+      assertWriteOptions(options);
       const data = isJson(content) ? fromJson(content) : content;
       const kept = await this.inherit(content, options);
       body = await toBody(data);
@@ -1554,14 +1620,7 @@ var BaseFile = class _BaseFile {
     if (file instanceof _BaseFile && !file.storesMeta) return options;
     const opts = { signal: options.signal };
     const info = await (file instanceof _BaseFile ? file.stat(opts) : file.info(opts));
-    if (!info) return options;
-    return {
-      ...options,
-      type: options.type ?? info.type ?? void 0,
-      cacheControl: options.cacheControl ?? info.cacheControl,
-      disposition: options.disposition ?? info.disposition,
-      metadata: options.metadata ?? info.metadata
-    };
+    return info ? keepInfo(options, info) : options;
   }
   /** Whether a server-side copy can write `dest`: another file of the same
    * bucket() call, through any folder, so with the same credentials. */
@@ -1570,8 +1629,9 @@ var BaseFile = class _BaseFile {
     const [own, other] = [this.ctx, dest.ctx];
     return this.path !== dest.path && this.constructor === dest.constructor && Object.keys(own).every((k) => k === "prefix" || own[k] === other[k]);
   }
-  async copyTo(dest, opts) {
-    throwIfAborted(opts?.signal);
+  async copyTo(dest, opts = {}) {
+    assertWriteOptions(opts, "copyTo()");
+    throwIfAborted(opts.signal);
     if (typeof dest !== "string") {
       if (typeof dest?.write !== "function")
         throw new BucketError(
@@ -1589,25 +1649,33 @@ var BaseFile = class _BaseFile {
   }
   async remove(opts) {
     this.assertWhole("remove");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     await this._delete(opts);
     return this;
   }
-  async moveTo(dest, opts) {
+  async moveTo(dest, opts = {}) {
     this.assertWhole("moveTo");
     if (dest instanceof _BaseFile) dest.assertWhole("moveTo");
-    throwIfAborted(opts?.signal);
+    assertWriteOptions(opts, "moveTo()");
+    throwIfAborted(opts.signal);
     if (typeof dest === "string") dest = this.at(this.destination(dest));
     if (dest instanceof _BaseFile && dest.constructor === this.constructor) {
       if (await this._move(dest)) return dest;
-      if (await this.same(dest)) return dest;
+      if (await this.same(dest)) {
+        if (!changesInfo(opts)) return dest;
+        throw new BucketError(
+          "moveTo() cannot change the options of a file that stays in place, use file.write(file, options) instead",
+          { code: "INVALID_CONTENT" }
+        );
+      }
     }
     const moved = await this.copyTo(dest, opts);
-    await this.remove(opts);
+    await this.remove({ signal: opts.signal });
     return moved;
   }
   async rename(name, opts) {
     this.assertWhole("rename");
+    checkOptions(opts);
     if (typeof name !== "string" || ["", ".", ".."].includes(name) || name.includes("\\"))
       throw new BucketError(`rename() needs a file name, got "${name}"`, {
         code: "INVALID_PATH"
@@ -1625,6 +1693,7 @@ var BaseFile = class _BaseFile {
     return this.remove(opts);
   }
   stream(opts) {
+    assertReadOptions(opts);
     const signal = opts?.signal;
     return promiseToReadable(
       async (cancelled) => {
@@ -1652,7 +1721,7 @@ var BaseFile = class _BaseFile {
   }
   writable(options = {}) {
     this.assertWhole("writable");
-    assertType(options.type);
+    assertWriteOptions(options);
     return this.sink(options);
   }
   /** Like writable(), but the type can also come from a file or a Response,
@@ -1660,9 +1729,10 @@ var BaseFile = class _BaseFile {
   sink(options) {
     return chunkedWritable(this.#uploader(options), options.signal);
   }
-  nodeWritable(options) {
+  nodeWritable(options = {}) {
     const { Writable } = this.#node();
-    const signal = options?.signal;
+    assertWriteOptions(options);
+    const { signal } = options;
     const canceller = new AbortController();
     const cancel = () => canceller.abort(signal?.reason);
     if (signal?.aborted) cancel();
@@ -1873,7 +1943,7 @@ var FSFile = class extends BaseFile {
         await this.#assertFile(err);
         return fsError(err);
       }),
-      opts?.signal
+      opts.signal
     );
   }
   destination(dest) {
@@ -1911,6 +1981,7 @@ var FSFile = class extends BaseFile {
   }
   // Streams straight from disk instead of buffering the whole file.
   stream(opts) {
+    assertReadOptions(opts);
     return promiseToReadable(
       async () => stream.Readable.toWeb(
         this.nodeReadable(opts)
@@ -1918,6 +1989,7 @@ var FSFile = class extends BaseFile {
     );
   }
   nodeReadable(opts) {
+    assertReadOptions(opts);
     const readable = stream.Readable.from(this.#chunks(), {
       objectMode: false
     });
@@ -2020,7 +2092,7 @@ var FileSystemBucket = class extends BaseBucket {
     return super.folder(path2);
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { root } = this.ctx;
     return {
       type: this.type,
@@ -2061,18 +2133,17 @@ var FileSystemBucket = class extends BaseBucket {
 };
 function FileSystem(path2, config = {}) {
   if (!fs || !path)
-    throw new BucketError(
-      "FileSystem needs Node.js 20.16 or later, Bun or Deno",
-      { code: "INVALID_CONFIG" }
-    );
+    throw new BucketError("FS needs Node.js 20.16 or later, Bun or Deno", {
+      code: "INVALID_CONFIG"
+    });
   if (typeof path2 !== "string" || !path2)
-    invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
-  assertOptions("FileSystem", config, ["publicUrl"]);
+    invalidConfig('FS needs a folder, like "./uploads" or "."');
+  assertOptions("FS", config, ["publicUrl"]);
   const ctx = {
     provider: "FS",
     prefix: "",
     publicUrl: publicOrigin(
-      "FileSystem publicUrl",
+      "FS publicUrl",
       config.publicUrl ?? env.FS_PUBLIC_URL
     ),
     root: path.resolve(path2)
@@ -2401,6 +2472,7 @@ async function presignS3(url, method, auth, expiresSeconds) {
 // src/s3/File.ts
 var MAX_COPY = 5e9;
 var KEPT = /^(content-(type|encoding|language|disposition)|cache-control|expires|x-amz-meta-.+)$/;
+var pick = (headers, names) => Object.fromEntries([...headers].filter(([name]) => names.test(name)));
 var isAmazon = (url) => /\.amazonaws\.(com(\.cn)?|eu)$/.test(new URL(url).hostname);
 var bucketId = ({ url, config }) => {
   const { host } = new URL(url);
@@ -2439,7 +2511,7 @@ var S3LikeFile = class extends BaseFile {
     return metaHeaders(this.meta(options), {
       provider: this.provider,
       type: "Content-Type",
-      cacheControl: "Cache-Control",
+      cache: "Cache-Control",
       disposition: "Content-Disposition",
       metaPrefix: "x-amz-meta-"
     });
@@ -2466,13 +2538,27 @@ var S3LikeFile = class extends BaseFile {
       signal: options.signal
     });
   }
+  /** The headers of a copy with other options. S3 replaces all or none, so it
+   * needs the ones of the original. */
+  async #newHeaders(key, opts) {
+    const { headers } = await this.#head(opts);
+    const info = infoFromHeaders(headers, "x-amz-meta-", "x-amz-version-id");
+    return {
+      ...pick(headers, /^(content-(encoding|language)|expires)$/),
+      ...this.at(key).#putHeaders(keepInfo(opts, info))
+    };
+  }
   async _copy(key, opts) {
     if (key === this.path) return super._copy(key, opts);
     const source = `/${this.ctx.config.name}/${encodeKey(this.path)}`;
-    const signal = opts?.signal;
+    const { signal } = opts;
+    const changed = changesInfo(opts) && await this.#newHeaders(key, opts);
     const copy = async () => {
       const res = await this.#http.put(this.#url(key), {
-        headers: { "x-amz-copy-source": source },
+        headers: {
+          "x-amz-copy-source": source,
+          ...changed && { "x-amz-metadata-directive": "REPLACE", ...changed }
+        },
         signal,
         tries: 1,
         what: "COPY"
@@ -2486,26 +2572,26 @@ var S3LikeFile = class extends BaseFile {
       if (![400, 413].includes(status)) throw err;
       const { headers } = await this.#head(opts);
       if (Number(headers.get("content-length")) <= MAX_COPY) throw err;
-      await this.#copyLarge(key, source, headers, opts);
+      const kept = changed || pick(headers, KEPT);
+      await this.#copyLarge(key, source, headers, kept, signal);
     }
   }
   #head(opts) {
     const { signal } = opts ?? {};
     return this.#http.head(this.#url(this.path), { signal, what: "HEAD" });
   }
-  async #copyLarge(key, source, headers, opts) {
+  async #copyLarge(key, source, original, headers, signal) {
     const options = {
       provider: this.provider,
       url: this.#url(key),
       http: this.#http,
-      // A copy in parts does not keep them by itself.
-      headers: Object.fromEntries([...headers].filter(([k]) => KEPT.test(k))),
-      signal: opts?.signal
+      headers,
+      signal
     };
-    const size = Number(headers.get("content-length"));
+    const size = Number(original.get("content-length"));
     await copyInParts(options, source, size, async () => {
-      const now = await this.#head(opts);
-      if (now.headers.get("etag") !== headers.get("etag"))
+      const now = await this.#head({ signal });
+      if (now.headers.get("etag") !== original.get("etag"))
         throw new BucketError(`${this.path} changed while it was copied`, {
           provider: this.provider,
           code: "CONFLICT"
@@ -2623,7 +2709,7 @@ var S3LikeBucket = class extends BaseBucket {
     return new S3LikeFile(key, this.ctx);
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     return {
       type: this.type,
       name: this.ctx.config.name,
@@ -3125,6 +3211,14 @@ async function presignGCS({
 
 // src/gcs/File.ts
 var makeUrl2 = (ctx, path2) => `${ctx.url}/storage/v1/b/${ctx.bucket}/o/${encodeSegment(path2)}`;
+var toInfo = (meta) => ({
+  size: parseInt(meta.size, 10),
+  type: meta.contentType,
+  modified: new Date(meta.updated),
+  version: meta.generation ?? null,
+  metadata: meta.metadata ?? {},
+  ...metaExtras(meta.cacheControl, meta.contentDisposition)
+});
 var GCSFile = class extends BaseFile {
   get #http() {
     return this.ctx.http.for(this.path);
@@ -3145,22 +3239,17 @@ var GCSFile = class extends BaseFile {
       what: "GET"
     });
   }
-  async stat(opts) {
+  async #object(opts) {
     const res = await this.#http.get(this.#url, {
       signal: opts?.signal,
       ok: [404],
       what: "info"
     });
-    if (res.status === 404) return null;
-    const meta = await res.json();
-    return {
-      size: parseInt(meta.size, 10),
-      type: meta.contentType,
-      modified: new Date(meta.updated),
-      version: meta.generation ?? null,
-      metadata: meta.metadata ?? {},
-      ...metaExtras(meta.cacheControl, meta.contentDisposition)
-    };
+    return res.status === 404 ? null : await res.json();
+  }
+  async stat(opts) {
+    const meta = await this.#object(opts);
+    return meta && toInfo(meta);
   }
   // The rest goes as JSON, which can have any text.
   meta(options, content) {
@@ -3173,14 +3262,14 @@ var GCSFile = class extends BaseFile {
     const meta = this.meta(options);
     const out = { name: this.path };
     if (meta.type) out.contentType = meta.type;
-    if (meta.cacheControl) out.cacheControl = meta.cacheControl;
+    if (meta.cache) out.cacheControl = meta.cache;
     if (meta.disposition) out.contentDisposition = meta.disposition;
     if (Object.keys(meta.metadata).length) out.metadata = meta.metadata;
     return out;
   }
   async _put(data, options) {
-    const { type, cacheControl, disposition, metadata } = this.meta(options);
-    const hasMeta = cacheControl || disposition || Object.keys(metadata).length > 0;
+    const { type, cache, disposition, metadata } = this.meta(options);
+    const hasMeta = cache || disposition || Object.keys(metadata).length > 0;
     if (!hasMeta) {
       await this.#http.post(
         this.#uploadUrl(
@@ -3289,12 +3378,24 @@ Content-Type: ${type ?? "application/octet-stream"}\r
     };
   }
   async _copy(key, opts) {
+    const old = changesInfo(opts) ? await this.#object(opts) : null;
+    const changed = old && {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contentEncoding: old.contentEncoding,
+        contentLanguage: old.contentLanguage,
+        // Sent even when it is empty, or it could keep the original one.
+        metadata: {},
+        ...this.at(key).#meta(keepInfo(opts, toInfo(old)))
+      })
+    };
     const url = `${this.#url}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
     let token = "";
     do {
       const query = token && `?rewriteToken=${encodeURIComponent(token)}`;
       const res = await this.#http.post(url + query, {
-        signal: opts?.signal,
+        ...changed,
+        signal: opts.signal,
         what: "COPY"
       });
       const data = await res.json();
@@ -3396,7 +3497,7 @@ var GCSInstance = class extends BaseBucket {
     return new GCSFile(key, this.ctx);
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { bucket, url } = this.ctx;
     return {
       type: this.type,
@@ -3585,7 +3686,7 @@ var AzureFile = class extends BaseFile {
     return metaHeaders(this.meta(options), {
       provider: this.provider,
       type: "x-ms-blob-content-type",
-      cacheControl: "x-ms-blob-cache-control",
+      cache: "x-ms-blob-cache-control",
       disposition: "x-ms-blob-content-disposition",
       metaPrefix: "x-ms-meta-"
     });
@@ -3639,16 +3740,23 @@ var AzureFile = class extends BaseFile {
     };
   }
   async _copy(key, opts) {
+    const { type, cache, disposition, metadata, signal } = opts;
+    const copy = this.at(key);
+    const changed = Object.entries(copy.#blobHeaders(opts));
+    const newMetadata = changed.filter(([k]) => k.startsWith("x-ms-meta-"));
     const res = await this.#http.put(this.#url(key), {
-      headers: { "x-ms-copy-source": this.#url() },
-      signal: opts?.signal,
+      headers: {
+        "x-ms-copy-source": this.#url(),
+        ...Object.fromEntries(newMetadata)
+      },
+      signal,
       what: "COPY"
     });
     let status = res.headers.get("x-ms-copy-status");
     for (let wait = 100; status === "pending"; wait = Math.min(wait * 2, 2e3)) {
-      await abortable(sleep(wait), opts?.signal);
+      await abortable(sleep(wait), signal);
       const head = await this.#http.head(this.#url(key), {
-        signal: opts?.signal,
+        signal,
         what: "copy status"
       });
       status = head.headers.get("x-ms-copy-status");
@@ -3657,6 +3765,33 @@ var AzureFile = class extends BaseFile {
       throw new BucketError(`Azure copy failed: ${status}`, {
         provider: this.provider
       });
+    if (metadata && !newMetadata.length)
+      await this.#http.put(this.#url(key, { comp: "metadata" }), {
+        signal,
+        what: "metadata"
+      });
+    if ([type, cache, disposition].some((value) => value != null))
+      await copy.#setProperties(opts);
+  }
+  /** Changes the ones that a copy cannot. Azure clears those that are missing. */
+  async #setProperties(options) {
+    const { signal } = options;
+    const { headers } = await this.#http.head(this.#url(), {
+      signal,
+      what: "HEAD"
+    });
+    const info = infoFromHeaders(headers, "x-ms-meta-", "x-ms-version-id");
+    const kept = {};
+    for (const name of ["encoding", "language", "md5"]) {
+      const value = headers.get(`content-${name}`);
+      if (value) kept[`x-ms-blob-content-${name}`] = value;
+    }
+    const { metadata: _, ...properties } = keepInfo(options, info);
+    await this.#http.put(this.#url(this.path, { comp: "properties" }), {
+      headers: { ...kept, ...this.#blobHeaders(properties) },
+      signal,
+      what: "properties"
+    });
   }
   same(other) {
     return this.path === other.path && this.ctx.container === other.ctx.container && address(this.ctx.url) === address(other.ctx.url);
@@ -3878,7 +4013,7 @@ var AzureInstance = class extends BaseBucket {
     return new AzureFile(key, this.ctx);
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { container, url } = this.ctx;
     return {
       type: this.type,
@@ -4154,17 +4289,25 @@ var B2File = class extends BaseFile {
       what: "GET"
     });
   }
-  async stat(opts) {
+  // B2 has no metadata-by-name endpoint, but a HEAD on the download-by-name
+  // URL returns it in headers.
+  async #head(opts) {
     const res = await this.#http.head(await this.#downloadUrl(opts?.signal), {
       signal: opts?.signal,
       ok: [404],
       what: "HEAD"
     });
-    if (res.status === 404) return null;
-    const info = infoFromHeaders(res.headers, "x-bz-info-", "x-bz-file-id");
-    const time = res.headers.get("x-bz-upload-timestamp");
+    return res.status === 404 ? null : res.headers;
+  }
+  async stat(opts) {
+    const headers = await this.#head(opts);
+    return headers && this.#info(headers);
+  }
+  #info(headers) {
+    const info = infoFromHeaders(headers, "x-bz-info-", "x-bz-file-id");
+    const time = headers.get("x-bz-upload-timestamp");
     if (time) info.modified = new Date(Number(time));
-    if (info.cacheControl === NO_CACHE) delete info.cacheControl;
+    if (info.cache === NO_CACHE) delete info.cache;
     for (const [key, value] of Object.entries(info.metadata))
       if (key.startsWith("b2-")) delete info.metadata[key];
       else info.metadata[key] = decode2(value);
@@ -4178,7 +4321,7 @@ var B2File = class extends BaseFile {
   #fileInfo(options) {
     return metaHeaders(this.meta(options), {
       provider: this.provider,
-      cacheControl: "b2-cache-control",
+      cache: "b2-cache-control",
       disposition: "b2-content-disposition",
       metaPrefix: ""
     });
@@ -4252,17 +4395,32 @@ var B2File = class extends BaseFile {
       }
     };
   }
+  /** What a copy with other options sends. B2 replaces all or none, so it needs
+   * the ones of the original. */
+  #changed(headers, options) {
+    const fileInfo = this.#fileInfo(options);
+    for (const name of ["content-encoding", "content-language", "expires"]) {
+      const value = headers.get(name);
+      if (value) fileInfo[`b2-${name}`] = value;
+    }
+    return {
+      metadataDirective: "REPLACE",
+      contentType: this.#type(options),
+      fileInfo
+    };
+  }
   async _copy(key, opts) {
-    const info = await this.stat(opts);
+    const headers = await this.#head(opts);
+    const info = headers && this.#info(headers);
     if (!info?.version || info.size > MAX_COPY2) return super._copy(key, opts);
     const res = await this.#api(
       "b2_copy_file",
       {
         sourceFileId: info.version,
         fileName: key,
-        metadataDirective: "COPY"
+        ...changesInfo(opts) ? this.at(key).#changed(headers, keepInfo(opts, info)) : { metadataDirective: "COPY" }
       },
-      { signal: opts?.signal, tries: 5, repeatable: true }
+      { signal: opts.signal, tries: 5, repeatable: true }
     );
     await res.json();
   }
@@ -4337,7 +4495,7 @@ var BackblazeInstance = class extends BaseBucket {
     return new B2File(key, this.ctx);
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const auth = await abortable(this.ctx.session.get(), opts?.signal);
     return {
       type: this.type,
@@ -4428,7 +4586,7 @@ var MemoryFile = class extends BaseFile {
       // Nothing is versioned here: remove() deletes.
       version: null,
       metadata: { ...entry.metadata },
-      ...entry.cacheControl ? { cacheControl: entry.cacheControl } : {},
+      ...entry.cache ? { cache: entry.cache } : {},
       ...entry.disposition ? { disposition: entry.disposition } : {}
     };
   }
@@ -4443,12 +4601,15 @@ var MemoryFile = class extends BaseFile {
       ...this.meta(options)
     });
   }
-  async _copy(key) {
+  async _copy(key, opts) {
     const entry = this.#entry();
+    const info = await this.stat();
+    const meta = this.at(key).meta(keepInfo(opts, info));
     this.ctx.files.set(key, {
-      ...entry,
+      ...meta,
+      // An unknown one stays unknown, whatever the new name is.
+      type: opts.type == null ? entry.type : meta.type,
       data: Uint8Array.from(entry.data),
-      metadata: { ...entry.metadata },
       modified: /* @__PURE__ */ new Date()
     });
   }
@@ -4471,7 +4632,7 @@ var MemoryInstance = class extends BaseBucket {
     return new MemoryFile(key, this.ctx);
   }
   async info(opts) {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { name } = this.ctx;
     return { type: this.type, name, url: `memory://${name}` };
   }

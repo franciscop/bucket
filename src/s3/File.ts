@@ -3,7 +3,12 @@ import { BaseFile } from "../lib/BaseFile.ts";
 import type { FileContext } from "../lib/context.ts";
 import { address } from "../lib/config.ts";
 import { retry, type Http } from "../lib/http.ts";
-import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
+import {
+  changesInfo,
+  infoFromHeaders,
+  keepInfo,
+  metaHeaders,
+} from "../lib/meta.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import type { TokenCache } from "../lib/TokenCache.ts";
 import type { FileInfo, S3Auth, WriteOptions } from "../lib/types.ts";
@@ -43,6 +48,9 @@ const MAX_COPY = 5e9;
 /** The headers of a file that a copy keeps. */
 const KEPT =
   /^(content-(type|encoding|language|disposition)|cache-control|expires|x-amz-meta-.+)$/;
+
+const pick = (headers: Headers, names: RegExp): Record<string, string> =>
+  Object.fromEntries([...headers].filter(([name]) => names.test(name)));
 
 /** Other services may refuse the checksums that Amazon can require. */
 const isAmazon = (url: string): boolean =>
@@ -95,7 +103,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     return metaHeaders(this.meta(options), {
       provider: this.provider,
       type: "Content-Type",
-      cacheControl: "Cache-Control",
+      cache: "Cache-Control",
       disposition: "Content-Disposition",
       metaPrefix: "x-amz-meta-",
     });
@@ -125,14 +133,32 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
     });
   }
 
-  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
+  /** The headers of a copy with other options. S3 replaces all or none, so it
+   * needs the ones of the original. */
+  async #newHeaders(
+    key: string,
+    opts: WriteOptions,
+  ): Promise<Record<string, string>> {
+    const { headers } = await this.#head(opts);
+    const info = infoFromHeaders(headers, "x-amz-meta-", "x-amz-version-id");
+    return {
+      ...pick(headers, /^(content-(encoding|language)|expires)$/),
+      ...this.at(key).#putHeaders(keepInfo(opts, info)),
+    };
+  }
+
+  protected async _copy(key: string, opts: WriteOptions): Promise<void> {
     // S3 refuses a copy onto itself that changes nothing.
     if (key === this.path) return super._copy(key, opts);
     const source = `/${this.ctx.config.name}/${encodeKey(this.path)}`;
-    const signal = opts?.signal;
+    const { signal } = opts;
+    const changed = changesInfo(opts) && (await this.#newHeaders(key, opts));
     const copy = async () => {
       const res = await this.#http.put(this.#url(key), {
-        headers: { "x-amz-copy-source": source },
+        headers: {
+          "x-amz-copy-source": source,
+          ...(changed && { "x-amz-metadata-directive": "REPLACE", ...changed }),
+        },
         signal,
         tries: 1,
         what: "COPY",
@@ -148,7 +174,9 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
       if (![400, 413].includes(status)) throw err;
       const { headers } = await this.#head(opts);
       if (Number(headers.get("content-length")) <= MAX_COPY) throw err;
-      await this.#copyLarge(key, source, headers, opts);
+      // A copy in parts does not keep them by itself.
+      const kept = changed || pick(headers, KEPT);
+      await this.#copyLarge(key, source, headers, kept, signal);
     }
   }
 
@@ -160,21 +188,21 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   async #copyLarge(
     key: string,
     source: string,
-    headers: Headers,
-    opts?: ReadOptions,
+    original: Headers,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<void> {
     const options = {
       provider: this.provider,
       url: this.#url(key),
       http: this.#http,
-      // A copy in parts does not keep them by itself.
-      headers: Object.fromEntries([...headers].filter(([k]) => KEPT.test(k))),
-      signal: opts?.signal,
+      headers,
+      signal,
     };
-    const size = Number(headers.get("content-length"));
+    const size = Number(original.get("content-length"));
     await copyInParts(options, source, size, async () => {
-      const now = await this.#head(opts);
-      if (now.headers.get("etag") !== headers.get("etag"))
+      const now = await this.#head({ signal });
+      if (now.headers.get("etag") !== original.get("etag"))
         throw new BucketError(`${this.path} changed while it was copied`, {
           provider: this.provider,
           code: "CONFLICT",

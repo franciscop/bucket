@@ -1,6 +1,7 @@
 import BucketError from "../lib/BucketError.ts";
 import { throwIfAborted } from "../lib/abort.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
+import { keepInfo } from "../lib/meta.ts";
 import type { FileContext } from "../lib/context.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
 
@@ -9,7 +10,7 @@ export interface MemoryEntry {
   data: Uint8Array;
   type: string | null;
   modified: Date;
-  cacheControl?: string;
+  cache?: string;
   disposition?: string;
   metadata: Record<string, string>;
 }
@@ -55,7 +56,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
       // Nothing is versioned here: remove() deletes.
       version: null,
       metadata: { ...entry.metadata },
-      ...(entry.cacheControl ? { cacheControl: entry.cacheControl } : {}),
+      ...(entry.cache ? { cache: entry.cache } : {}),
       ...(entry.disposition ? { disposition: entry.disposition } : {}),
     };
   }
@@ -72,14 +73,17 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
     });
   }
 
-  protected async _copy(key: string): Promise<void> {
+  protected async _copy(key: string, opts: WriteOptions): Promise<void> {
     const entry = this.#entry();
+    const info = (await this.stat())!;
+    const meta = this.at(key).meta(keepInfo(opts, info));
     // A copy of the bytes, not a shared reference: writing to one file must
     // never mutate the other.
     this.ctx.files.set(key, {
-      ...entry,
+      ...meta,
+      // An unknown one stays unknown, whatever the new name is.
+      type: opts.type == null ? entry.type : meta.type,
       data: Uint8Array.from(entry.data),
-      metadata: { ...entry.metadata },
       modified: new Date(),
     });
   }

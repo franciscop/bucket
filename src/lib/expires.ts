@@ -6,7 +6,7 @@ import type { UrlOptions } from "./types.ts";
 export const expiresIn = (opts: UrlOptions = {}): number => {
   // Not the default for a misspelled option, which would last too long.
   const isOptions = typeof opts === "object" && opts !== null;
-  if (!isOptions || (!("expires" in opts) && Object.keys(opts).length))
+  if (!isOptions || Object.keys(opts).some((key) => key !== "expires"))
     throw new BucketError(
       `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
       { code: "INVALID_CONFIG" },

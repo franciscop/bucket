@@ -79,6 +79,63 @@ describe("an option that does not exist", () => {
   });
 });
 
+describe("a write option that does not exist", () => {
+  it("throws, and stores nothing", async () => {
+    for (const bucket of [Memory(), FS("./test/scratch/wrong-options")]) {
+      const file = bucket.file("a.txt");
+      for (const wrong of [{ contentType: "image/png" }, "image/png", null]) {
+        const options = wrong as object;
+        for (const write of [
+          () => file.write("x", options),
+          () => bucket.create("x", options),
+          () => file.writable(options),
+        ])
+          expect(await caught(write)).toMatchObject({
+            code: "INVALID_CONTENT",
+          });
+      }
+      const node = { highWaterMark: 1 } as object;
+      expect(() => file.nodeWritable(node)).toThrow('"highWaterMark"');
+      expect(await bucket.count()).toBe(0);
+    }
+  });
+
+  it("closes the stream that it was given", async () => {
+    let closed = false;
+    const body = new ReadableStream({ cancel: () => void (closed = true) });
+    const options = { contentType: "image/png" } as object;
+    await caught(() => Memory().file("a").write(body, options));
+    expect(closed).toBe(true);
+  });
+});
+
+describe("a write of something that is not the file", () => {
+  it("throws for a failed Response, keeping the old file", async () => {
+    const file = await Memory().file("a.txt").write("old");
+    for (const status of [400, 404, 500, 503]) {
+      const res = new Response("Not found", { status });
+      const err = await caught(() => file.write(res));
+      expect(err).toMatchObject({ code: "INVALID_CONTENT" });
+      expect(err.message).toContain(String(status));
+      expect(await caught(() => Memory().create(res))).not.toBe(null);
+    }
+    expect(await file.text()).toBe("old");
+    const { body } = new Response("Not found", { status: 404 });
+    expect(await (await file.write(body!)).text()).toBe("Not found");
+    const part = new Response("part", { status: 206 });
+    expect(await (await file.write(part)).text()).toBe("part");
+  });
+
+  it("throws for an option that is not text", async () => {
+    for (const key of ["type", "disposition"]) {
+      const options = { [key]: 3600 } as object;
+      const err = await caught(() => Memory().file("a").write("x", options));
+      expect(err).toMatchObject({ code: "INVALID_CONTENT" });
+      expect(err.message).toContain(`"${key}" must be a string, got number`);
+    }
+  });
+});
+
 describe("a file path that ends in a folder", () => {
   it("throws, instead of making a file with its name", async () => {
     for (const bucket of [Memory(), Memory().folder("a")])

@@ -657,7 +657,7 @@ describe("B2 file().info()", () => {
 
   // B2 has no emulator, so the round-trip the shared suite checks on the other
   // providers is asserted here against the headers B2 actually returns.
-  it("reports cacheControl and disposition, and keeps them out of metadata", async () => {
+  it("reports cache and disposition, and keeps them out of metadata", async () => {
     const bucket = await makeBucket((url, init) => {
       if ((url as string).includes("/file/") && init?.method === "HEAD")
         return Promise.resolve(
@@ -672,7 +672,7 @@ describe("B2 file().info()", () => {
       return Promise.resolve(makeResponse(null));
     });
     const info = await bucket.file("hello.txt").info();
-    expect(info!.cacheControl).toBe("max-age=60");
+    expect(info!.cache).toBe("max-age=60");
     expect(info!.disposition).toBe("inline");
     expect(info!.metadata).toEqual({ owner: "ana b+c 100%" });
   });
@@ -686,7 +686,7 @@ describe("B2 file().info()", () => {
       ),
     );
     const info = await bucket.file("hello.txt").info();
-    expect(info).not.toHaveProperty("cacheControl");
+    expect(info).not.toHaveProperty("cache");
   });
 
   it("returns null when the HEAD 404s", async () => {

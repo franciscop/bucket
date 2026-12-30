@@ -1,6 +1,6 @@
 // The four providers that map write options onto the wire all go through
 // here, so the normalization is asserted once.
-import { writeMeta, metaHeaders } from "./meta.ts";
+import { assertWriteOptions, writeMeta, metaHeaders } from "./meta.ts";
 
 describe("writeMeta", () => {
   it("resolves the type from the extension", () => {
@@ -21,12 +21,12 @@ describe("writeMeta", () => {
     ).toEqual({ owner: "ana", x: "1" });
   });
 
-  it("carries cacheControl and disposition through untouched", () => {
+  it("carries cache and disposition through untouched", () => {
     const meta = writeMeta("a.txt", {
-      cacheControl: "max-age=60",
+      cache: "max-age=60",
       disposition: 'attachment; filename="a.txt"',
     });
-    expect(meta.cacheControl).toBe("max-age=60");
+    expect(meta.cache).toBe("max-age=60");
     expect(meta.disposition).toBe('attachment; filename="a.txt"');
   });
 
@@ -39,7 +39,7 @@ describe("writeMeta", () => {
 describe("metaHeaders", () => {
   const meta = writeMeta("a.txt", {
     type: "text/csv",
-    cacheControl: "max-age=60",
+    cache: "max-age=60",
     disposition: "inline",
     metadata: { Owner: "ana" },
   });
@@ -49,7 +49,7 @@ describe("metaHeaders", () => {
       metaHeaders(meta, {
         provider: "TEST",
         type: "Content-Type",
-        cacheControl: "Cache-Control",
+        cache: "Cache-Control",
         disposition: "Content-Disposition",
         metaPrefix: "x-amz-meta-",
       }),
@@ -66,7 +66,7 @@ describe("metaHeaders", () => {
       metaHeaders(meta, {
         provider: "TEST",
         type: "x-ms-blob-content-type",
-        cacheControl: "x-ms-blob-cache-control",
+        cache: "x-ms-blob-cache-control",
         disposition: "x-ms-blob-content-disposition",
         metaPrefix: "x-ms-meta-",
       }),
@@ -83,7 +83,7 @@ describe("metaHeaders", () => {
     expect(
       metaHeaders(meta, {
         provider: "TEST",
-        cacheControl: "b2-cache-control",
+        cache: "b2-cache-control",
         disposition: "b2-content-disposition",
         metaPrefix: "",
       }),
@@ -100,7 +100,7 @@ describe("metaHeaders", () => {
       metaHeaders(bare, {
         provider: "TEST",
         type: "Content-Type",
-        cacheControl: "Cache-Control",
+        cache: "Cache-Control",
         metaPrefix: "x-amz-meta-",
       }),
     ).toEqual({});
@@ -122,5 +122,53 @@ describe("metadata that cannot travel as a header", () => {
 
   it("refuses a type that is not ASCII", () => {
     expect(render({ type: "text/plain; name=ñ" })).toThrow("type");
+  });
+});
+
+describe("the cache option", () => {
+  const cache = (value: unknown) =>
+    writeMeta("a.txt", { cache: value } as object).cache;
+
+  it("takes seconds, a duration or the whole header", () => {
+    expect(cache(3600)).toBe("max-age=3600");
+    expect(cache("1h")).toBe("max-age=3600");
+    expect(cache("5 min")).toBe("max-age=300");
+    expect(cache("60")).toBe("max-age=60");
+    expect(cache(0)).toBe("max-age=0");
+    expect(cache(1.4)).toBe("max-age=1");
+    for (const header of ["no-store", "private, max-age=60", "max-age=60", ""])
+      expect(cache(header)).toBe(header);
+    expect(cache(undefined)).toBeUndefined();
+  });
+
+  it("throws for a text that cannot be a header", () => {
+    const check = (value: string) => () => assertWriteOptions({ cache: value });
+    for (const header of [
+      "1h",
+      "",
+      "no-cache",
+      "public,max-age=60",
+      "private, max-age=60, stale-while-revalidate=30",
+      'private="x-a, x-b", no-store',
+      "Max-Age=60, immutable",
+    ])
+      expect(check(header)).not.toThrow();
+    for (const wrong of [
+      "1 huor",
+      "max-age: 60",
+      "max-age 60",
+      "max-age = 60",
+      "max-age=60; public",
+      "3600, public",
+      "1h, public",
+      "no cache",
+      "=60",
+    ])
+      expect(check(wrong)).toThrow("Invalid cache");
+  });
+
+  it("throws for anything else", () => {
+    for (const value of [-1, "-1h", NaN, Infinity, true, {}, new Date()])
+      expect(() => cache(value)).toThrow("Invalid cache");
   });
 });

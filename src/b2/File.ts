@@ -2,7 +2,12 @@ import type BucketError from "../lib/BucketError.ts";
 import { sha1hex } from "../lib/webcrypto.ts";
 import { encodeKey, publicUrlFrom } from "../lib/urls.ts";
 import { assertWeek } from "../lib/sigv4.ts";
-import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
+import {
+  changesInfo,
+  infoFromHeaders,
+  keepInfo,
+  metaHeaders,
+} from "../lib/meta.ts";
 import { abortable, type ReadOptions } from "../lib/abort.ts";
 import {
   cleanupSignal,
@@ -135,19 +140,27 @@ export class B2File extends BaseFile<B2Context, string, null> {
     });
   }
 
-  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
-    // B2 has no metadata-by-name endpoint, but a HEAD on the download-by-name
-    // URL returns it in headers.
+  // B2 has no metadata-by-name endpoint, but a HEAD on the download-by-name
+  // URL returns it in headers.
+  async #head(opts?: ReadOptions): Promise<Headers | null> {
     const res = await this.#http.head(await this.#downloadUrl(opts?.signal), {
       signal: opts?.signal,
       ok: [404],
       what: "HEAD",
     });
-    if (res.status === 404) return null;
-    const info = infoFromHeaders(res.headers, "x-bz-info-", "x-bz-file-id");
-    const time = res.headers.get("x-bz-upload-timestamp");
+    return res.status === 404 ? null : res.headers;
+  }
+
+  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
+    const headers = await this.#head(opts);
+    return headers && this.#info(headers);
+  }
+
+  #info(headers: Headers): FileInfo {
+    const info = infoFromHeaders(headers, "x-bz-info-", "x-bz-file-id");
+    const time = headers.get("x-bz-upload-timestamp");
     if (time) info.modified = new Date(Number(time));
-    if (info.cacheControl === NO_CACHE) delete info.cacheControl;
+    if (info.cache === NO_CACHE) delete info.cache;
     for (const [key, value] of Object.entries(info.metadata))
       // B2's own entries, like the cache headers.
       if (key.startsWith("b2-")) delete info.metadata[key];
@@ -164,7 +177,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   #fileInfo(options: WriteOptions): Record<string, string> {
     return metaHeaders(this.meta(options), {
       provider: this.provider,
-      cacheControl: "b2-cache-control",
+      cache: "b2-cache-control",
       disposition: "b2-content-disposition",
       metaPrefix: "",
     });
@@ -246,8 +259,24 @@ export class B2File extends BaseFile<B2Context, string, null> {
     };
   }
 
-  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
-    const info = await this.stat(opts);
+  /** What a copy with other options sends. B2 replaces all or none, so it needs
+   * the ones of the original. */
+  #changed(headers: Headers, options: WriteOptions) {
+    const fileInfo = this.#fileInfo(options);
+    for (const name of ["content-encoding", "content-language", "expires"]) {
+      const value = headers.get(name);
+      if (value) fileInfo[`b2-${name}`] = value;
+    }
+    return {
+      metadataDirective: "REPLACE",
+      contentType: this.#type(options),
+      fileInfo,
+    };
+  }
+
+  protected async _copy(key: string, opts: WriteOptions): Promise<void> {
+    const headers = await this.#head(opts);
+    const info = headers && this.#info(headers);
     // A missing file fails when it is read.
     if (!info?.version || info.size > MAX_COPY) return super._copy(key, opts);
     const res = await this.#api(
@@ -255,9 +284,11 @@ export class B2File extends BaseFile<B2Context, string, null> {
       {
         sourceFileId: info.version,
         fileName: key,
-        metadataDirective: "COPY",
+        ...(changesInfo(opts)
+          ? this.at(key).#changed(headers!, keepInfo(opts, info))
+          : { metadataDirective: "COPY" }),
       },
-      { signal: opts?.signal, tries: 5, repeatable: true },
+      { signal: opts.signal, tries: 5, repeatable: true },
     );
     await res.json();
   }

@@ -5,7 +5,7 @@
 // whatever that provider needs. folder() copies the context with a new prefix, so
 // anything held by reference in there, notably an auth or token cache, is shared
 // with every folder rather than resolved again.
-import { throwIfAborted, type ReadOptions } from "./abort.ts";
+import { checkOptions, throwIfAborted, type ReadOptions } from "./abort.ts";
 import type { BaseFile } from "./BaseFile.ts";
 import BucketError, { type FailedFile } from "./BucketError.ts";
 import { discard } from "./content.ts";
@@ -116,7 +116,7 @@ export abstract class BaseBucket<
     assertFilter(filter, "scan");
     // Eager, like the filter check: an aborted scan must not wait for the
     // first iteration to reject.
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     return this.iterate(filter, opts);
   }
 
@@ -131,7 +131,7 @@ export abstract class BaseBucket<
 
   async list(filter?: RegExp, opts?: ReadOptions): Promise<F[]> {
     assertFilter(filter, "list");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const files: F[] = [];
     // Not push(...page): that many arguments can overflow the stack.
     for await (const page of this.pages(filter, opts))
@@ -141,7 +141,7 @@ export abstract class BaseBucket<
 
   async count(filter?: RegExp, opts?: ReadOptions): Promise<number> {
     assertFilter(filter, "count");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     let total = 0;
     for await (const page of this.pages(filter, opts)) total += page.length;
     return total;
@@ -149,7 +149,7 @@ export abstract class BaseBucket<
 
   async remove(filter: RegExp, opts?: ReadOptions): Promise<F[]> {
     requireFilter(filter);
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const files = await this.list(filter, opts);
     if (!files.length) return [];
     const errors = new Map<BucketFile, BucketError>();

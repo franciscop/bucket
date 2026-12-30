@@ -1,5 +1,5 @@
 import BucketError from "../lib/BucketError.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { checkOptions, type ReadOptions } from "../lib/abort.ts";
 import { assertOptions, invalidConfig, publicOrigin } from "../lib/config.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, FSBucket } from "../lib/types.ts";
@@ -39,7 +39,7 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
   }
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { root } = this.ctx;
     return {
       type: this.type,
@@ -103,18 +103,17 @@ export default function FileSystem(
   config: FSConfig = {},
 ): FSBucket {
   if (!node.fs || !node.path)
-    throw new BucketError(
-      "FileSystem needs Node.js 20.16 or later, Bun or Deno",
-      { code: "INVALID_CONFIG" },
-    );
+    throw new BucketError("FS needs Node.js 20.16 or later, Bun or Deno", {
+      code: "INVALID_CONFIG",
+    });
   if (typeof path !== "string" || !path)
-    invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
-  assertOptions("FileSystem", config, ["publicUrl"]);
+    invalidConfig('FS needs a folder, like "./uploads" or "."');
+  assertOptions("FS", config, ["publicUrl"]);
   const ctx: FSContext = {
     provider: "FS",
     prefix: "",
     publicUrl: publicOrigin(
-      "FileSystem publicUrl",
+      "FS publicUrl",
       config.publicUrl ?? env.FS_PUBLIC_URL,
     ),
     root: node.path.resolve(path),

@@ -16,8 +16,8 @@ export interface FileInfo {
   version: string | null;
   /** Custom metadata (lowercase keys); empty when none or unsupported */
   metadata: Record<string, string>;
-  /** Cache-Control the file was written with, when the provider reports it */
-  cacheControl?: string;
+  /** The `Cache-Control` header of the file, like `"max-age=3600"`, if any */
+  cache?: string;
   /** Content-Disposition the file was written with, when the provider
    * reports it */
   disposition?: string;
@@ -54,13 +54,15 @@ export type WriteContent =
   | ReadableStream
   | NodeJS.ReadableStream;
 
-/** Options for `file.write()`, `file.writable()`, and `file.nodeWritable()` */
+/** Options for `file.write()`, `file.writable()`, `file.nodeWritable()`,
+ * `file.copyTo()` and `file.moveTo()` */
 export interface WriteOptions extends ReadOptions {
   /** MIME type (`"image/png"`) or extension (`"png"`, `".png"`),
    * auto-detected from the file extension if omitted */
   type?: string;
-  /** Cache-Control header value, e.g. `"max-age=31536000, public"` */
-  cacheControl?: string;
+  /** How long browsers and CDNs can keep a copy, in seconds or as a duration
+   * like `"1h"`, or a whole `Cache-Control` header like `"private, max-age=60"` */
+  cache?: number | string;
   /** Content-Disposition header value, e.g. `"attachment; filename=file.txt"` */
   disposition?: string;
   /** Custom metadata key-value pairs */
@@ -112,17 +114,18 @@ export interface BucketFile<
   write(content: WriteContent, options?: WriteOptions): Promise<this>;
 
   /** Copies this file, or only the slice, to a path (same bucket) or a file in any bucket.
-   * The copy keeps the type, cache headers and metadata.
+   * The copy keeps the type, cache headers and metadata, unless `opts` sets them.
    * Resolves to the destination file. */
   copyTo<To extends string | BucketFile>(
     dest: To,
-    opts?: ReadOptions,
+    opts?: WriteOptions,
   ): Promise<Destination<To, BucketFile<Read, Write>>>;
   /** Moves this file (copy + delete) to a path or a file in any bucket. Throws on a slice.
+   * It keeps the type, cache headers and metadata, unless `opts` sets them.
    * Resolves to the destination file. */
   moveTo<To extends string | BucketFile>(
     dest: To,
-    opts?: ReadOptions,
+    opts?: WriteOptions,
   ): Promise<Destination<To, BucketFile<Read, Write>>>;
   /**
    * Renames the file within its current directory, resolving to the renamed

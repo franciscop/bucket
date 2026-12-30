@@ -1,4 +1,9 @@
-import { abortable, throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import {
+  abortable,
+  checkOptions,
+  throwIfAborted,
+  type ReadOptions,
+} from "../lib/abort.ts";
 import { Http, isTransient } from "../lib/http.ts";
 import signS3 from "../s3/sign.ts";
 import deleteObjects, { MAX_DELETE } from "../s3/deleteObjects.ts";
@@ -62,7 +67,7 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
   }
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const auth = await abortable(this.ctx.session.get(), opts?.signal);
     return {
       type: this.type,

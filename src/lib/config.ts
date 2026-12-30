@@ -1,24 +1,40 @@
 // Shared by every provider factory while it resolves its options and env
 // into a config.
-import BucketError from "./BucketError.ts";
+import BucketError, { type BucketErrorCode } from "./BucketError.ts";
 import { env } from "./env.ts";
 
 export const invalidConfig = (message: string): never => {
   throw new BucketError(message, { code: "INVALID_CONFIG" });
 };
 
-/** Refuses the options that a provider does not have. Ignoring a wrong name, like
- * "endpoint", could reach the real bucket instead of a local one. */
+/** Refuses the options that do not exist. Ignoring a wrong name, like "endpoint",
+ * could reach the real bucket instead of a local one. */
 export function assertOptions<T extends object>(
-  provider: string,
-  config: T,
+  owner: string,
+  options: T,
   known: (keyof T & string)[],
+  code: BucketErrorCode = "INVALID_CONFIG",
 ): void {
-  for (const [key, value] of Object.entries(config))
+  const names = `"${known.join('", "')}"`;
+  // Not typeof, since an AbortSignal without its { signal } would be ignored.
+  if (Object.prototype.toString.call(options) !== "[object Object]")
+    throw new BucketError(
+      `${owner} takes an object of options, with any of ${names}`,
+      { code },
+    );
+  for (const [key, value] of Object.entries(options))
     if (value !== undefined && !(known as string[]).includes(key))
-      invalidConfig(
-        `${provider} does not have the option "${key}", only "${known.join('", "')}"`,
+      throw new BucketError(
+        `${owner} does not have the option "${key}", only ${names}`,
+        { code },
       );
+  // Easy to mistake for its controller, which would never abort anything.
+  const { signal } = options as { signal?: AbortSignal };
+  if (signal != null && typeof signal.aborted !== "boolean")
+    throw new BucketError(
+      'The option "signal" must be an AbortSignal, like controller.signal',
+      { code },
+    );
 }
 
 /** A URL without its protocol, for telling whether two point to one place. */

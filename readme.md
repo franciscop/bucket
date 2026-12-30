@@ -461,14 +461,14 @@ await bucket.file("photo.jpg").info();
 //   modified: Date,      // when the content was last written
 //   version: "...",      // provider version id, or null (see below)
 //   metadata: {},        // custom metadata, lowercase keys
-//   cacheControl: "...", // only when the file was written with one
+//   cache: "max-age=3600", // only when the file was written with one
 //   disposition: "..."   // only when the file was written with one
 // }
 ```
 
-Only a missing file resolves to `null`; other failures, like [permissions](#what-happens-when-a-file-doesnt-exist) or network errors, still throw. The `type` is `null` when it is unknown, which is also how `application/octet-stream` reads, since the services store it for the files without a type. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cacheControl` and `disposition` report what the file was written with, and are absent when it was written without them.
+Only a missing file resolves to `null`; other failures, like [permissions](#what-happens-when-a-file-doesnt-exist) or network errors, still throw. The `type` is `null` when it is unknown, which is also how `application/octet-stream` reads, since the services store it for the files without a type. The `version` field is the provider's version identifier: the fileId on Backblaze, `generation` on GCS, `VersionId` on S3 and Azure when the bucket has versioning enabled, and `null` otherwise (always `null` for the local filesystem). The `metadata` field holds the custom key-value metadata set with `write(..., { metadata })`; keys are always written in lowercase. On GCS, files written by other tools can have uppercase keys, which are read as they are. `cache` is the whole `Cache-Control` header. It and `disposition` are absent when the file was written without them.
 
-Everything `write()` accepts round-trips through `info()` on every provider except the local filesystem, which has no metadata store and so reports `metadata: {}`, no `cacheControl` and no `disposition` whatever you wrote.
+Everything `write()` accepts round-trips through `info()` on every provider except the local filesystem, which has no metadata store and so reports `metadata: {}`, no `cache` and no `disposition` whatever you wrote.
 
 ```js
 const info = await bucket.file("photo.jpg").info();
@@ -647,25 +647,36 @@ Plain objects and arrays are written with `JSON.stringify()`, with the type `app
 
 Streams can contain bytes or strings, which are stored as UTF-8. Anything else, like `null`, a number, a `Map` or an instance of your own class, throws a `BucketError` with code `"INVALID_CONTENT"`.
 
+A `Response` with a 4xx or 5xx status also throws `"INVALID_CONTENT"`, instead of saving the error page as your file. To store it anyway, write its `body`.
+
 A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file. If the write fails, the stream is closed, so you cannot use it again.
 
-Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent). An extension that is not [in the list](#file-types), like a mistyped `"jpgg"`, throws a `BucketError` with code `"INVALID_CONTENT"`. Full types are used as they are, and the name of the file can have any extension:
+Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent). An extension that is not [in the list](#file-types), like a mistyped `"jpgg"`, throws a `BucketError` with code `"INVALID_CONTENT"`. Full types are used as they are, and the name of the file can have any extension. An option that does not exist, like `contentType`, throws `"INVALID_CONTENT"` as well:
 
-| Option         | Type                     | Description                                                                |
-| -------------- | ------------------------ | -------------------------------------------------------------------------- |
-| `type`         | `string`                 | MIME type or extension (overrides auto-detection)                          |
-| `cacheControl` | `string`                 | `Cache-Control` header value, e.g. `"public, max-age=31536000"`            |
-| `disposition`  | `string`                 | `Content-Disposition` header value, e.g. `"attachment; filename=file.pdf"` |
-| `metadata`     | `Record<string, string>` | Your own keys and values, only as text                                     |
-| `signal`       | `AbortSignal`            | [Cancels the write](#can-i-cancel-an-operation)                            |
+| Option        | Type                     | Description                                                                |
+| ------------- | ------------------------ | -------------------------------------------------------------------------- |
+| `type`        | `string`                 | MIME type or extension (overrides auto-detection)                          |
+| `cache`       | `number \| string`       | How long browsers can keep a copy: seconds, a duration or a header         |
+| `disposition` | `string`                 | `Content-Disposition` header value, e.g. `"attachment; filename=file.pdf"` |
+| `metadata`    | `Record<string, string>` | Your own keys and values, only as text                                     |
+| `signal`      | `AbortSignal`            | [Cancels the write](#can-i-cancel-an-operation)                            |
 
 ```js
 await bucket.file("image.jpg").write(data, {
   type: "image/jpeg",
-  cacheControl: "public, max-age=31536000",
+  cache: "1h",
   disposition: "inline",
   metadata: { author: "alice" },
 });
+```
+
+With `cache`, browsers and CDNs that open the [URL of the file](#filepublicurl) keep a copy for that long. If you replace the file, they can show the old one until then. A text that is not a duration is used as the whole `Cache-Control` header, and throws if it cannot be one, like `"1 huor"`:
+
+```js
+await file.write(data, { cache: 3600 }); // seconds
+await file.write(data, { cache: "1h" }); // the same
+await file.write(data, { cache: "private, max-age=3600" }); // only browsers
+await file.write(data, { cache: "no-cache" }); // always check for changes
 ```
 
 > **Note:** The filesystem has no metadata store, so it does not keep any of these options. Use the [Memory provider](#memory) when developing against metadata: it is the one provider that ignores nothing.
@@ -691,6 +702,7 @@ Creates a duplicate of the file at a new path, keeping the original, and resolve
 await file.copyTo("backup/photo.jpg");
 await file.copyTo("../published/"); // trailing "/" keeps the file name
 await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
+await file.copyTo("public/photo.jpg", { cache: "1y" }); // changing an option
 ```
 
 The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. A file that is already there is replaced.
@@ -699,11 +711,13 @@ A path can leave the folder on purpose, so if it comes from a user, pass a file 
 
 Within the same bucket, S3, R2, GCS, Azure and Backblaze copy the file on their side, without downloading it. Files over 5 GB on S3 and R2 are copied in parts, which does not keep their S3 tags, and files over 1 GB on Backblaze are downloaded and uploaded again. If one of these changes during the copy, it throws a `BucketError` with code `"CONFLICT"` and nothing is copied.
 
-The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, [write the file](#filewritebody-options) into the new one instead:
+The copy keeps the `type`, `cache`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, pass the same options as in [`.write()`](#filewritebody-options), also with a `signal` to cancel the copy. The ones that you do not pass are kept, and `metadata` replaces all the keys of the original:
 
 ```js
-await otherBucket.file("photo.jpg").write(file, { metadata: {} });
+await file.copyTo("photo.jpg", { type: "image/jpeg", metadata: {} });
 ```
+
+Changing them takes one more request on S3, R2 and GCS, to read those of the original. On Azure the `type`, `cache` and `disposition` change right after the copy, so if that fails it throws and the copy stays with the original ones.
 
 Some providers are stricter than others about metadata: Azure does not allow dashes in its keys, and only GCS and Memory accept keys with spaces or text that is not ASCII. A copy that the destination cannot store throws instead of losing the metadata.
 
@@ -728,7 +742,7 @@ await file.moveTo("photos/avatar.jpg");
 await file.moveTo(otherBucket.file("avatar.jpg")); // into another bucket
 ```
 
-The destination follows the same rules as [`copyTo()`](#filecopytopath), and also replaces a file that is already there.
+The destination follows the same rules as [`copyTo()`](#filecopytopath), takes the same options, and also replaces a file that is already there. The options cannot change for a file that stays in the same path, which throws `"INVALID_CONTENT"`.
 
 ```js
 const avatar = await bucket.file("tmp/upload.jpg").moveTo("photos/avatar.jpg");
@@ -907,7 +921,7 @@ await file.signedUrl({ expires: "15min" }); // a duration
 await file.signedUrl({ expires: 900 }); // or seconds
 ```
 
-An `expires` that is not a valid duration, or is not positive, throws a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2, GCS and Backblaze, which is the most they allow.
+An `expires` that is not a valid duration, or is not positive, and any other option throw a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2, GCS and Backblaze, which is the most they allow.
 
 On S3, a URL signed with temporary credentials stops working when they expire, which can be well before `expires`. That is the case for the roles of Lambda, ECS, EKS and EC2, so use the keys of an IAM user for the URLs that have to last.
 
@@ -1023,7 +1037,7 @@ await bucket.file("hello.txt").write("hello");
 
 It is for tests only. It is not a cache, not a scratch bucket, and not for production: the data lives in one process's heap, dies with it, and is never shared. Two `Memory()` calls are two separate buckets, which is what lets tests run in parallel without colliding.
 
-It keeps everything a write is given, exactly as the remote providers do: `type`, `metadata`, `cacheControl` and `disposition` all round-trip through `info()`. The filesystem is the one provider that drops them, so develop against Memory rather than `FS` if you use metadata:
+It keeps everything a write is given, exactly as the remote providers do: `type`, `metadata`, `cache` and `disposition` all round-trip through `info()`. The filesystem is the one provider that drops them, so develop against Memory rather than `FS` if you use metadata:
 
 ```js
 const file = await bucket.file("report.txt").write("a,b", {
@@ -1367,7 +1381,6 @@ Since the length is not known up front the request is sent chunked, with no `Con
 ```js
 // Streamed, without holding it all in memory
 const res = await fetch("https://example.com/image.png");
-if (!res.ok) throw new Error(`Download failed: ${res.status}`);
 await bucket.file("image.png").write(res);
 ```
 
@@ -1780,7 +1793,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the fil
 
 - `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem. The exception is wrong keys, since S3 and Azure answer `"FORBIDDEN"` while Google Cloud and Backblaze answer `"UNAUTHORIZED"`, so check for both.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it, and for an invalid `expires`. What can only be known by logging in fails on the first request, like a Backblaze key that needs a bucket name. `"INVALID_CONTENT"` means the body, type or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
+- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it, and for an invalid `expires` or an option that a method does not have. What can only be known by logging in fails on the first request, like a Backblaze key that needs a bucket name. `"INVALID_CONTENT"` means the body or the options passed to a write, a copy or a move are not valid, or that you used a slice where a whole file is needed.
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
@@ -1841,7 +1854,7 @@ setTimeout(() => controller.abort(), 100);
 const text = await bucket.file("big.csv").text({ signal: controller.signal });
 ```
 
-Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). `scan()` throws when you call it rather than on the first iteration, and stops a loop already running.
+Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). Any option that a method does not have throws `INVALID_CONFIG`, or `INVALID_CONTENT` for a write, a copy or a move. `scan()` throws when you call it rather than on the first iteration, and stops a loop already running.
 
 Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, except in the few cases in [Large file uploads](#large-file-uploads).
 

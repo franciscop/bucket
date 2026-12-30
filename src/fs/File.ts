@@ -4,6 +4,7 @@ import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
 import nanoid from "../lib/nanoid.ts";
 import {
   abortError,
+  assertReadOptions,
   throwIfAborted,
   withAbort,
   type ReadOptions,
@@ -226,7 +227,7 @@ export class FSFile extends BaseFile<FSContext, null> {
     );
   }
 
-  protected _copy(key: string, opts?: ReadOptions): Promise<void> {
+  protected _copy(key: string, opts: WriteOptions): Promise<void> {
     return this.at(key).#replace(
       (path) =>
         node.fsp.copyFile(this.#abs, path).catch(async (err) => {
@@ -234,7 +235,7 @@ export class FSFile extends BaseFile<FSContext, null> {
           await this.#assertFile(err);
           return fsError(err);
         }),
-      opts?.signal,
+      opts.signal,
     );
   }
 
@@ -281,6 +282,7 @@ export class FSFile extends BaseFile<FSContext, null> {
 
   // Streams straight from disk instead of buffering the whole file.
   stream(opts?: ReadOptions): ReadableStream<Uint8Array<ArrayBuffer>> {
+    assertReadOptions(opts);
     return promiseToReadable(
       async () =>
         node.stream!.Readable.toWeb(
@@ -290,6 +292,7 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   nodeReadable(opts?: ReadOptions): Readable {
+    assertReadOptions(opts);
     const readable = node.stream!.Readable.from(this.#chunks(), {
       objectMode: false,
     });

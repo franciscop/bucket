@@ -47,6 +47,10 @@ void file.write(new DataView(new ArrayBuffer(1)));
 void file.write(new Response("x"));
 void file.copyTo("b.txt", { signal });
 void file.moveTo("c.txt", { signal });
+void file.copyTo("b.txt", { cache: "1h", metadata: {} });
+void file.moveTo("c.txt", { type: "png", disposition: "inline" });
+// @ts-expect-error It only changes the name
+void file.rename("d.txt", { cache: "1h" });
 void file.rename("d.txt", { signal });
 void file.remove({ signal });
 void file.unlink({ signal });

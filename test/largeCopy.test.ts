@@ -65,6 +65,17 @@ for (const [name, make] of Object.entries({ S3, R2 }))
     };
     const file = () => make("b", keys).file("a b.mp4");
 
+    it("changes only the options passed", async () => {
+      const { requests } = serve();
+      await file().copyTo("copy.mp4", { cache: "1h" });
+      expect(Object.fromEntries(requests.start!)).toMatchObject({
+        "content-type": "video/mp4",
+        "content-encoding": "br",
+        "cache-control": "max-age=3600",
+        "x-amz-meta-color": "red",
+      });
+    });
+
     it("copies every byte once, with the metadata", async () => {
       const { ranges, requests, count } = serve();
       await file().copyTo("copy.mp4");

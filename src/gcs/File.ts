@@ -6,7 +6,13 @@ import { address } from "../lib/config.ts";
 import { encodeSegment, publicUrlFrom } from "../lib/urls.ts";
 import type { ReadOptions } from "../lib/abort.ts";
 import { backoff, cleanupSignal, type Http } from "../lib/http.ts";
-import { assertHeaderSafe, metaExtras, type WriteMeta } from "../lib/meta.ts";
+import {
+  assertHeaderSafe,
+  changesInfo,
+  keepInfo,
+  metaExtras,
+  type WriteMeta,
+} from "../lib/meta.ts";
 import { assertWeek } from "../lib/sigv4.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
@@ -22,6 +28,8 @@ export interface GCSObjectMeta {
   generation?: string;
   cacheControl?: string;
   contentDisposition?: string;
+  contentEncoding?: string;
+  contentLanguage?: string;
   metadata?: Record<string, string>;
 }
 
@@ -36,6 +44,15 @@ export interface GCSContext extends FileContext {
 /** The address of a file in the JSON API. */
 export const makeUrl = (ctx: GCSContext, path: string): string =>
   `${ctx.url}/storage/v1/b/${ctx.bucket}/o/${encodeSegment(path)}`;
+
+const toInfo = (meta: GCSObjectMeta): FileInfo => ({
+  size: parseInt(meta.size, 10),
+  type: meta.contentType,
+  modified: new Date(meta.updated),
+  version: meta.generation ?? null,
+  metadata: meta.metadata ?? {},
+  ...metaExtras(meta.cacheControl, meta.contentDisposition),
+});
 
 export class GCSFile extends BaseFile<GCSContext> {
   get #http(): Http {
@@ -62,22 +79,18 @@ export class GCSFile extends BaseFile<GCSContext> {
     });
   }
 
-  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
+  async #object(opts?: ReadOptions): Promise<GCSObjectMeta | null> {
     const res = await this.#http.get(this.#url, {
       signal: opts?.signal,
       ok: [404],
       what: "info",
     });
-    if (res.status === 404) return null;
-    const meta = (await res.json()) as GCSObjectMeta;
-    return {
-      size: parseInt(meta.size, 10),
-      type: meta.contentType,
-      modified: new Date(meta.updated),
-      version: meta.generation ?? null,
-      metadata: meta.metadata ?? {},
-      ...metaExtras(meta.cacheControl, meta.contentDisposition),
-    };
+    return res.status === 404 ? null : ((await res.json()) as GCSObjectMeta);
+  }
+
+  protected async stat(opts?: ReadOptions): Promise<FileInfo | null> {
+    const meta = await this.#object(opts);
+    return meta && toInfo(meta);
   }
 
   // The rest goes as JSON, which can have any text.
@@ -92,16 +105,15 @@ export class GCSFile extends BaseFile<GCSContext> {
     const meta = this.meta(options);
     const out: Record<string, unknown> = { name: this.path };
     if (meta.type) out.contentType = meta.type;
-    if (meta.cacheControl) out.cacheControl = meta.cacheControl;
+    if (meta.cache) out.cacheControl = meta.cache;
     if (meta.disposition) out.contentDisposition = meta.disposition;
     if (Object.keys(meta.metadata).length) out.metadata = meta.metadata;
     return out;
   }
 
   protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
-    const { type, cacheControl, disposition, metadata } = this.meta(options);
-    const hasMeta =
-      cacheControl || disposition || Object.keys(metadata).length > 0;
+    const { type, cache, disposition, metadata } = this.meta(options);
+    const hasMeta = cache || disposition || Object.keys(metadata).length > 0;
     if (!hasMeta) {
       await this.#http.post(
         this.#uploadUrl(
@@ -209,14 +221,28 @@ export class GCSFile extends BaseFile<GCSContext> {
     };
   }
 
-  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
+  protected async _copy(key: string, opts: WriteOptions): Promise<void> {
+    // GCS replaces all or none, so it needs the ones of the original. A missing
+    // file fails when it is copied.
+    const old = changesInfo(opts) ? await this.#object(opts) : null;
+    const changed = old && {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contentEncoding: old.contentEncoding,
+        contentLanguage: old.contentLanguage,
+        // Sent even when it is empty, or it could keep the original one.
+        metadata: {},
+        ...this.at(key).#meta(keepInfo(opts, toInfo(old))),
+      }),
+    };
     const url = `${this.#url}/rewriteTo/b/${this.ctx.bucket}/o/${encodeSegment(key)}`;
     let token = "";
     // A large one can take several requests, each continuing the last one.
     do {
       const query = token && `?rewriteToken=${encodeURIComponent(token)}`;
       const res = await this.#http.post(url + query, {
-        signal: opts?.signal,
+        ...changed,
+        signal: opts.signal,
         what: "COPY",
       });
       const data = (await res.json()) as {

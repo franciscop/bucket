@@ -1,4 +1,5 @@
 import BucketError from "./BucketError.ts";
+import { assertOptions } from "./config.ts";
 
 /** Options accepted by every method that performs I/O. */
 export interface ReadOptions {
@@ -22,6 +23,17 @@ export function abortError(signal?: { reason?: unknown }): BucketError {
   });
   err.name = reason?.name || "AbortError";
   return err;
+}
+
+/** Refuses the options that a method without a body does not have. */
+export function assertReadOptions(opts?: ReadOptions): void {
+  if (opts != null) assertOptions("This method", opts, ["signal"]);
+}
+
+/** Throws before doing any work with a wrong option or an aborted signal. */
+export function checkOptions(opts?: ReadOptions): void {
+  assertReadOptions(opts);
+  throwIfAborted(opts?.signal);
 }
 
 /** Throws before doing any work when the signal is already aborted. */

@@ -96,6 +96,9 @@ export async function toBody(
       ? content.stream()
       : new Uint8Array(await content.arrayBuffer());
   if (content instanceof Response) {
+    // An error page is never the file that was asked for.
+    if (content.status >= 400)
+      invalid(`The Response to write failed with a ${content.status}`);
     if (content.bodyUsed || content.body?.locked)
       invalid("The Response to write was already read");
     return content.body ?? new Uint8Array(0);

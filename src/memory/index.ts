@@ -1,5 +1,5 @@
 import { assertOptions, invalidConfig, publicOrigin } from "../lib/config.ts";
-import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
+import { checkOptions, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, MemoryBucket } from "../lib/types.ts";
 import { MemoryFile, type MemoryContext } from "./File.ts";
@@ -20,7 +20,7 @@ class MemoryInstance extends BaseBucket<MemoryContext, MemoryFile> {
   }
 
   async info(opts?: ReadOptions): Promise<BucketInfo> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const { name } = this.ctx;
     return { type: this.type, name, url: `memory://${name}` };
   }
@@ -40,7 +40,7 @@ class MemoryInstance extends BaseBucket<MemoryContext, MemoryFile> {
  * production.
  *
  * It is the one provider that ignores nothing a write is given: `type`,
- * `metadata`, `cacheControl` and `disposition` all round-trip through
+ * `metadata`, `cache` and `disposition` all round-trip through
  * `info()`, so it is the provider to develop against when you use metadata.
  *
  * @param name - Bucket name, only used by `info()` (default `"memory"`)

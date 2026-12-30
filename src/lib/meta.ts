@@ -1,19 +1,87 @@
-// Every provider is told the same four things on a write (type, cacheControl,
+// Every provider is told the same four things on a write (type, cache,
 // disposition, metadata) and each spells them differently on the wire. Resolve
 // them once into a normalized shape, then let each provider name its own keys.
 import BucketError from "./BucketError.ts";
-import { resolveContentType } from "./contentType.ts";
+import { assertOptions } from "./config.ts";
+import parse from "./parse.ts";
+import { assertType, resolveContentType } from "./contentType.ts";
 import type { FileInfo, WriteOptions } from "./types.ts";
 
 export interface WriteMeta {
   /** Resolved MIME type, or null when the extension is unknown. */
   type: string | null;
-  cacheControl?: string;
+  /** The whole Cache-Control header. */
+  cache?: string;
   disposition?: string;
   /** Custom metadata, keys lowercased: most providers send them as headers,
    * which are case-insensitive, so the casing would not survive a round trip. */
   metadata: Record<string, string>;
 }
+
+const invalidCache = (cache: unknown): never => {
+  throw new BucketError(
+    `Invalid cache: ${JSON.stringify(cache)}. Use seconds, a duration like "1h", or a header like "private, max-age=60"`,
+    { code: "INVALID_CONTENT" },
+  );
+};
+
+/** The Cache-Control header for a `cache` option. */
+function cacheHeader(cache?: number | string): string | undefined {
+  if (cache == null) return undefined;
+  const isText = typeof cache === "string";
+  const seconds = isText || typeof cache === "number" ? parse(cache) : NaN;
+  // Not a duration, so it is the header itself.
+  if (isText && seconds === null) return cache;
+  if (seconds !== null && seconds >= 0 && seconds < Infinity)
+    return `max-age=${Math.round(seconds)}`;
+  return invalidCache(cache);
+}
+
+// Words like `no-cache` or `max-age=60`, separated by commas.
+const DIRECTIVE = /^[a-z][\w-]*(=("[^"]*"|[^\s,;"]+))?$/i;
+
+/** Refuses the options that a write cannot follow. */
+export function assertWriteOptions(
+  options: WriteOptions,
+  owner = "write()",
+): void {
+  assertOptions(
+    owner,
+    options,
+    ["type", "cache", "disposition", "metadata", "signal"],
+    "INVALID_CONTENT",
+  );
+  for (const key of ["type", "disposition"] as const)
+    if (options[key] != null && typeof options[key] !== "string")
+      throw new BucketError(
+        `The option "${key}" must be a string, got ${typeof options[key]}`,
+        { code: "INVALID_CONTENT" },
+      );
+  // Only here, since a copy keeps the header of the original, whatever it is.
+  const header = cacheHeader(options.cache);
+  const words = header?.match(/([^,"]|"[^"]*"?)+/g) ?? [];
+  if (!words.every((word) => DIRECTIVE.test(word.trim())))
+    invalidCache(options.cache);
+  assertType(options.type);
+}
+
+/** Whether a copy changes anything of the original. */
+export const changesInfo = (options: WriteOptions): boolean =>
+  [options.type, options.cache, options.disposition, options.metadata].some(
+    (value) => value != null,
+  );
+
+/** The options, with the ones of the original file where they say nothing. */
+export const keepInfo = (
+  options: WriteOptions,
+  info: FileInfo,
+): WriteOptions => ({
+  ...options,
+  type: options.type ?? info.type ?? undefined,
+  cache: options.cache ?? info.cache,
+  disposition: options.disposition ?? info.disposition,
+  metadata: options.metadata ?? info.metadata,
+});
 
 export function writeMeta(
   path: string,
@@ -28,7 +96,7 @@ export function writeMeta(
       );
   return {
     type: resolveContentType(path, content, options) ?? null,
-    cacheControl: options.cacheControl,
+    cache: cacheHeader(options.cache),
     disposition: options.disposition,
     metadata: Object.fromEntries(
       Object.entries(options.metadata ?? {}).map(([k, v]) => [
@@ -44,7 +112,7 @@ export interface MetaNames {
   /** Label for the error when a value cannot travel as a header. */
   provider: string;
   type?: string;
-  cacheControl?: string;
+  cache?: string;
   disposition?: string;
   /** Prefix for custom metadata keys; "" keeps them bare. */
   metaPrefix?: string;
@@ -76,8 +144,7 @@ export function metaHeaders(
 ): Record<string, string> {
   const { provider } = names;
   if (meta.type) assertHeaderSafe("type", meta.type, provider);
-  if (meta.cacheControl)
-    assertHeaderSafe("cacheControl", meta.cacheControl, provider);
+  if (meta.cache) assertHeaderSafe("cache", meta.cache, provider);
   if (meta.disposition)
     assertHeaderSafe("disposition", meta.disposition, provider);
   for (const [k, v] of Object.entries(meta.metadata)) {
@@ -90,8 +157,7 @@ export function metaHeaders(
   }
   const out: Record<string, string> = {};
   if (names.type && meta.type) out[names.type] = meta.type;
-  if (names.cacheControl && meta.cacheControl)
-    out[names.cacheControl] = meta.cacheControl;
+  if (names.cache && meta.cache) out[names.cache] = meta.cache;
   if (names.disposition && meta.disposition)
     out[names.disposition] = meta.disposition;
   if (names.metaPrefix !== undefined)
@@ -100,14 +166,14 @@ export function metaHeaders(
   return out;
 }
 
-// The cacheControl/disposition half of FileInfo. Both are optional, so an
+// The cache/disposition half of FileInfo. Both are optional, so an
 // absent value is left off the object rather than set to undefined.
 export function metaExtras(
-  cacheControl?: string | null,
+  cache?: string | null,
   disposition?: string | null,
-): { cacheControl?: string; disposition?: string } {
+): { cache?: string; disposition?: string } {
   return {
-    ...(cacheControl ? { cacheControl } : {}),
+    ...(cache ? { cache } : {}),
     ...(disposition ? { disposition } : {}),
   };
 }

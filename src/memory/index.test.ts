@@ -20,14 +20,14 @@ describe("Memory write options round-trip", () => {
     const bucket = Memory();
     const file = await bucket.file("report.txt").write("a,b", {
       type: "text/csv",
-      cacheControl: "max-age=31536000, public",
+      cache: "max-age=31536000, public",
       disposition: 'attachment; filename="report.csv"',
       metadata: { Owner: "ana", Project: "x" },
     });
 
     const info = (await file.info())!;
     expect(info.type).toBe("text/csv");
-    expect(info.cacheControl).toBe("max-age=31536000, public");
+    expect(info.cache).toBe("max-age=31536000, public");
     expect(info.disposition).toBe('attachment; filename="report.csv"');
     // Lowercased like the remotes, which send metadata as headers
     expect(info.metadata).toEqual({ owner: "ana", project: "x" });
@@ -52,7 +52,7 @@ describe("Memory write options round-trip", () => {
     const file = await bucket.file("a.txt").write("x");
     const info = (await file.info())!;
     expect(info.metadata).toEqual({});
-    expect(info.cacheControl).toBeUndefined();
+    expect(info.cache).toBeUndefined();
     expect(info.version).toBeNull();
   });
 });

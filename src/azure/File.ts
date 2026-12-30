@@ -3,7 +3,7 @@ import BucketError from "../lib/BucketError.ts";
 import { address } from "../lib/config.ts";
 import { encodeKey } from "../lib/urls.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
-import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
+import { infoFromHeaders, keepInfo, metaHeaders } from "../lib/meta.ts";
 import { abortable, type ReadOptions } from "../lib/abort.ts";
 import type { Authorizer, Http } from "../lib/http.ts";
 import { rangeHeaders } from "../lib/range.ts";
@@ -67,7 +67,7 @@ export class AzureFile extends BaseFile<AzureContext> {
     return metaHeaders(this.meta(options), {
       provider: this.provider,
       type: "x-ms-blob-content-type",
-      cacheControl: "x-ms-blob-cache-control",
+      cache: "x-ms-blob-cache-control",
       disposition: "x-ms-blob-content-disposition",
       metaPrefix: "x-ms-meta-",
     });
@@ -131,10 +131,18 @@ export class AzureFile extends BaseFile<AzureContext> {
     };
   }
 
-  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
+  protected async _copy(key: string, opts: WriteOptions): Promise<void> {
+    const { type, cache, disposition, metadata, signal } = opts;
+    const copy = this.at(key);
+    // All of them, so that a wrong one fails before copying.
+    const changed = Object.entries(copy.#blobHeaders(opts));
+    const newMetadata = changed.filter(([k]) => k.startsWith("x-ms-meta-"));
     const res = await this.#http.put(this.#url(key), {
-      headers: { "x-ms-copy-source": this.#url() },
-      signal: opts?.signal,
+      headers: {
+        "x-ms-copy-source": this.#url(),
+        ...Object.fromEntries(newMetadata),
+      },
+      signal,
       what: "COPY",
     });
     // A large copy can finish after the response: wait, or a move would
@@ -145,9 +153,9 @@ export class AzureFile extends BaseFile<AzureContext> {
       status === "pending";
       wait = Math.min(wait * 2, 2000)
     ) {
-      await abortable(sleep(wait), opts?.signal);
+      await abortable(sleep(wait), signal);
       const head = await this.#http.head(this.#url(key), {
-        signal: opts?.signal,
+        signal,
         what: "copy status",
       });
       status = head.headers.get("x-ms-copy-status");
@@ -156,6 +164,35 @@ export class AzureFile extends BaseFile<AzureContext> {
       throw new BucketError(`Azure copy failed: ${status}`, {
         provider: this.provider,
       });
+    // Without any it kept the ones of the original.
+    if (metadata && !newMetadata.length)
+      await this.#http.put(this.#url(key, { comp: "metadata" }), {
+        signal,
+        what: "metadata",
+      });
+    if ([type, cache, disposition].some((value) => value != null))
+      await copy.#setProperties(opts);
+  }
+
+  /** Changes the ones that a copy cannot. Azure clears those that are missing. */
+  async #setProperties(options: WriteOptions): Promise<void> {
+    const { signal } = options;
+    const { headers } = await this.#http.head(this.#url(), {
+      signal,
+      what: "HEAD",
+    });
+    const info = infoFromHeaders(headers, "x-ms-meta-", "x-ms-version-id");
+    const kept: Record<string, string> = {};
+    for (const name of ["encoding", "language", "md5"]) {
+      const value = headers.get(`content-${name}`);
+      if (value) kept[`x-ms-blob-content-${name}`] = value;
+    }
+    const { metadata: _, ...properties } = keepInfo(options, info);
+    await this.#http.put(this.#url(this.path, { comp: "properties" }), {
+      headers: { ...kept, ...this.#blobHeaders(properties) },
+      signal,
+      what: "properties",
+    });
   }
 
   protected same(other: this): boolean {

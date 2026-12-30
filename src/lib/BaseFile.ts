@@ -3,7 +3,13 @@
 // chunk or copy if it has one), and the public API is derived from those here,
 // once, so the seven providers agree by construction rather than by copy.
 import type { Readable, Writable } from "node:stream";
-import { throwIfAborted, withAbort, type ReadOptions } from "./abort.ts";
+import {
+  assertReadOptions,
+  checkOptions,
+  throwIfAborted,
+  withAbort,
+  type ReadOptions,
+} from "./abort.ts";
 import BucketError from "./BucketError.ts";
 import chunkedWritable, {
   writeChunked,
@@ -11,11 +17,16 @@ import chunkedWritable, {
   type Uploader,
 } from "./chunkedWritable.ts";
 import { discard, fromJson, isFile, isJson, toBody } from "./content.ts";
-import { assertType } from "./contentType.ts";
 import { hide, type FileContext } from "./context.ts";
 import { expiresIn } from "./expires.ts";
 import { checkStatus, connectionError } from "./http.ts";
-import { writeMeta, type WriteMeta } from "./meta.ts";
+import {
+  assertWriteOptions,
+  changesInfo,
+  keepInfo,
+  writeMeta,
+  type WriteMeta,
+} from "./meta.ts";
 import { stream } from "./node.ts";
 import { destKey } from "./prefix.ts";
 import promiseToReadable from "./promiseToReadable.ts";
@@ -95,8 +106,9 @@ export abstract class BaseFile<
   ): ChunkedUpload<unknown, unknown> | null {
     return null;
   }
-  /** Copies this file to an already-resolved key in the same bucket. */
-  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
+  /** Copies this file to an already-resolved key in the same bucket, keeping
+   * what the options do not change. */
+  protected async _copy(key: string, opts: WriteOptions): Promise<void> {
     await this.at(key).write(this, opts);
   }
   /** Moves this file onto another one of the same provider in a single step,
@@ -185,7 +197,7 @@ export abstract class BaseFile<
   }
 
   protected async get(opts?: ReadOptions): Promise<Response> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
       return (await this.fromStart(opts)).get(opts);
     if (this.range && isEmptyRange(this.range))
@@ -214,7 +226,7 @@ export abstract class BaseFile<
   }
 
   async info(opts?: ReadOptions): Promise<FileInfo | null> {
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     const info = await this.stat(opts);
     throwIfAborted(opts?.signal);
     if (!info) return null;
@@ -254,9 +266,9 @@ export abstract class BaseFile<
     let body: Uint8Array | ReadableStream | undefined;
     // One wrapper for every provider: whatever a _put() rejects with mid-flight
     // after the signal fired comes out as our ABORTED error.
-    await withAbort(options.signal, async () => {
+    await withAbort(options?.signal, async () => {
       this.assertWhole("write");
-      assertType(options.type);
+      assertWriteOptions(options);
       // Before any await, since the caller can change the data afterwards.
       const data = isJson(content) ? fromJson(content) : content;
       const kept = await this.inherit(content, options);
@@ -299,14 +311,7 @@ export abstract class BaseFile<
       ? file.stat(opts)
       : file.info(opts));
     // A missing file fails when it is read.
-    if (!info) return options;
-    return {
-      ...options,
-      type: options.type ?? info.type ?? undefined,
-      cacheControl: options.cacheControl ?? info.cacheControl,
-      disposition: options.disposition ?? info.disposition,
-      metadata: options.metadata ?? info.metadata,
-    };
+    return info ? keepInfo(options, info) : options;
   }
 
   /** Whether a server-side copy can write `dest`: another file of the same
@@ -323,13 +328,14 @@ export abstract class BaseFile<
 
   copyTo<To extends string | BucketFile>(
     dest: To,
-    opts?: ReadOptions,
+    opts?: WriteOptions,
   ): Promise<Destination<To, BucketFile<Read, Write>>>;
   async copyTo(
     dest: string | BucketFile,
-    opts?: ReadOptions,
+    opts: WriteOptions = {},
   ): Promise<BucketFile> {
-    throwIfAborted(opts?.signal);
+    assertWriteOptions(opts, "copyTo()");
+    throwIfAborted(opts.signal);
     if (typeof dest !== "string") {
       if (typeof dest?.write !== "function")
         throw new BucketError(
@@ -349,30 +355,37 @@ export abstract class BaseFile<
 
   async remove(opts?: ReadOptions): Promise<this> {
     this.assertWhole("remove");
-    throwIfAborted(opts?.signal);
+    checkOptions(opts);
     await this._delete(opts);
     return this;
   }
 
   moveTo<To extends string | BucketFile>(
     dest: To,
-    opts?: ReadOptions,
+    opts?: WriteOptions,
   ): Promise<Destination<To, BucketFile<Read, Write>>>;
   async moveTo(
     dest: string | BucketFile,
-    opts?: ReadOptions,
+    opts: WriteOptions = {},
   ): Promise<BucketFile> {
     this.assertWhole("moveTo");
     if (dest instanceof BaseFile) dest.assertWhole("moveTo");
-    throwIfAborted(opts?.signal);
+    assertWriteOptions(opts, "moveTo()");
+    throwIfAborted(opts.signal);
     if (typeof dest === "string") dest = this.at(this.destination(dest));
     if (dest instanceof BaseFile && dest.constructor === this.constructor) {
       if (await this._move(dest as this)) return dest;
       // Onto itself: copy-then-remove would delete the only copy.
-      if (await this.same(dest as this)) return dest;
+      if (await this.same(dest as this)) {
+        if (!changesInfo(opts)) return dest;
+        throw new BucketError(
+          "moveTo() cannot change the options of a file that stays in place, use file.write(file, options) instead",
+          { code: "INVALID_CONTENT" },
+        );
+      }
     }
     const moved = await this.copyTo(dest, opts);
-    await this.remove(opts);
+    await this.remove({ signal: opts.signal });
     return moved;
   }
 
@@ -381,6 +394,7 @@ export abstract class BaseFile<
     opts?: ReadOptions,
   ): Promise<BucketFile<Read, Write>> {
     this.assertWhole("rename");
+    checkOptions(opts);
     // Some services read a "\" as a "/", so "..\" would leave the folder.
     if (
       typeof name !== "string" ||
@@ -405,6 +419,7 @@ export abstract class BaseFile<
   }
 
   stream(opts?: ReadOptions): ReadableStream<Uint8Array<ArrayBuffer>> {
+    assertReadOptions(opts);
     const signal = opts?.signal;
     return promiseToReadable(
       async (cancelled) => {
@@ -435,7 +450,7 @@ export abstract class BaseFile<
 
   writable(options: WriteOptions = {}): WritableStream<Uint8Array | string> {
     this.assertWhole("writable");
-    assertType(options.type);
+    assertWriteOptions(options);
     return this.sink(options);
   }
 
@@ -445,9 +460,11 @@ export abstract class BaseFile<
     return chunkedWritable(this.#uploader(options), options.signal);
   }
 
-  nodeWritable(options?: WriteOptions): Writable {
+  nodeWritable(options: WriteOptions = {}): Writable {
     const { Writable } = this.#node();
-    const signal = options?.signal;
+    // Here too, since writable() gets another signal.
+    assertWriteOptions(options);
+    const { signal } = options;
     const canceller = new AbortController();
     const cancel = () => canceller.abort(signal?.reason);
     if (signal?.aborted) cancel();
