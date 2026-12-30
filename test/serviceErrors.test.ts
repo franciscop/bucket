@@ -1,0 +1,84 @@
+// Answers that need more than their status to be understood.
+import { Azure, B2, S3 } from "../src/index.ts";
+import {
+  b2Login,
+  caught,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
+
+const s3 = () => S3("b", { id: "x", secret: "y" });
+const error = (code: string) =>
+  makeResponse(`<Error><Code>${code}</Code></Error>`, 400);
+
+describe("the errors of a service", () => {
+  restoreFetch();
+
+  it("sends again only the part of an S3 upload that stalled", async () => {
+    const sent: string[] = [];
+    mockFetch(async (url, init) => {
+      const n = new URL(url).searchParams.get("partNumber");
+      sent.push(`${init?.method} ${n ?? ""}`.trim());
+      if (n === "2" && sent.filter((one) => one === "PUT 2").length === 1)
+        return error("RequestTimeout");
+      return makeResponse(
+        "<CompleteMultipartUploadResult><UploadId>u</UploadId><ETag>e</ETag></CompleteMultipartUploadResult>",
+        200,
+        { etag: "e" },
+      );
+    });
+    await s3()
+      .file("a")
+      .write(new Uint8Array(20 << 20));
+    expect(sent.filter((one) => one === "PUT 2").length).toBe(2);
+    expect(sent.filter((one) => one === "PUT 1").length).toBe(1);
+    expect(sent).not.toContain("DELETE");
+  });
+
+  it("does not send again any other 400", async () => {
+    let calls = 0;
+    mockFetch(async () => (calls++, error("InvalidRequest")));
+    const err = await caught(() => s3().file("a").write("hi"));
+    expect(err).toMatchObject({ code: "UNKNOWN", status: 400 });
+    expect(calls).toBe(1);
+  });
+
+  it("is UNAUTHORIZED when the temporary keys of S3 expired", async () => {
+    mockFetch(async () => error("ExpiredToken"));
+    const err = await caught(() => s3().file("a").text());
+    expect(err).toMatchObject({ code: "UNAUTHORIZED", status: 400 });
+  });
+
+  it("does not list the folders of Azure as files", async () => {
+    const entry = (name: string, type: string) =>
+      `<Blob><Name>${name}</Name><Properties><ResourceType>${type}</ResourceType></Properties></Blob>`;
+    const deleted: string[] = [];
+    mockFetch(async (url, init) => {
+      if (init?.method === "DELETE") deleted.push(new URL(url).pathname);
+      return makeResponse(
+        entry("photos", "directory") + entry("photos/a.jpg", "file"),
+      );
+    });
+    const bucket = Azure("c", { account: "a", key: "eA==", url: "" });
+    expect((await bucket.list()).map((f) => f.path)).toEqual(["photos/a.jpg"]);
+    expect(await bucket.count()).toBe(1);
+    await bucket.remove(/./);
+    expect(deleted).toEqual(["/c/photos/a.jpg"]);
+  });
+
+  it("copies on Backblaze after a moment of failures", async () => {
+    let copies = 0;
+    mockFetch(async (url) => {
+      if (url.includes("b2_authorize_account")) return Response.json(b2Login());
+      if (url.includes("b2_copy_file") && copies++ === 0)
+        return makeResponse("", 500);
+      return makeResponse("{}", 200, {
+        "content-length": "2",
+        "x-bz-file-id": "f",
+      });
+    });
+    await B2("b", { id: "x", secret: "y" }).file("a").copyTo("c");
+    expect(copies).toBe(2);
+  });
+});

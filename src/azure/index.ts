@@ -110,9 +110,10 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
     });
     const xml = await res.text();
     return {
-      keys: extractTags(xml, "Blob").map((item) =>
-        unescapeXml(getTag(item, "Name")),
-      ),
+      // An account with a hierarchical namespace lists its folders too.
+      keys: extractTags(xml, "Blob")
+        .filter((item) => getTag(item, "ResourceType") !== "directory")
+        .map((item) => unescapeXml(getTag(item, "Name"))),
       next: unescapeXml(getTag(xml, "NextMarker")),
     };
   }

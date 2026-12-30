@@ -66,7 +66,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
     throwIfAborted(options.signal);
     this.ctx.files.set(this.path, {
       // A copy, since the caller can change its buffer later.
-      data: data.slice(),
+      data: new Uint8Array(data),
       modified: new Date(),
       ...this.meta(options),
     });

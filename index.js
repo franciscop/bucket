@@ -1033,7 +1033,8 @@ var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all
 var RETRIABLE = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
 var BUSY = /* @__PURE__ */ new Set([429, 503]);
 var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
-var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
+var stalled = /* @__PURE__ */ new WeakSet();
+var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0) || stalled.has(err));
 var MAX_WAIT = 1e4;
 function askedWait(res) {
   const after = res.headers.get("retry-after") ?? "";
@@ -1162,11 +1163,13 @@ async function checkStatus(res, provider, what, ok = [], path2, code) {
   if (res.ok || ok.includes(res.status)) return res;
   const file = path2 ? ` for "${path2}"` : "";
   const reason = redirection(res) || await reasonOf(res);
+  if (/^: ExpiredToken\b/.test(reason)) code = "UNAUTHORIZED";
   const error = new BucketError(
     `${provider} ${what} error: ${res.status}${file}${reason}`,
     { provider, status: res.status, code }
   );
   askedWaits.set(error, askedWait(res));
+  if (/^: RequestTimeout\b/.test(reason)) stalled.add(error);
   throw error;
 }
 var Http = class _Http {
@@ -2555,7 +2558,7 @@ async function signS3(req, auth) {
 function hasBucket(endpoint, name) {
   const { hostname, pathname } = new URL(endpoint);
   if (pathname.endsWith(`/${name}`)) return true;
-  return hostname.startsWith(`${name}.`) && /^([\w-]+\.digitaloceanspaces\.com|s3[.-].*\.amazonaws\..+)$/.test(
+  return hostname.startsWith(`${name}.`) && /^([\w-]+\.digitaloceanspaces\.com|s3[.-](.*\.)?amazonaws\..+|[\da-f]{32}\.(\w+\.)?r2\.cloudflarestorage\.com)$/.test(
     hostname.slice(name.length + 1)
   );
 }
@@ -3206,7 +3209,7 @@ Content-Type: ${type ?? "application/octet-stream"}\r
           });
         };
         let kept = session.offset;
-        for (let stalled = 0; ; ) {
+        for (let stalled2 = 0; ; ) {
           const range = kept < end ? `${kept}-${end - 1}` : "*";
           const res = await this.#http.put(session.uri, {
             headers: {
@@ -3225,8 +3228,8 @@ Content-Type: ${type ?? "application/octet-stream"}\r
           if (now < session.offset || now > end)
             fail(`it has ${now} bytes, after confirming ${session.offset}`);
           if (now <= kept) {
-            if (++stalled >= 5) fail(`it stopped at ${now} of ${end} bytes`);
-            await backoff(stalled, signal);
+            if (++stalled2 >= 5) fail(`it stopped at ${now} of ${end} bytes`);
+            await backoff(stalled2, signal);
           }
           kept = now;
         }
@@ -3837,9 +3840,8 @@ var AzureInstance = class extends BaseBucket {
     });
     const xml = await res.text();
     return {
-      keys: extractTags(xml, "Blob").map(
-        (item) => unescapeXml(getTag(item, "Name"))
-      ),
+      // An account with a hierarchical namespace lists its folders too.
+      keys: extractTags(xml, "Blob").filter((item) => getTag(item, "ResourceType") !== "directory").map((item) => unescapeXml(getTag(item, "Name"))),
       next: unescapeXml(getTag(xml, "NextMarker"))
     };
   }
@@ -4376,7 +4378,7 @@ var MemoryFile = class extends BaseFile {
     throwIfAborted(options.signal);
     this.ctx.files.set(this.path, {
       // A copy, since the caller can change its buffer later.
-      data: data.slice(),
+      data: new Uint8Array(data),
       modified: /* @__PURE__ */ new Date(),
       ...this.meta(options)
     });

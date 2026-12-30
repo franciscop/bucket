@@ -1005,7 +1005,7 @@ Symlinks inside the folder are followed when you read them by name, even to outs
 
 Upper and lower case follow the rules of the disk. On macOS and Windows `a.txt` and `A.txt` are usually the same file, while on Linux and on the remote providers they are two.
 
-`list()` skips linked files and folders, so `bucket.remove()` never deletes what is inside of a linked folder.
+`list()` skips linked files and folders, so `bucket.remove()` never deletes what is inside of a linked folder. Opening that folder by its name does reach it: `bucket.folder("link").remove(/./)` deletes the files inside, even if they are outside of the bucket.
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
@@ -1340,11 +1340,11 @@ Passing `file.stream()` as a request body hands a file to another service withou
 await fetch("https://api.example.com/ingest", {
   method: "PUT",
   body: bucket.file("big.csv").stream(),
-  duplex: "half", // required when the body is a stream
+  duplex: "half", // Node needs it when the body is a stream
 });
 ```
 
-`duplex: "half"` is mandatory whenever the body is a stream: `fetch` throws before sending anything without it.
+Set `duplex: "half"` whenever the body is a stream: Node throws without it.
 
 Since the length is not known up front the request is sent chunked, with no `Content-Length`. Most APIs accept that, but some require a length and will reject it; send `await file.blob()` in that case and accept the buffering. Streaming request bodies work on Node, Bun and Deno; in browsers they are Chromium-only and need HTTP/2.
 
@@ -1409,7 +1409,14 @@ const IMAGES = ["image/png", "image/jpeg", "image/webp"];
 const uploads = bucket.folder("uploads");
 
 const app = Fastify();
-app.register(multipart, { limits: { files: 1, fileSize: 10 * 1024 * 1024 } });
+app.register(multipart, {
+  limits: {
+    files: 1,
+    fileSize: 10 * 1024 * 1024,
+    fields: 10, // The text fields stay in memory
+    fieldSize: 10_000,
+  },
+});
 
 app.post("/upload", async (req, reply) => {
   const part = await req.file();
@@ -1522,7 +1529,10 @@ const form = formidable({
   fileWriteStreamHandler(file) {
     const stream = new PassThrough();
     file.bucketFile = uploads.create(stream, { type: file.mimetype });
-    file.bucketFile.catch(() => {}); // Or a cancelled upload stops the server
+    file.bucketFile.catch((error) => {
+      form.emit("error", error); // Or a refused upload never gets an answer
+      form.resume(); // Or the next request of this client fails
+    });
     return stream;
   },
 });
@@ -1761,7 +1771,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the fil
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. Uploads and copies on GCS, and starting a large upload on S3, R2 and Backblaze, are only tried again after a `429` or a `503`, since after any other failure they may have worked.
+Failed connections, `408`, `429`, `500`, `502`, `503` and `504` responses, and the `RequestTimeout` of S3 are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. Uploads and copies on GCS, and starting a large upload on S3, R2 and Backblaze, are only tried again after a `429` or a `503`, since after any other failure they may have worked.
 
 These are tried up to 5 times:
 
@@ -1769,8 +1779,9 @@ These are tried up to 5 times:
 - Uploads, copies and removals on Backblaze. In a large upload, only the part that failed is sent again.
 - Finishing a large upload on S3, R2 and Backblaze, since failing there would discard everything already sent. On Backblaze, that is only after a `429` or a `503`.
 - Each part of a [copy over 5 GB](#filecopytopath) on S3 and R2.
+- Getting the keys of a role on AWS EKS.
 
-Logging in to get a token, and a connection that fails while you are reading a file, are not retried. A login that takes more than 30 seconds fails with `"NETWORK"`, and the next call logs in again.
+Any other login, and a connection that fails while you are reading a file, are not retried. A login that takes more than 30 seconds fails with `"NETWORK"`, and the next call logs in again.
 
 ```js
 import { BucketError } from "bucket";

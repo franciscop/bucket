@@ -140,7 +140,7 @@ describe("writing a large Blob", () => {
 
 it("keeps what was written when the buffer changes later", async () => {
   for (const bucket of [Memory(), FileSystem(join(root, "buffers"))]) {
-    const data = new TextEncoder().encode("hello");
+    const data = Buffer.from("hello");
     const file = await bucket.file("a.txt").write(data);
     data.fill(65);
     expect(await file.text()).toBe("hello");

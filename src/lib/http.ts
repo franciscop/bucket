@@ -50,10 +50,15 @@ const BUSY = new Set([429, 503]);
 // chunked upload sends one Uint8Array per part), so re-sending is always safe.
 const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE"]);
 
+/** The errors of S3 for a request that arrived too slowly, which are a 400. */
+const stalled = new WeakSet<BucketError>();
+
 /** Whether the same request may work a moment later. */
 export const isTransient = (err: unknown): boolean =>
   err instanceof BucketError &&
-  (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
+  (err.code === "NETWORK" ||
+    RETRIABLE.has(err.status ?? 0) ||
+    stalled.has(err));
 
 const MAX_WAIT = 10_000;
 
@@ -276,11 +281,14 @@ export async function checkStatus(
   if (res.ok || ok.includes(res.status)) return res;
   const file = path ? ` for "${path}"` : "";
   const reason = redirection(res) || (await reasonOf(res));
+  // S3 answers a 400 for temporary keys that expired.
+  if (/^: ExpiredToken\b/.test(reason)) code = "UNAUTHORIZED";
   const error = new BucketError(
     `${provider} ${what} error: ${res.status}${file}${reason}`,
     { provider, status: res.status, code },
   );
   askedWaits.set(error, askedWait(res));
+  if (/^: RequestTimeout\b/.test(reason)) stalled.add(error);
   throw error;
 }
 

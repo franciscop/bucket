@@ -39,6 +39,13 @@ describe("a url that already has the bucket", () => {
           ...keys,
           url: "https://media.s3.eu-west-1.amazonaws.com",
         }),
+      () => S3("media", { ...keys, url: "https://media.s3.amazonaws.com" }),
+      () =>
+        R2("media", {
+          ...keys,
+          account: "",
+          url: `https://media.${"0a".repeat(16)}.r2.cloudflarestorage.com`,
+        }),
     ])
       expect(make).toThrow('already has the bucket "media"');
   });
@@ -49,6 +56,8 @@ describe("a url that already has the bucket", () => {
       ["media", "http://media:9000"],
       ["media", "http://localhost:9000/other-media"],
       ["nyc3", "https://nyc3.digitaloceanspaces.com"],
+      ["s3", "https://s3.amazonaws.com"],
+      ["0a", `https://${"0a".repeat(16)}.r2.cloudflarestorage.com`],
     ])
       expect(S3(name, { ...keys, url }).type).toBe("S3");
   });

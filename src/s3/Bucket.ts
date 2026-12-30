@@ -26,7 +26,7 @@ function hasBucket(endpoint: string, name: string): boolean {
   if (pathname.endsWith(`/${name}`)) return true;
   return (
     hostname.startsWith(`${name}.`) &&
-    /^([\w-]+\.digitaloceanspaces\.com|s3[.-].*\.amazonaws\..+)$/.test(
+    /^([\w-]+\.digitaloceanspaces\.com|s3[.-](.*\.)?amazonaws\..+|[\da-f]{32}\.(\w+\.)?r2\.cloudflarestorage\.com)$/.test(
       hostname.slice(name.length + 1),
     )
   );
