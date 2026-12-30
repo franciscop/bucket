@@ -77,7 +77,6 @@ const bucket = S3("bucket-name", {
   id: "...",
   secret: "...",
   region: "us-east-1",
-  url: "...",
 });
 ```
 
@@ -107,9 +106,10 @@ S3("my-bucket"); // everything from the environment
 S3("my-bucket", { region: "eu-west-1" }); // keys from the environment
 S3("my-bucket", { id, secret }); // your keys, region from the environment
 S3("my-bucket", { id }); // throws INVALID_CONFIG, the secret is missing
+S3("my-bucket", { endpoint }); // throws INVALID_CONFIG, the option is "url"
 ```
 
-Creating a bucket sends no requests, but it does check the options. A missing name, incomplete keys or a malformed URL throw a `BucketError` with code `"INVALID_CONFIG"` straight away. Keys that are well formed but wrong only fail on the first request.
+Creating a bucket sends no requests, but it does check the options. A missing name, an option that does not exist, incomplete keys or a malformed URL throw a `BucketError` with code `"INVALID_CONFIG"` straight away. Keys that are well formed but wrong only fail on the first request.
 
 ```js
 import { S3 } from "bucket";
@@ -309,7 +309,7 @@ Returns a `Bucket` scoped to a path prefix, synchronously and without any networ
 
 ```js
 bucket.folder("public");
-bucket.folder("../"); // navigate to the parent folder
+bucket.folder("public/css").folder("../"); // the parent folder, "public"
 ```
 
 It behaves like any other bucket, but it only sees that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.remove()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`.
@@ -354,12 +354,13 @@ console.log(file.name); // "avatar.jpg"
 console.log(await file.text()); // or .json(), or .stream(), etc
 ```
 
-Paths are resolved within the bucket: `.` and `..` segments are applied and a leading `/` means the bucket root. The resolved path must stay inside the bucket; anything else throws a `BucketError` with code `"INVALID_PATH"`:
+Paths are resolved within the bucket: `.` and `..` segments are applied and a leading `/` means the bucket root. The resolved path must stay inside the bucket and name a file; anything else throws a `BucketError` with code `"INVALID_PATH"`:
 
 ```js
 bucket.file("photos/../a.txt"); // same file as bucket.file("a.txt")
 bucket.file("/a.txt"); // leading "/" means the bucket root
 bucket.file("../outside.txt"); // throws BucketError INVALID_PATH
+bucket.file("photos/"); // throws too, since it is a folder
 ```
 
 #### Related methods
@@ -692,7 +693,9 @@ await file.copyTo("../published/"); // trailing "/" keeps the file name
 await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 ```
 
-The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. A path can leave the folder on purpose, so if it comes from a user, pass a file of that folder instead, which cannot: `file.copyTo(folder.file(path))`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
+The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. A file that is already there is replaced.
+
+A path can leave the folder on purpose, so if it comes from a user, pass a file of that folder instead, which cannot: `file.copyTo(folder.file(path))`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
 
 Within the same bucket, S3, R2, GCS, Azure and Backblaze copy the file on their side, without downloading it. Files over 5 GB on S3 and R2 are copied in parts, which does not keep their S3 tags, and files over 1 GB on Backblaze are downloaded and uploaded again. If one of these changes during the copy, it throws a `BucketError` with code `"CONFLICT"` and nothing is copied.
 
@@ -725,7 +728,7 @@ await file.moveTo("photos/avatar.jpg");
 await file.moveTo(otherBucket.file("avatar.jpg")); // into another bucket
 ```
 
-The destination follows the same rules as [`copyTo()`](#filecopytopath).
+The destination follows the same rules as [`copyTo()`](#filecopytopath), and also replaces a file that is already there.
 
 ```js
 const avatar = await bucket.file("tmp/upload.jpg").moveTo("photos/avatar.jpg");
@@ -747,7 +750,7 @@ const renamed = await bucket.file("photos/old-name.jpg").rename("new-name.jpg");
 renamed.path; // "photos/new-name.jpg"
 ```
 
-Throws if `name` is empty, `"."`, `".."`, or contains a `/`; use `.moveTo()` to change directories.
+Throws if `name` is empty, `"."`, `".."`, or contains a `/`; use `.moveTo()` to change directories. A file that already has that name is replaced.
 
 #### Related methods
 
@@ -886,13 +889,9 @@ await bucket.file("logo.png").publicUrl();
 
 It is a declaration of where the bucket is served, not a promise that the URL resolves: the library does not serve the files, and a CDN pointed at the wrong bucket produces a wrong URL just as a local directory nobody is serving does.
 
-Without it you get the provider's canonical address, which only answers if the bucket or object is publicly readable, and `null` where there is no such address: the local filesystem, and R2 (whose storage endpoint rejects unsigned requests). See the availability table at the top of this chapter for a per-provider summary.
+The [environment variable](#services) for it, like `AWS_PUBLIC_URL`, applies to every bucket of that provider. If you have several, pass each one its own `publicUrl`.
 
-```js
-// Serve a public URL when available, falling back to a temporary signed one:
-const src =
-  (await file.publicUrl()) ?? (await file.signedUrl({ expires: "1h" }));
-```
+Without it you get the provider's canonical address, which only answers if the bucket or object is publicly readable, and `null` where there is no such address: the local filesystem, and R2 (whose storage endpoint rejects unsigned requests). See the availability table at the top of this chapter for a per-provider summary. It does not check whether the file is public, so for private files use [`signedUrl()`](#filesignedurlopts).
 
 #### Related methods
 
@@ -937,10 +936,10 @@ await file.uploadUrl({ expires: 300 }); // or seconds
 It lets a browser upload directly to the bucket without ever seeing your credentials. Same `expires` and `null` rules as `signedUrl()`, plus `null` on Backblaze, whose API has no standalone upload URLs (use `.write()` instead).
 
 ```js
-// Server: hand the browser an upload address
-const url = await bucket.file(`uploads/${crypto.randomUUID()}.jpg`).uploadUrl({
-  expires: "5min",
-});
+// Server: hand the browser an upload address, and remember its id
+const id = crypto.randomUUID();
+const upload = bucket.folder("uploads").file(`${id}.jpg`);
+const url = await upload.uploadUrl({ expires: "5min" });
 
 // Browser: upload straight to the bucket
 await fetch(url, { method: "PUT", body: fileInput.files[0] });
@@ -948,11 +947,11 @@ await fetch(url, { method: "PUT", body: fileInput.files[0] });
 
 The browser blocks this unless the bucket allows it. In the CORS settings of your provider, allow the `PUT` method and the `Content-Type` header from the origin of your site, like `https://example.com`. On Azure, allow the `x-ms-blob-type` header as well.
 
-Until it expires, the URL can be used many times, to store any content of any size and type in that path. That includes replacing the file after you check it, so copy it to a path of your own first, and only check and use the copy:
+Until it expires, the URL can be used many times, to store any content of any size and type in that path. That includes replacing the file after you check it, so copy it to a path of your own first, and only check and use the copy. If the browser sends the `id` back, check that you gave it to that user. The folders also stop an `id` like `../invoices/1` from reaching your other files:
 
 ```js
-const upload = bucket.file(`uploads/${id}.jpg`); // the one with the uploadUrl()
-const photo = await upload.copyTo(`/photos/${id}.jpg`);
+const upload = bucket.folder("uploads").file(`${id}.jpg`);
+const photo = await upload.copyTo(bucket.folder("photos").file(`${id}.jpg`));
 const { size, type } = await photo.info();
 if (type !== "image/jpeg" || size > 10 * 1024 * 1024) {
   await photo.remove();
@@ -1042,6 +1041,12 @@ Everything else matches the remote providers exactly: folders and path resolutio
 | ----------- | ------------------- |
 | `publicUrl` | `MEMORY_PUBLIC_URL` |
 
+The options go after a name, which only shows in `bucket.info()`:
+
+```js
+const bucket = Memory("test", { publicUrl: "https://cdn.example.com" });
+```
+
 ### Backblaze B2
 
 ```js
@@ -1113,6 +1118,8 @@ S3("my-bucket", { url: "http://127.0.0.1:9000" });
 
 With no `url`, requests use AWS's virtual-hosted endpoint, `https://my-bucket.s3.<region>.amazonaws.com`. With one, the bucket is appended as a path segment, which is what MinIO, DigitalOcean Spaces and Ceph expect. Leave it unset for real AWS: S3 has deprecated path-style addressing.
 
+The user or role needs `s3:ListBucket` on the bucket (`arn:aws:s3:::my-bucket`), and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on its files (`arn:aws:s3:::my-bucket/*`).
+
 #### Bunny Storage
 
 Create the storage zone with **S3 Compatibility** turned on, since it cannot be enabled later, and find the credentials in its **Access** tab:
@@ -1142,6 +1149,8 @@ const bucket = R2("my-bucket", {
   account: "...", // Cloudflare account id
 });
 ```
+
+Create the keys in the R2 page of the dashboard, under API Tokens, with the "Object Read & Write" permission.
 
 The endpoint is derived from `account`: `https://<account>.r2.cloudflarestorage.com/my-bucket`. Pass `url` instead for a custom endpoint, without the bucket name, which gets appended. For a bucket with a jurisdiction the `url` is `https://<account>.eu.r2.cloudflarestorage.com`. Giving both is fine if they agree; if they disagree, or if neither is set, the constructor throws a `BucketError` with code `"INVALID_CONFIG"`.
 
@@ -1240,6 +1249,8 @@ const bucket = Azure("my-container", {
 });
 ```
 
+Give the identity the "Storage Blob Data Contributor" role on the container. Until then every request fails with `"FORBIDDEN"`, and a new role can take 10 minutes to work.
+
 | Option             | Env var                   |
 | ------------------ | ------------------------- |
 | container name     | `AZURE_CONTAINER`         |
@@ -1282,22 +1293,25 @@ export default {
 };
 ```
 
-Hardcoding the type only works when you already know it. [`info()`](#fileinfo) returns the real one along with the size, and doubles as the existence check:
+Hardcoding the type only works when you already know it. [`info()`](#fileinfo) returns the real one, and doubles as the existence check:
 
 ```js
 export default {
   async fetch(req) {
-    const path = decodeURIComponent(new URL(req.url).pathname).slice(1);
-    if (!path) return new Response("Not found", { status: 404 });
+    let file;
+    try {
+      const path = decodeURIComponent(new URL(req.url).pathname).slice(1);
+      file = bucket.folder("public").file(path);
+    } catch {
+      return new Response("Not found", { status: 404 }); // Not a valid path
+    }
 
-    const file = bucket.folder("public").file(path);
     const info = await file.info();
     if (!info) return new Response("Not found", { status: 404 });
 
     return new Response(file.stream(), {
       headers: {
         "content-type": info.type ?? "application/octet-stream",
-        "content-length": String(info.size),
         "last-modified": info.modified.toUTCString(),
       },
     });
@@ -1305,7 +1319,7 @@ export default {
 };
 ```
 
-Serve a folder like this one instead of the whole bucket, so that nobody can read your other files. A path that tries to leave it, with `..`, throws a `BucketError`.
+Serve a folder like this one instead of the whole bucket, so that nobody can read your other files. A path that tries to leave it, with `..`, throws. Files are served with the type that they were stored with, so if users upload to this folder, [check the type](#accept-an-upload) when they do.
 
 Asking for the info costs one extra round trip to the provider, so skip it when the type is known and a missing file can simply throw. To answer `Range` requests (video scrubbing, resumable downloads) see [`file.slice()`](#fileslice).
 
@@ -1346,7 +1360,7 @@ await fetch("https://api.example.com/ingest", {
 
 Set `duplex: "half"` whenever the body is a stream: Node throws without it.
 
-Since the length is not known up front the request is sent chunked, with no `Content-Length`. Most APIs accept that, but some require a length and will reject it; send `await file.blob()` in that case and accept the buffering. Streaming request bodies work on Node, Bun and Deno; in browsers they are Chromium-only and need HTTP/2.
+Since the length is not known up front the request is sent chunked, with no `Content-Length`. Most APIs accept that, but some require a length and will reject it; send `await file.blob()` in that case and accept the buffering. Streaming request bodies work on Node, Bun and Deno. In browsers they need a recent version, and Chrome also needs HTTP/2.
 
 ### Store fetch() file
 
@@ -1502,8 +1516,9 @@ app.post("/upload", upload.single("profile"), (req, res) => {
 });
 
 app.use((error, req, res, next) => {
-  if (error.code !== "LIMIT_FILE_SIZE") return next(error);
-  res.status(413).send("The image is too large");
+  if (!(error instanceof multer.MulterError)) return next(error);
+  const status = error.code === "LIMIT_FILE_SIZE" ? 413 : 400;
+  res.status(status).send(error.message);
 });
 ```
 
@@ -1581,7 +1596,7 @@ await r2.file("backup.tar").write(s3.file("backup.tar"));
 
 A write that fails or is aborted partway cleans up the chunks it already uploaded, so a broken upload leaves nothing behind: no partial object, and no half-finished multipart session quietly accruing storage charges. The exception is Azure, which cannot cancel an upload: there is no partial file, but it keeps the chunks for a week before deleting them.
 
-Cleaning up takes at most 10 seconds. If the service does not answer in that time, or your process is killed, the chunks stay there, and S3, R2 and Backblaze bill them. A lifecycle rule in the bucket that deletes incomplete uploads covers those cases.
+Cleaning up takes at most 10 seconds. If the service does not answer in that time, your process is killed, or you cancel just as the upload starts, the unfinished upload stays there, and S3, R2 and Backblaze bill its chunks. A lifecycle rule in the bucket that deletes incomplete uploads covers those cases.
 
 When two large uploads write the same file at once on Azure, only the first to finish succeeds. The other throws a `BucketError` with code `"CONFLICT"`.
 
@@ -1630,7 +1645,7 @@ await sink.end();
 
 ### Resize with sharp
 
-[sharp](https://sharp.pixelplumbing.com) is a Node transform stream, so it slots between one file's reader and another's writer. Nothing buffers the whole image, which is what makes this safe for photos of any size:
+[sharp](https://sharp.pixelplumbing.com) is a Node transform stream, so it goes between the reader of one file and the writer of another. It keeps the whole image in memory while it works, so limit the size of the ones that you accept. `.rotate()` applies the orientation that phones store in their photos, which would be sideways without it:
 
 ```js
 import { pipeline } from "node:stream/promises";
@@ -1638,7 +1653,7 @@ import sharp from "sharp";
 
 await pipeline(
   bucket.file("original.jpg").nodeReadable(),
-  sharp().resize(200, 200),
+  sharp().rotate().resize(200, 200),
   bucket.file("thumbnail.jpg").nodeWritable(),
 );
 ```
@@ -1653,14 +1668,12 @@ await pipeline(
 );
 ```
 
-`.rotate()` with no arguments applies the image's EXIF orientation, which photos from phones rely on: without it a portrait shot can arrive sideways.
-
 Both ends are just files, so the source and the result can live in different providers:
 
 ```js
 await pipeline(
   s3.file("uploads/a.jpg").nodeReadable(),
-  sharp().resize(800),
+  sharp().rotate().resize(800),
   r2.file("thumbnails/a.jpg").nodeWritable(),
 );
 ```
@@ -1683,7 +1696,7 @@ const thumb = await img.resize(200, 200).webp().toBuffer();
 await bucket.file("photos/thumb.webp").write(thumb, { type: "image/webp" });
 ```
 
-The transforms are chainable (`.resize()`, `.rotate()`, `.flip()`, `.flop()`, `.modulate()`), followed by a format (`.png()`, `.jpeg()`, `.webp()`, `.avif()`, `.heic()`) and an output (`.toBuffer()`, `.bytes()`, `.blob()`). Because both sides speak bytes, this works across providers too. For example, resize an upload sitting on S3 and store the thumbnail on R2:
+The transforms are chainable (`.resize()`, `.rotate()`, `.flip()`, `.flop()`, `.modulate()`), followed by a format (`.png()`, `.jpeg()` or `.webp()`) and an output (`.toBuffer()`, `.bytes()`, `.blob()`). `.avif()` and `.heic()` do not work on Linux. Because both sides speak bytes, this works across providers too. For example, resize an upload sitting on S3 and store the thumbnail on R2:
 
 ```js
 const buf = await new Bun.Image(await s3.file("a.jpg").bytes())
@@ -1697,7 +1710,7 @@ A few things to know:
 
 - Read the dimensions from `await img.metadata()`. The sync `.width` / `.height` getters report `-1` until the image has been decoded.
 - `Bun.Image` buffers the whole image, so read with `.bytes()`, not `.stream()`.
-- It is Bun only. On Node or other runtimes use `sharp`, which streams and pipes through `.nodeReadable()` / `.nodeWritable()` directly (see [Resize with sharp](#resize-with-sharp) above).
+- It is Bun only. On Node or other runtimes use `sharp`, which connects to `.nodeReadable()` and `.nodeWritable()` directly (see [Resize with sharp](#resize-with-sharp) above).
 
 ### File types
 
@@ -1745,7 +1758,7 @@ Each provider also has its own type: `S3Bucket`, `R2Bucket`, `GCSBucket`, `Azure
 
 ### Which runtimes are supported?
 
-Node.js 20.16 or later, Bun, and Deno, fully. On Node.js 22, it has to be 22.3 or later. Cloudflare Workers works with the remote providers. Enable its `nodejs_compat` flag to use `.nodeReadable()` and `.nodeWritable()`, or to read the credentials from the environment instead of passing them. `FS` is not supported on Workers: there is no persistent disk, and recent Workers runtimes expose an in-memory `node:fs`, so writes may appear to succeed and then vanish.
+Node.js 20.16 or later, Bun, and Deno, fully. On Node.js 22, it has to be 22.3 or later. Cloudflare Workers works with the remote providers. Enable its `nodejs_compat` flag to use `.nodeReadable()` and `.nodeWritable()`, or to read the credentials from the environment instead of passing them, which also needs a compatibility date of 2025-04-01 or later. `FS` is not supported on Workers: there is no persistent disk, and recent Workers runtimes expose an in-memory `node:fs`, so writes may appear to succeed and then vanish.
 
 Everything else is Web standards: request signing uses **WebCrypto** (`crypto.subtle`), and reads/writes use the Web `fetch`, `Blob`, and Streams APIs, so there is no `node:crypto` dependency. Node's own modules are only needed by the FS provider and the Node streams. For browsers, don't use this library directly (it would expose your credentials); hand the browser [`signedUrl()`](#filesignedurlopts) / [`uploadUrl()`](#fileuploadurlopts) links instead.
 
@@ -1830,7 +1843,7 @@ const text = await bucket.file("big.csv").text({ signal: controller.signal });
 
 Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). `scan()` throws when you call it rather than on the first iteration, and stops a loop already running.
 
-Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, if the service answers within 10 seconds.
+Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, except in the few cases in [Large file uploads](#large-file-uploads).
 
 Treat an abort as "stop as soon as possible", and check the state afterwards if you need to know how far it got.
 
@@ -1869,7 +1882,7 @@ import sharp from "sharp";
 
 await pipeline(
   bucket.file("photo.jpg").nodeReadable(),
-  sharp().resize(300),
+  sharp().rotate().resize(300),
   bucket.file("thumb.jpg").nodeWritable(),
 );
 ```
@@ -1881,6 +1894,7 @@ You are unlikely to find any of these, since they need unusual file names, a fau
 ### Unusual file names
 
 - **`bucket.remove()` can delete the wrong file when a name has a carriage return (`\r`).** On S3, R2 and Backblaze, `"a\rb.txt"` is read as `"a\nb.txt"`, so if you also have a file with that second name, it is deleted instead. Delete files like these with `file.remove()`, which is not affected.
+- **`bucket.file()` cannot open a name with two slashes together, or one at the start.** It reads `"a//b.txt"` as `"a/b.txt"`. Other tools can create names like these, and to open them you need the file that `bucket.list()` gives you.
 - **Invalid names do not always throw a clear error.** With half an emoji, a null character or a name that is too long, you can get a `BucketError` with the code `"UNKNOWN"`, or an error that is not a `BucketError`. Check the names that come from your users, or let [`bucket.create()`](#create) choose them.
 
 ### Reading and listing

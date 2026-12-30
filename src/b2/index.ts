@@ -3,7 +3,12 @@ import { Http, isTransient } from "../lib/http.ts";
 import signS3 from "../s3/sign.ts";
 import deleteObjects, { MAX_DELETE } from "../s3/deleteObjects.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
-import { assertName, publicOrigin, resolveKeys } from "../lib/config.ts";
+import {
+  assertName,
+  assertOptions,
+  publicOrigin,
+  resolveKeys,
+} from "../lib/config.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { B2Bucket, BucketInfo } from "../lib/types.ts";
 import { B2Session } from "./session.ts";
@@ -128,8 +133,10 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
  */
 export default function Backblaze(
   name: string = env.B2_BUCKET || "",
-  { id, secret, publicUrl = env.B2_PUBLIC_URL || "" }: B2Config = {},
+  config: B2Config = {},
 ): B2Bucket {
+  assertOptions("B2", config, ["id", "secret", "publicUrl"]);
+  const { id, secret, publicUrl = env.B2_PUBLIC_URL || "" } = config;
   // A key restricted to one bucket already knows its name.
   if (name !== "") assertName("B2 bucket name", name);
   const keys = resolveKeys(

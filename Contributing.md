@@ -9,29 +9,29 @@ Examples show the patterns we want users to copy (ignore comments):
 
 One short sentence saying what it does:
 
-\```ts
+```ts
 // A ref-like pseudo code, ignoring details
 await bucket.list();
 await bucket.list(/filter/);
-\```
+```
 
 One or two paragraphs with a more general description
 
-\```ts
+```ts
 // A longer, more realistic example
 const files = await bucket.list();
 files.map((file: BucketFile) => {
 ...
 });
-\```
+```
 
 [section(note 1)]
 Some thing that is important to note
 
-\```ts
-// A code example demostrating that important thing to note
+```ts
+// A code example demonstrating that important thing to note
 ???
-````
+```
 
 [/section]
 
@@ -46,6 +46,7 @@ Example 2
 ### Related methods
 
 - .scan(regex)
+````
 
 ## Testing
 
@@ -78,11 +79,11 @@ Then a single command starts all three, seeds the buckets, runs the suite, and t
 npm run test:emulators
 ```
 
-Configuration lives in [`.env.emulators`](.env.emulators) (well-known emulator defaults, no secrets). To run against one provider only, start the emulators yourself and filter with `BUCKET`:
+Configuration lives in [`.env.emulators`](.env.emulators) (well-known emulator defaults, no secrets). To run against one provider only, start its emulator, set up only that one by leaving the addresses of the others empty, and filter with `BUCKET`:
 
 ```bash
 npx azurite-blob --silent --location /tmp/azurite &
-bun run emulators:setup
+AWS_ENDPOINT_URL= R2_URL= GCS_URL= bun run emulators:setup
 BUCKET=Azure bun --env-file=.env.emulators test test/index.test.ts
 ```
 

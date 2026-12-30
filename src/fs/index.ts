@@ -1,6 +1,6 @@
 import BucketError from "../lib/BucketError.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
-import { invalidConfig, publicOrigin } from "../lib/config.ts";
+import { assertOptions, invalidConfig, publicOrigin } from "../lib/config.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, FSBucket } from "../lib/types.ts";
 import assertNotOsPath from "./osPathGuard.ts";
@@ -109,6 +109,7 @@ export default function FileSystem(
     );
   if (typeof path !== "string" || !path)
     invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
+  assertOptions("FileSystem", config, ["publicUrl"]);
   const ctx: FSContext = {
     provider: "FS",
     prefix: "",

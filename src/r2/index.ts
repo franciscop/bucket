@@ -1,5 +1,6 @@
 import {
   assertName,
+  assertOptions,
   invalidConfig,
   origin,
   publicOrigin,
@@ -57,7 +58,18 @@ const endpointFor = (account: string) =>
  */
 export default function CloudflareR2(
   name: string = env.R2_BUCKET || "",
-  {
+  config: R2Config = {},
+): R2Bucket {
+  assertOptions("R2", config, [
+    "id",
+    "secret",
+    "sessionToken",
+    "region",
+    "account",
+    "url",
+    "publicUrl",
+  ]);
+  const {
     id,
     secret,
     sessionToken,
@@ -65,8 +77,7 @@ export default function CloudflareR2(
     account = env.R2_ACCOUNT_ID || "",
     url = env.R2_URL || "",
     publicUrl = env.R2_PUBLIC_URL || "",
-  }: R2Config = {},
-): R2Bucket {
+  } = config;
   assertName("R2 bucket name", name, "pass it first or set R2_BUCKET");
   assertName("R2 region", region);
   if (account) assertName("R2 account", account);
@@ -94,7 +105,7 @@ export default function CloudflareR2(
       sessionToken: "R2_SESSION_TOKEN",
     },
   );
-  const config: S3LikeConfig = {
+  const resolved: S3LikeConfig = {
     type: "R2",
     name,
     region,
@@ -103,6 +114,6 @@ export default function CloudflareR2(
     auth: { ...keys, region },
     canonicalPublic: false,
   };
-  const ctx = s3Context(config);
+  const ctx = s3Context(resolved);
   return new S3LikeBucket<"R2">(ctx);
 }

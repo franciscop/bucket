@@ -1,7 +1,7 @@
 import BucketError from "../lib/BucketError.ts";
 import { invalidConfig } from "../lib/config.ts";
 import { env } from "../lib/env.ts";
-import { oauthError, request } from "../lib/http.ts";
+import { oauthError, readToken, request } from "../lib/http.ts";
 import { fs } from "../lib/node.ts";
 import { importRsaPkcs8, rsaSha256, toBase64Url } from "../lib/webcrypto.ts";
 
@@ -63,7 +63,7 @@ export async function getAccessToken(auth: GCSAuth): Promise<[string, number]> {
     },
   );
   if (!res.ok) throw await oauthError("GCS", "GCS token exchange failed", res);
-  return withExpiry((await res.json()) as TokenResponse);
+  return withExpiry(await readToken<TokenResponse>("GCS", res));
 }
 
 // Get an access token from the GCP metadata server (Cloud Run, GKE, etc.). It
@@ -81,7 +81,7 @@ export async function getMetadataToken(): Promise<[string, number]> {
     );
   });
   if (!res.ok) throw await oauthError("GCS", "GCS metadata server error", res);
-  return withExpiry((await res.json()) as TokenResponse);
+  return withExpiry(await readToken<TokenResponse>("GCS", res));
 }
 
 function readServiceAccount(path: string): GCSAuth {

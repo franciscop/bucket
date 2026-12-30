@@ -7,6 +7,20 @@ export const invalidConfig = (message: string): never => {
   throw new BucketError(message, { code: "INVALID_CONFIG" });
 };
 
+/** Refuses the options that a provider does not have. Ignoring a wrong name, like
+ * "endpoint", could reach the real bucket instead of a local one. */
+export function assertOptions<T extends object>(
+  provider: string,
+  config: T,
+  known: (keyof T & string)[],
+): void {
+  for (const [key, value] of Object.entries(config))
+    if (value !== undefined && !(known as string[]).includes(key))
+      invalidConfig(
+        `${provider} does not have the option "${key}", only "${known.join('", "')}"`,
+      );
+}
+
 /** A URL without its protocol, for telling whether two point to one place. */
 export const address = (url: string): string => {
   const { host, pathname } = new URL(url);

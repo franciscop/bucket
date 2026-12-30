@@ -73,6 +73,13 @@ var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
 var invalidConfig = (message) => {
   throw new BucketError(message, { code: "INVALID_CONFIG" });
 };
+function assertOptions(provider, config, known) {
+  for (const [key, value] of Object.entries(config))
+    if (value !== void 0 && !known.includes(key))
+      invalidConfig(
+        `${provider} does not have the option "${key}", only "${known.join('", "')}"`
+      );
+}
 var address = (url) => {
   const { host, pathname } = new URL(url);
   return host + pathname.replace(/\/+$/, "");
@@ -680,9 +687,12 @@ async function pool(items, size, fn) {
 }
 
 // src/lib/prefix.ts
-var invalid3 = (path2) => {
-  throw new BucketError(`Invalid path: "${path2}"`, { code: "INVALID_PATH" });
+var invalid3 = (path2, reason = "") => {
+  throw new BucketError(`Invalid path: "${path2}"${reason && `, ${reason}`}`, {
+    code: "INVALID_PATH"
+  });
 };
+var endsInFolder = (path2) => /(^|\/)\.{0,2}$/.test(path2);
 var resolvePath = (base, path2) => {
   if (typeof path2 !== "string" || path2.includes("\\")) invalid3(path2);
   const out = !path2.startsWith("/") && base ? base.split("/") : [];
@@ -700,12 +710,13 @@ var resolvePath = (base, path2) => {
 };
 var fileKey = (prefix, name) => {
   const key = resolvePath(prefix, name);
+  if (endsInFolder(name)) invalid3(name, "it ends in a folder, not in a file");
   if (!key || prefix && !key.startsWith(prefix + "/")) invalid3(name);
   return key;
 };
 var folderKey = resolvePath;
 var destKey = (prefix, dest, name) => {
-  if (["", ".", ".."].includes(dest) || /\/\.\.?$/.test(dest)) invalid3(dest);
+  if (endsInFolder(dest) && !dest.endsWith("/")) invalid3(dest);
   const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
   if (!key) invalid3(dest);
   return key;
@@ -875,9 +886,9 @@ function promiseToReadable(work, fail = (err) => {
         else controller.enqueue(value);
       },
       async cancel(reason) {
-        if (opened) return (await reader)?.cancel(reason);
-        canceller.abort();
-        await (await reader?.catch(() => null))?.cancel(reason);
+        if (!opened) canceller.abort();
+        await reader?.then((body) => body.cancel(reason)).catch(() => {
+        });
       }
     },
     // The default of 1 pulls on creation, before anyone reads.
@@ -1097,6 +1108,18 @@ async function oauthError(provider, message, res) {
   const reason = [error, details].filter((text) => text && typeof text === "string").join(", ");
   const end = reason && ` (${reason.slice(0, 500)})`;
   return loginError(provider, `${message}: ${res.status}${end}`, res.status);
+}
+async function readToken(provider, res) {
+  const data = await res.json().catch((err) => {
+    if (err instanceof BucketError) throw err;
+    return null;
+  });
+  if (!data?.access_token)
+    throw new BucketError(`${provider} got a login without a token`, {
+      provider,
+      code: "UNAUTHORIZED"
+    });
+  return data;
 }
 function connectionError(err, provider, what, signal) {
   if (err instanceof BucketError) throw err;
@@ -2044,6 +2067,7 @@ function FileSystem(path2, config = {}) {
     );
   if (typeof path2 !== "string" || !path2)
     invalidConfig('FileSystem needs a folder, like "./uploads" or "."');
+  assertOptions("FileSystem", config, ["publicUrl"]);
   const ctx = {
     provider: "FS",
     prefix: "",
@@ -2656,7 +2680,7 @@ var S3LikeBucket = class extends BaseBucket {
 };
 
 // src/s3/auth.ts
-function readToken(name, path2) {
+function readToken2(name, path2) {
   if (!fs) return invalidConfig(`${name} needs Node's fs module to read it`);
   let token = "";
   try {
@@ -2668,7 +2692,7 @@ function readToken(name, path2) {
   return token || invalidConfig(`${name} is an empty file: "${path2}"`);
 }
 async function assumeRole(role, path2, region) {
-  const token = readToken("AWS_WEB_IDENTITY_TOKEN_FILE", path2);
+  const token = readToken2("AWS_WEB_IDENTITY_TOKEN_FILE", path2);
   const near = env.AWS_REGION || region;
   const host = `sts.${near}.${awsDomain(near)}`;
   const body = new URLSearchParams({
@@ -2733,7 +2757,7 @@ async function readKeys(res, what, region) {
 async function podKeys(url, region) {
   const name = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
   const path2 = env[name];
-  const token = path2 ? readToken(name, path2) : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
+  const token = path2 ? readToken2(name, path2) : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
   const headers = token ? { Authorization: token } : {};
   return readKeys(await get(url, { headers }), "container", region);
 }
@@ -2788,14 +2812,23 @@ async function fetchInstanceCredentials(region) {
 }
 
 // src/s3/index.ts
-function S3(bucket = env.AWS_BUCKET || "", {
-  id,
-  secret,
-  sessionToken,
-  region = env.AWS_REGION || "us-east-1",
-  url,
-  publicUrl = env.AWS_PUBLIC_URL || ""
-} = {}) {
+function S3(bucket = env.AWS_BUCKET || "", config = {}) {
+  assertOptions("S3", config, [
+    "id",
+    "secret",
+    "sessionToken",
+    "region",
+    "url",
+    "publicUrl"
+  ]);
+  const {
+    id,
+    secret,
+    sessionToken,
+    region = env.AWS_REGION || "us-east-1",
+    url,
+    publicUrl = env.AWS_PUBLIC_URL || ""
+  } = config;
   assertName("S3 bucket name", bucket, "pass it first or set AWS_BUCKET");
   assertName("S3 region", region);
   const keys = resolveKeys(
@@ -2808,7 +2841,7 @@ function S3(bucket = env.AWS_BUCKET || "", {
     },
     true
   );
-  const config = {
+  const resolved = {
     type: "S3",
     name: bucket,
     region,
@@ -2818,21 +2851,31 @@ function S3(bucket = env.AWS_BUCKET || "", {
     resolveAuth: fetchInstanceCredentials,
     canonicalPublic: true
   };
-  const ctx = s3Context(config);
+  const ctx = s3Context(resolved);
   return new S3LikeBucket(ctx);
 }
 
 // src/r2/index.ts
 var endpointFor = (account) => `https://${account}.r2.cloudflarestorage.com`;
-function CloudflareR2(name = env.R2_BUCKET || "", {
-  id,
-  secret,
-  sessionToken,
-  region = env.R2_REGION || "auto",
-  account = env.R2_ACCOUNT_ID || "",
-  url = env.R2_URL || "",
-  publicUrl = env.R2_PUBLIC_URL || ""
-} = {}) {
+function CloudflareR2(name = env.R2_BUCKET || "", config = {}) {
+  assertOptions("R2", config, [
+    "id",
+    "secret",
+    "sessionToken",
+    "region",
+    "account",
+    "url",
+    "publicUrl"
+  ]);
+  const {
+    id,
+    secret,
+    sessionToken,
+    region = env.R2_REGION || "auto",
+    account = env.R2_ACCOUNT_ID || "",
+    url = env.R2_URL || "",
+    publicUrl = env.R2_PUBLIC_URL || ""
+  } = config;
   assertName("R2 bucket name", name, "pass it first or set R2_BUCKET");
   assertName("R2 region", region);
   if (account) assertName("R2 account", account);
@@ -2855,7 +2898,7 @@ function CloudflareR2(name = env.R2_BUCKET || "", {
       sessionToken: "R2_SESSION_TOKEN"
     }
   );
-  const config = {
+  const resolved = {
     type: "R2",
     name,
     region,
@@ -2864,7 +2907,7 @@ function CloudflareR2(name = env.R2_BUCKET || "", {
     auth: { ...keys, region },
     canonicalPublic: false
   };
-  const ctx = s3Context(config);
+  const ctx = s3Context(resolved);
   return new S3LikeBucket(ctx);
 }
 
@@ -2907,7 +2950,7 @@ async function getAccessToken(auth) {
     }
   );
   if (!res.ok) throw await oauthError("GCS", "GCS token exchange failed", res);
-  return withExpiry(await res.json());
+  return withExpiry(await readToken("GCS", res));
 }
 async function getMetadataToken() {
   const res = await request(
@@ -2922,7 +2965,7 @@ async function getMetadataToken() {
     );
   });
   if (!res.ok) throw await oauthError("GCS", "GCS metadata server error", res);
-  return withExpiry(await res.json());
+  return withExpiry(await readToken("GCS", res));
 }
 function readServiceAccount(path2) {
   if (!fs)
@@ -3292,6 +3335,13 @@ Content-Type: ${type ?? "application/octet-stream"}\r
 
 // src/gcs/index.ts
 function resolveConfig(bucket, config) {
+  assertOptions("GCS", config, [
+    "clientEmail",
+    "privateKey",
+    "url",
+    "anonymous",
+    "publicUrl"
+  ]);
   assertName("GCS bucket name", bucket, "pass it first or set GCS_BUCKET");
   return {
     bucket,
@@ -3668,7 +3718,7 @@ async function fetchIdentityToken(clientId) {
       "Azure Managed Identity token fetch failed",
       res
     );
-  const data = await res.json();
+  const data = await readToken("Azure", res);
   return [data.access_token, (Number(data.expires_on) - 60) * 1e3];
 }
 
@@ -3698,6 +3748,14 @@ function parseConnectionString(cs) {
 }
 var isBase64 = (text) => /^[A-Za-z0-9+/]+={0,2}$/.test(text) && text.replace(/=+$/, "").length % 4 !== 1;
 function resolveConfig2(container, config) {
+  assertOptions("Azure", config, [
+    "account",
+    "key",
+    "clientId",
+    "url",
+    "connectionString",
+    "publicUrl"
+  ]);
   assertName(
     "Azure container name",
     container,
@@ -4324,7 +4382,9 @@ var BackblazeInstance = class extends BaseBucket {
     return failed;
   }
 };
-function Backblaze(name = env.B2_BUCKET || "", { id, secret, publicUrl = env.B2_PUBLIC_URL || "" } = {}) {
+function Backblaze(name = env.B2_BUCKET || "", config = {}) {
+  assertOptions("B2", config, ["id", "secret", "publicUrl"]);
+  const { id, secret, publicUrl = env.B2_PUBLIC_URL || "" } = config;
   if (name !== "") assertName("B2 bucket name", name);
   const keys = resolveKeys(
     "B2",
@@ -4423,6 +4483,7 @@ var MemoryInstance = class extends BaseBucket {
 function Memory(name = "memory", config = {}) {
   if (typeof name !== "string" || !name)
     invalidConfig("Memory needs a bucket name.");
+  assertOptions("Memory", config, ["publicUrl"]);
   const ctx = {
     provider: "Memory",
     prefix: "",

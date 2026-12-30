@@ -1,5 +1,6 @@
 import {
   assertName,
+  assertOptions,
   invalidConfig,
   origin,
   publicOrigin,
@@ -79,6 +80,14 @@ export function resolveConfig(
   container: string,
   config: AzureConfig,
 ): AzureResolved {
+  assertOptions("Azure", config, [
+    "account",
+    "key",
+    "clientId",
+    "url",
+    "connectionString",
+    "publicUrl",
+  ]);
   assertName(
     "Azure container name",
     container,

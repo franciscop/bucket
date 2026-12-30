@@ -1,4 +1,4 @@
-import { invalidConfig, publicOrigin } from "../lib/config.ts";
+import { assertOptions, invalidConfig, publicOrigin } from "../lib/config.ts";
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, MemoryBucket } from "../lib/types.ts";
@@ -56,6 +56,7 @@ export default function Memory(
 ): MemoryBucket {
   if (typeof name !== "string" || !name)
     invalidConfig("Memory needs a bucket name.");
+  assertOptions("Memory", config, ["publicUrl"]);
   const ctx: MemoryContext = {
     provider: "Memory",
     prefix: "",

@@ -1,5 +1,6 @@
 import {
   assertName,
+  assertOptions,
   origin,
   publicOrigin,
   resolveKeys,
@@ -45,15 +46,24 @@ export interface S3Config {
  */
 export default function S3(
   bucket: string = env.AWS_BUCKET || "",
-  {
+  config: S3Config = {},
+): S3Bucket {
+  assertOptions("S3", config, [
+    "id",
+    "secret",
+    "sessionToken",
+    "region",
+    "url",
+    "publicUrl",
+  ]);
+  const {
     id,
     secret,
     sessionToken,
     region = env.AWS_REGION || "us-east-1",
     url,
     publicUrl = env.AWS_PUBLIC_URL || "",
-  }: S3Config = {},
-): S3Bucket {
+  } = config;
   assertName("S3 bucket name", bucket, "pass it first or set AWS_BUCKET");
   assertName("S3 region", region);
   const keys = resolveKeys(
@@ -66,7 +76,7 @@ export default function S3(
     },
     true,
   );
-  const config: S3LikeConfig = {
+  const resolved: S3LikeConfig = {
     type: "S3",
     name: bucket,
     region,
@@ -76,6 +86,6 @@ export default function S3(
     resolveAuth: fetchInstanceCredentials,
     canonicalPublic: true,
   };
-  const ctx = s3Context(config);
+  const ctx = s3Context(resolved);
   return new S3LikeBucket<"S3">(ctx);
 }

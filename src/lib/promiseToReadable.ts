@@ -26,9 +26,9 @@ export default function promiseToReadable(
         else controller.enqueue(value);
       },
       async cancel(reason) {
-        if (opened) return (await reader)?.cancel(reason);
-        canceller.abort();
-        await (await reader?.catch(() => null))?.cancel(reason);
+        if (!opened) canceller.abort();
+        // One that already failed would replace the error of whoever cancels.
+        await reader?.then((body) => body.cancel(reason)).catch(() => {});
       },
     },
     // The default of 1 pulls on creation, before anyone reads.

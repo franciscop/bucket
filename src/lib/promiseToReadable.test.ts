@@ -74,6 +74,20 @@ describe("promiseToReadable", () => {
     expect(state.cancelled).toBe(true);
   });
 
+  it("keeps the error of the destination when both sides fail", async () => {
+    let source!: ReadableStreamDefaultController;
+    const body = new ReadableStream({ start: (c) => void (source = c) });
+    source.enqueue("a");
+    const dest = new WritableStream({
+      write() {
+        source.error(new TypeError("terminated"));
+        throw new Error("upload failed");
+      },
+    });
+    const copy = promiseToReadable(async () => body).pipeTo(dest);
+    expect(await copy.catch((err) => err.message)).toBe("upload failed");
+  });
+
   it("surfaces a failure to open the source as a read error", async () => {
     const stream = promiseToReadable(async () => {
       throw new Error("not found");

@@ -174,6 +174,24 @@ export async function oauthError(
   return loginError(provider, `${message}: ${res.status}${end}`, res.status);
 }
 
+/** The answer of a login with OAuth. Something in between can answer a page
+ * instead, and the parser's error would quote it. */
+export async function readToken<T extends { access_token: string }>(
+  provider: string,
+  res: Response,
+): Promise<T> {
+  const data = await res.json().catch((err) => {
+    if (err instanceof BucketError) throw err;
+    return null;
+  });
+  if (!data?.access_token)
+    throw new BucketError(`${provider} got a login without a token`, {
+      provider,
+      code: "UNAUTHORIZED",
+    });
+  return data;
+}
+
 /** Rethrows a failed connection as ABORTED or NETWORK. Without an abort, a
  * TimeoutError is the runtime's own limit. */
 export function connectionError(

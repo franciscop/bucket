@@ -175,6 +175,19 @@ describe("a login that is refused", () => {
     }
   });
 
+  it("is a BucketError when something else answers", async () => {
+    for (const make of [buckets.Azure, buckets.GCS])
+      for (const body of ["<html>secret</html>", "{}", "null"]) {
+        mockFetch(async () => new Response(body));
+        const err = await caught(() => make().file("a").write("x"));
+        expect(err).toMatchObject({
+          name: "BucketError",
+          code: "UNAUTHORIZED",
+        });
+        expect(err.message).not.toContain("secret");
+      }
+  });
+
   it("is not UNAUTHORIZED while Azure updates its service", async () => {
     for (const status of [404, 410]) {
       mockFetch(async () => new Response("", { status }));

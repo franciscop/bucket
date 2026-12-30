@@ -292,7 +292,7 @@ export interface S3Config {
  * const bucket = S3("my-bucket", { id: "keyId", secret: "secretKey", region: "us-west-2" });
  * await bucket.file("hello.txt").write("hello");
  */
-export function S3(bucket?: string, { id, secret, sessionToken, region, url, publicUrl, }?: S3Config): S3Bucket;
+export function S3(bucket?: string, config?: S3Config): S3Bucket;
 export interface R2Config {
 	id?: string;
 	secret?: string;
@@ -334,7 +334,7 @@ export interface R2Config {
  * });
  * await bucket.file("hello.txt").write("hello");
  */
-export function CloudflareR2(name?: string, { id, secret, sessionToken, region, account, url, publicUrl, }?: R2Config): R2Bucket;
+export function CloudflareR2(name?: string, config?: R2Config): R2Bucket;
 export interface GCSConfig {
 	/** Service account email, the `client_email` in its JSON file (falls back to
 	 * `GCS_CLIENT_EMAIL`) */
@@ -436,7 +436,7 @@ export interface B2Config {
  * const bucket = Backblaze("my-bucket", { id: "keyId", secret: "appKey" });
  * await bucket.file("hello.txt").write("hello");
  */
-export function Backblaze(name?: string, { id, secret, publicUrl }?: B2Config): B2Bucket;
+export function Backblaze(name?: string, config?: B2Config): B2Bucket;
 export interface MemoryConfig {
 	/** Public origin to pretend the bucket is served from (falls back to
 	 * `MEMORY_PUBLIC_URL`). Used by `file.publicUrl()`, which returns null

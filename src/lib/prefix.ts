@@ -6,9 +6,14 @@
 
 import BucketError from "./BucketError.ts";
 
-const invalid = (path: string): never => {
-  throw new BucketError(`Invalid path: "${path}"`, { code: "INVALID_PATH" });
+const invalid = (path: string, reason = ""): never => {
+  throw new BucketError(`Invalid path: "${path}"${reason && `, ${reason}`}`, {
+    code: "INVALID_PATH",
+  });
 };
+
+/** Without this, "uploads/" plus an empty name would be the file "uploads". */
+const endsInFolder = (path: string) => /(^|\/)\.{0,2}$/.test(path);
 
 // Resolve a path expression against a folder prefix. Returns a bare key, where
 // "" is the bucket root. Throws INVALID_PATH when ".." climbs above the bucket
@@ -35,6 +40,7 @@ export const resolvePath = (base: string, path: string): string => {
 // where untrusted strings arrive, so containment is checked on the result.
 export const fileKey = (prefix: string, name: string): string => {
   const key = resolvePath(prefix, name);
+  if (endsInFolder(name)) invalid(name, "it ends in a folder, not in a file");
   if (!key || (prefix && !key.startsWith(prefix + "/"))) invalid(name);
   return key;
 };
@@ -47,8 +53,8 @@ export const folderKey = resolvePath;
 // Key for a copyTo()/moveTo() string destination: navigates like folder(),
 // and a trailing "/" means "into that folder, keeping the file name".
 export const destKey = (prefix: string, dest: string, name: string): string => {
-  // Without the "/" these would make a file with the name of a folder.
-  if (["", ".", ".."].includes(dest) || /\/\.\.?$/.test(dest)) invalid(dest);
+  // Only a trailing "/" means to keep the name.
+  if (endsInFolder(dest) && !dest.endsWith("/")) invalid(dest);
   const key = resolvePath(prefix, dest.endsWith("/") ? dest + name : dest);
   if (!key) invalid(dest);
   return key;

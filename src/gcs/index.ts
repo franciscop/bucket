@@ -7,7 +7,12 @@ import {
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { Http } from "../lib/http.ts";
 import { batchDelete } from "../lib/batchDelete.ts";
-import { assertName, origin, publicOrigin } from "../lib/config.ts";
+import {
+  assertOptions,
+  assertName,
+  origin,
+  publicOrigin,
+} from "../lib/config.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, GCSBucket } from "../lib/types.ts";
@@ -46,6 +51,13 @@ interface GCSResolved {
 }
 
 function resolveConfig(bucket: string, config: GCSConfig): GCSResolved {
+  assertOptions("GCS", config, [
+    "clientEmail",
+    "privateKey",
+    "url",
+    "anonymous",
+    "publicUrl",
+  ]);
   assertName("GCS bucket name", bucket, "pass it first or set GCS_BUCKET");
   return {
     bucket,
