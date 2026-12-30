@@ -32,18 +32,20 @@ export interface SendOptions {
   /** false sends the request as given: no authorizer and no 401 refresh, for
    * a request that carries its own credential (a B2 upload URL). */
   auth?: boolean;
-  /** The most times to send it: 3 for the methods that are safe to repeat, and
-   * otherwise once. Set it to 1 inside of a retry(), or they multiply. */
+  /** The most times to send it, 3 by default. Set it to 1 inside of a retry(),
+   * or they multiply. */
   tries?: number;
-  /** The only statuses to try again after, when any other failure may have
-   * worked. */
-  retryOn?: number[];
+  /** Whether it can be sent again after a failure that may have worked, which
+   * is true for all but POST. Otherwise, only when the server was busy. */
+  repeatable?: boolean;
 }
 
 // Transient by nature: the same request a moment later may well succeed.
 // A 408 is a request that arrived too slowly, and a 429 or a 5xx is the server
 // asking to be left alone briefly.
 const RETRIABLE = new Set([408, 429, 500, 502, 503, 504]);
+// The server did not process these, so even a POST can be sent again.
+const BUSY = new Set([429, 503]);
 // Only replayable methods. Bodies here are always strings or bytes (a
 // chunked upload sends one Uint8Array per part), so re-sending is always safe.
 const IDEMPOTENT = new Set(["GET", "HEAD", "PUT", "DELETE"]);
@@ -333,9 +335,9 @@ export class Http {
     options: SendOptions = {},
   ): Promise<Response> {
     const { provider, authorize, refresh } = this.#opts;
-    const { what = method, signal, auth = true, retryOn } = options;
+    const { what = method, signal, auth = true, tries = 3 } = options;
     const verb = method.toUpperCase();
-    const { tries = IDEMPOTENT.has(verb) ? 3 : 1 } = options;
+    const { repeatable = IDEMPOTENT.has(verb) } = options;
     let refreshed = false;
 
     // A failed login is not retried here, since each one has its own rules.
@@ -380,14 +382,14 @@ export class Http {
           return attempt();
         }
       }
-      if (options.raw && !RETRIABLE.has(res.status)) return res;
+      if (options.raw && !code && !RETRIABLE.has(res.status)) return res;
       return checkStatus(res, provider, what, options.ok, this.#path, code);
     };
 
     const when = (err: unknown) => {
       if (err === loginError) return false;
-      if (!retryOn) return isTransient(err);
-      return err instanceof BucketError && retryOn.includes(err.status ?? 0);
+      if (repeatable) return isTransient(err);
+      return err instanceof BucketError && BUSY.has(err.status ?? 0);
     };
     return retry(attempt, { tries, signal, when });
   }

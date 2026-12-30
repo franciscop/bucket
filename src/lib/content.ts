@@ -2,6 +2,7 @@
 import type { Readable } from "node:stream";
 import { asBytes, toBytes } from "./bytes.ts";
 import BucketError from "./BucketError.ts";
+import { PART_SIZE } from "./chunkedWritable.ts";
 import { stream } from "./node.ts";
 import type { BucketFile, WriteContent } from "./types.ts";
 
@@ -91,7 +92,9 @@ export async function toBody(
   const bytes = asBytes(content);
   if (bytes) return bytes;
   if (content instanceof Blob)
-    return new Uint8Array(await content.arrayBuffer());
+    return content.size > PART_SIZE
+      ? content.stream()
+      : new Uint8Array(await content.arrayBuffer());
   if (content instanceof Response) {
     if (content.bodyUsed || content.body?.locked)
       invalid("The Response to write was already read");

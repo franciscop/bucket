@@ -4,6 +4,7 @@
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
+import { invalidConfig } from "../lib/config.ts";
 import { Http, isTransient, retry } from "../lib/http.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import type { BucketInfo, S3Auth } from "../lib/types.ts";
@@ -18,12 +19,29 @@ import {
 import { awsDomain } from "./domain.ts";
 import signS3 from "./sign.ts";
 
+/** Whether an endpoint has the bucket, as some dashboards show it. Any other
+ * host can start with the same name without being the bucket. */
+function hasBucket(endpoint: string, name: string): boolean {
+  const { hostname, pathname } = new URL(endpoint);
+  if (pathname.endsWith(`/${name}`)) return true;
+  return (
+    hostname.startsWith(`${name}.`) &&
+    /^([\w-]+\.digitaloceanspaces\.com|s3[.-].*\.amazonaws\..+)$/.test(
+      hostname.slice(name.length + 1),
+    )
+  );
+}
+
 /** Builds the context a bucket and its files share. */
 export function s3Context(config: S3LikeConfig): S3Context {
   // A custom endpoint (MinIO, Spaces, Ceph, R2) has the bucket in the path, and
   // AWS in the host, except that its certificate does not cover a name with dots.
   const { name, region } = config;
   const aws = `s3.${region}.${awsDomain(region)}`;
+  if (config.endpoint && hasBucket(config.endpoint, name))
+    invalidConfig(
+      `The ${config.type} url "${config.endpoint}" already has the bucket "${name}". Remove it from the url, since it is added to each request`,
+    );
   const host = config.endpoint || (name.includes(".") && `https://${aws}`);
   const url = host ? `${host}/${name}` : `https://${name}.${aws}`;
   // Static credentials never expire; resolved ones are refreshed a minute

@@ -98,7 +98,7 @@ async function finish(
   await retry(
     async () => {
       try {
-        const res = await request(o, "POST", { uploadId }, { body });
+        const res = await request(o, "POST", { uploadId }, { body, tries: 1 });
         assertDone(await res.text(), o.provider, "multipart complete");
       } catch (err) {
         // The first try did finish it, and only its answer was lost.

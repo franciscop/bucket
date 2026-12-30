@@ -122,6 +122,12 @@ describe("B2 bucket.remove() in batches", () => {
 describe("B2 file.remove()", () => {
   restoreFetch();
 
+  it("is FORBIDDEN for a key without the permission", async () => {
+    mockB2([], { hide: () => json({ code: "unauthorized" }, 401) });
+    const err = await caught(() => make().file("a.txt").remove());
+    expect(err).toMatchObject({ code: "FORBIDDEN", status: 401 });
+  });
+
   for (const code of ["already_hidden", "no_such_file", "not_found"])
     it(`counts ${code} as removed`, async () => {
       const { hidden } = mockB2([], { hide: () => json({ code }, 400) });

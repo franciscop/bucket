@@ -39,7 +39,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
     const data = this.range
       ? entry.data.subarray(this.range.start, this.range.end)
       : entry.data;
-    return new Response(new Uint8Array(data), {
+    return new Response(data as Uint8Array<ArrayBuffer>, {
       status: this.range ? 206 : 200,
       headers: entry.type ? { "content-type": entry.type } : {},
     });
@@ -65,7 +65,8 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
   protected async _put(data: Uint8Array, options: WriteOptions): Promise<void> {
     throwIfAborted(options.signal);
     this.ctx.files.set(this.path, {
-      data,
+      // A copy, since the caller can change its buffer later.
+      data: data.slice(),
       modified: new Date(),
       ...this.meta(options),
     });

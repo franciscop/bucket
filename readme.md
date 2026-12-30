@@ -312,7 +312,7 @@ bucket.folder("public");
 bucket.folder("../"); // navigate to the parent folder
 ```
 
-It behaves like any other bucket, but every operation is confined to that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.remove()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`.
+It behaves like any other bucket, but it only sees that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.remove()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`.
 
 ```js
 const assets = bucket.folder("public");
@@ -692,7 +692,7 @@ await file.copyTo("../published/"); // trailing "/" keeps the file name
 await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 ```
 
-The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
+The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. A path can leave the folder on purpose, so if it comes from a user, pass a file of that folder instead, which cannot: `file.copyTo(folder.file(path))`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
 
 Within the same bucket, S3, R2, GCS, Azure and Backblaze copy the file on their side, without downloading it. Files over 5 GB on S3 and R2 are copied in parts, which does not keep their S3 tags, and files over 1 GB on Backblaze are downloaded and uploaded again. If one of these changes during the copy, it throws a `BucketError` with code `"CONFLICT"` and nothing is copied.
 
@@ -1406,46 +1406,29 @@ import Fastify from "fastify";
 import multipart from "@fastify/multipart";
 
 const IMAGES = ["image/png", "image/jpeg", "image/webp"];
-
-const app = Fastify();
 const uploads = bucket.folder("uploads");
 
-const fail = (statusCode, message) => {
-  throw Object.assign(new Error(message), { statusCode });
-};
+const app = Fastify();
+app.register(multipart, { limits: { files: 1, fileSize: 10 * 1024 * 1024 } });
 
-app.register(multipart, {
-  attachFieldsToBody: "keyValues",
-  limits: {
-    files: 1,
-    fileSize: 10 * 1024 * 1024,
-    fields: 10, // The text fields stay in memory
-    fieldSize: 10_000,
-  },
-  async onFile(part) {
-    const type = part.mimetype;
-    if (part.fieldname !== "profile" || !IMAGES.includes(type)) {
-      part.file.resume(); // Or the next request of this client can hang
-      fail(415, "Not an image");
-    }
-    const file = await uploads.create(part.file, { type });
-    if (part.file.truncated) {
-      await file.remove();
-      fail(413, "The image is too large");
-    }
-    part.value = file;
-  },
-});
+app.post("/upload", async (req, reply) => {
+  const part = await req.file();
+  if (!IMAGES.includes(part?.mimetype)) {
+    part?.file.resume(); // Or the next request of this client can hang
+    return reply.code(415).send("Not an image");
+  }
 
-app.post("/upload", async (req) => {
-  const { profile } = req.body ?? {};
-  // Without a file, it is whatever the client wrote there
-  if (typeof profile?.info !== "function") fail(400, "Not an image");
-  return { path: profile.path }; // profile is a BucketFile
+  // Stream the file into the uploads folder
+  const file = await uploads.create(part.file, { type: part.mimetype });
+
+  // The limit cuts larger files, so remove the incomplete image
+  if (part.file.truncated) {
+    await file.remove();
+    return reply.code(413).send("The image is too large");
+  }
+  return { path: file.path };
 });
 ```
-
-A file over the limit is cut there and its stream ends as if it were complete. That is why the example looks at `truncated` and removes it.
 
 The list of types is there for the reasons in [Accept an upload](#accept-an-upload).
 
@@ -1572,18 +1555,12 @@ Under ~8 MiB the body goes out as a single request. Past that, the upload switch
 | Filesystem | Streamed to disk, nothing to chunk                    |
 | Memory     | Held as one buffer, nothing to chunk                  |
 
-A stream, a `Response` or a file from a bucket only needs the memory for about one chunk, so this works with a file far larger than the machine's RAM:
+A stream, a `Response`, a `Blob` or a file from a bucket only needs the memory for about one chunk, so this works with a file far larger than the machine's RAM:
 
 ```js
 import { createReadStream } from "node:fs";
 
 await bucket.file("backup.tar").write(createReadStream("./backup.tar"));
-```
-
-A `Blob` or a `File` is read into memory first. If it can be large, pass its stream and its type:
-
-```js
-await bucket.file("video.mp4").write(blob.stream(), { type: blob.type });
 ```
 
 The same holds for [`writable()`](#filewritable) and [`nodeWritable()`](#filenodewritable), and for copying between providers, where the bytes are streamed rather than buffered:
@@ -1631,15 +1608,9 @@ await bucket.file("photo.jpg").write(Bun.file("./local/photo.jpg"));
 await Bun.write("./local/photo.jpg", await bucket.file("photo.jpg").blob());
 ```
 
-Both of those hold the file in memory as it transfers, which is fine for photos and documents. Stream instead when the size is unbounded:
+Writing to the bucket works for files of any size, but `.blob()` holds the whole file in memory. For large ones, stream it to the disk instead:
 
 ```js
-// Local file → bucket
-await Bun.file("./video.mp4")
-  .stream()
-  .pipeTo(bucket.file("video.mp4").writable());
-
-// Bucket → local file, through a FileSink
 const sink = Bun.file("./video.mp4").writer();
 for await (const chunk of bucket.file("video.mp4").stream()) sink.write(chunk);
 await sink.end();
@@ -1738,19 +1709,6 @@ await bucket.file("house.dwg").write(drawing); // stored as image/vnd.dwg
 await bucket.create(drawing, { type: "dwg" }); // the same, as fO0k2lRz8qWpAx3cVbNmY.dwg
 ```
 
-### Zip files
-
-```js
-import { pipeline } from "node:stream/promises";
-import { createGzip } from "node:zlib";
-
-await pipeline(
-  bucket.file("data.csv").nodeReadable(),
-  createGzip(),
-  bucket.file("data.csv.gz").nodeWritable(),
-);
-```
-
 ## FAQ
 
 ### Does this library ship TypeScript types?
@@ -1803,7 +1761,7 @@ Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the fil
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
 - `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
 
-Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. `POST` requests are sent only once, since repeating them is not always safe. That covers uploads and copies on GCS, and starting a large upload on S3, R2 and Backblaze.
+Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. Uploads and copies on GCS, and starting a large upload on S3, R2 and Backblaze, are only tried again after a `429` or a `503`, since after any other failure they may have worked.
 
 These are tried up to 5 times:
 

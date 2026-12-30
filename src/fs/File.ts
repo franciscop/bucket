@@ -83,7 +83,8 @@ export class FSFile extends BaseFile<FSContext, null> {
   // content type comes from the extension, as there is no metadata store.
   protected async fetch(opts?: ReadOptions): Promise<Response> {
     const type = getContentType(this.path);
-    return new Response(new Uint8Array(await this.#read(opts?.signal)), {
+    const data = (await this.#read(opts?.signal)) as Buffer<ArrayBuffer>;
+    return new Response(data, {
       status: this.range ? 206 : 200,
       headers: type ? { "content-type": type } : {},
     });

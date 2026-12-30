@@ -168,6 +168,187 @@ function concat(chunks) {
   return out;
 }
 
+// src/lib/guardedWritable.ts
+function guardedWritable(sink, signal) {
+  const encoder2 = new ChunkEncoder();
+  let busy = false;
+  let discarding;
+  let onAbort = () => {
+  };
+  const unlisten = () => signal?.removeEventListener("abort", onAbort);
+  const discard2 = () => {
+    unlisten();
+    return discarding ??= sink.discard();
+  };
+  const guard = async (work) => {
+    busy = true;
+    try {
+      throwIfAborted(signal);
+      await work();
+    } catch (err) {
+      await discard2();
+      throw err;
+    } finally {
+      busy = false;
+    }
+  };
+  return new WritableStream({
+    start(controller) {
+      onAbort = async () => {
+        if (busy) return;
+        await discard2();
+        controller.error(abortError(signal));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      return guard(async () => {
+        await sink.start?.();
+        throwIfAborted(signal);
+      });
+    },
+    write: (chunk) => guard(async () => {
+      await sink.write(encoder2.encode(chunk));
+      throwIfAborted(signal);
+    }),
+    close: () => guard(async () => {
+      const rest = encoder2.end();
+      if (rest.length) await sink.write(rest);
+      await sink.close();
+    }).then(unlisten),
+    abort: discard2
+  });
+}
+
+// src/lib/chunkedWritable.ts
+var PART_SIZE = 8 * 1024 * 1024;
+var MAX_BLOCK = 64 * 1024;
+var Chunker = class {
+  #put;
+  #chunks;
+  #pending = [];
+  /** The last one pending, which is a view of its `#used` bytes. */
+  #block = new Uint8Array(0);
+  #used = 0;
+  #size = 0;
+  #session = null;
+  #opened = false;
+  #parts = [];
+  #n = 0;
+  #partSize = null;
+  constructor({ put, chunks = null }) {
+    this.#put = put;
+    this.#chunks = chunks;
+  }
+  async #resolvePartSize() {
+    if (this.#partSize === null) {
+      const size = this.#chunks?.partSize ?? Infinity;
+      this.#partSize = typeof size === "function" ? await size() : size;
+    }
+    return this.#partSize;
+  }
+  /** Empties what is pending, copying it only when it has to be joined. */
+  #take() {
+    const chunks = this.#pending;
+    this.#pending = [];
+    this.#size = 0;
+    this.#block = new Uint8Array(0);
+    this.#used = 0;
+    return chunks.length === 1 ? chunks[0] : concat(chunks);
+  }
+  /** Copies a chunk, since the caller can reuse its buffer after a write.
+   * Into shared blocks, or millions of tiny chunks would use gigabytes. */
+  #keep(chunk) {
+    for (let from = 0; from < chunk.length; ) {
+      if (this.#used === this.#block.length) {
+        const size = Math.min(MAX_BLOCK, this.#size);
+        this.#block = new Uint8Array(Math.max(chunk.length - from, size));
+        this.#used = 0;
+        this.#pending.push(this.#block);
+      }
+      const piece = chunk.subarray(
+        from,
+        from + this.#block.length - this.#used
+      );
+      this.#block.set(piece, this.#used);
+      this.#used += piece.length;
+      this.#size += piece.length;
+      from += piece.length;
+      this.#pending[this.#pending.length - 1] = this.#block.subarray(
+        0,
+        this.#used
+      );
+    }
+  }
+  async write(chunk) {
+    const partSize = await this.#resolvePartSize();
+    if (this.#size + chunk.length <= partSize) return this.#keep(chunk);
+    const upload = this.#chunks;
+    this.#pending.push(chunk);
+    try {
+      if (!this.#opened) {
+        this.#session = await upload.start();
+        this.#opened = true;
+      }
+      const all = this.#take();
+      let sent = 0;
+      for (; all.length - sent > partSize; sent += partSize) {
+        const data = all.subarray(sent, sent + partSize);
+        this.#parts.push(
+          await upload.part(this.#session, ++this.#n, data, false)
+        );
+      }
+      this.#keep(all.subarray(sent));
+    } catch (err) {
+      await this.#cleanup();
+      throw err;
+    }
+  }
+  async close() {
+    const data = this.#take();
+    if (!this.#opened) return this.#put(data);
+    const upload = this.#chunks;
+    try {
+      this.#parts.push(
+        await upload.part(this.#session, ++this.#n, data, true)
+      );
+      await upload.finish?.(this.#session, this.#parts);
+    } catch (err) {
+      await this.#cleanup();
+      throw err;
+    }
+  }
+  async abort() {
+    this.#take();
+    await this.#cleanup();
+  }
+  async #cleanup() {
+    if (!this.#opened) return;
+    this.#opened = false;
+    const session = this.#session;
+    this.#session = null;
+    try {
+      await this.#chunks.abort?.(session);
+    } catch {
+    }
+  }
+};
+function chunkedWritable(uploader, signal) {
+  const chunker = new Chunker(uploader);
+  return guardedWritable(
+    {
+      write: (chunk) => chunker.write(chunk),
+      close: () => chunker.close(),
+      discard: () => chunker.abort()
+    },
+    signal
+  );
+}
+async function writeChunked(uploader, data) {
+  if (!uploader.chunks) return uploader.put(data);
+  const chunker = new Chunker(uploader);
+  await chunker.write(data);
+  await chunker.close();
+}
+
 // src/lib/node.ts
 var load = (name) => globalThis.process?.getBuiltinModule?.(name) ?? null;
 var stream = load("node:stream");
@@ -231,7 +412,7 @@ async function toBody(content) {
   const bytes = asBytes(content);
   if (bytes) return bytes;
   if (content instanceof Blob)
-    return new Uint8Array(await content.arrayBuffer());
+    return content.size > PART_SIZE ? content.stream() : new Uint8Array(await content.arrayBuffer());
   if (content instanceof Response) {
     if (content.bodyUsed || content.body?.locked)
       invalid("The Response to write was already read");
@@ -675,56 +856,6 @@ function assertNotOsPath(root, path2) {
   );
 }
 
-// src/lib/guardedWritable.ts
-function guardedWritable(sink, signal) {
-  const encoder2 = new ChunkEncoder();
-  let busy = false;
-  let discarding;
-  let onAbort = () => {
-  };
-  const unlisten = () => signal?.removeEventListener("abort", onAbort);
-  const discard2 = () => {
-    unlisten();
-    return discarding ??= sink.discard();
-  };
-  const guard = async (work) => {
-    busy = true;
-    try {
-      throwIfAborted(signal);
-      await work();
-    } catch (err) {
-      await discard2();
-      throw err;
-    } finally {
-      busy = false;
-    }
-  };
-  return new WritableStream({
-    start(controller) {
-      onAbort = async () => {
-        if (busy) return;
-        await discard2();
-        controller.error(abortError(signal));
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      return guard(async () => {
-        await sink.start?.();
-        throwIfAborted(signal);
-      });
-    },
-    write: (chunk) => guard(async () => {
-      await sink.write(encoder2.encode(chunk));
-      throwIfAborted(signal);
-    }),
-    close: () => guard(async () => {
-      const rest = encoder2.end();
-      if (rest.length) await sink.write(rest);
-      await sink.close();
-    }).then(unlisten),
-    abort: discard2
-  });
-}
-
 // src/lib/promiseToReadable.ts
 function promiseToReadable(work, fail = (err) => {
   throw err;
@@ -821,136 +952,6 @@ function clip(body, { start: start2, end = Infinity }, fail) {
   });
 }
 
-// src/lib/chunkedWritable.ts
-var PART_SIZE = 8 * 1024 * 1024;
-var MAX_BLOCK = 64 * 1024;
-var Chunker = class {
-  #put;
-  #chunks;
-  #pending = [];
-  /** The last one pending, which is a view of its `#used` bytes. */
-  #block = new Uint8Array(0);
-  #used = 0;
-  #size = 0;
-  #session = null;
-  #opened = false;
-  #parts = [];
-  #n = 0;
-  #partSize = null;
-  constructor({ put, chunks = null }) {
-    this.#put = put;
-    this.#chunks = chunks;
-  }
-  async #resolvePartSize() {
-    if (this.#partSize === null) {
-      const size = this.#chunks?.partSize ?? Infinity;
-      this.#partSize = typeof size === "function" ? await size() : size;
-    }
-    return this.#partSize;
-  }
-  /** Empties what is pending, copying it only when it has to be joined. */
-  #take() {
-    const chunks = this.#pending;
-    this.#pending = [];
-    this.#size = 0;
-    this.#block = new Uint8Array(0);
-    this.#used = 0;
-    return chunks.length === 1 ? chunks[0] : concat(chunks);
-  }
-  /** Copies a chunk, since the caller can reuse its buffer after a write.
-   * Into shared blocks, or millions of tiny chunks would use gigabytes. */
-  #keep(chunk) {
-    for (let from = 0; from < chunk.length; ) {
-      if (this.#used === this.#block.length) {
-        const size = Math.min(MAX_BLOCK, this.#size);
-        this.#block = new Uint8Array(Math.max(chunk.length - from, size));
-        this.#used = 0;
-        this.#pending.push(this.#block);
-      }
-      const piece = chunk.subarray(
-        from,
-        from + this.#block.length - this.#used
-      );
-      this.#block.set(piece, this.#used);
-      this.#used += piece.length;
-      this.#size += piece.length;
-      from += piece.length;
-      this.#pending[this.#pending.length - 1] = this.#block.subarray(
-        0,
-        this.#used
-      );
-    }
-  }
-  async write(chunk) {
-    const partSize = await this.#resolvePartSize();
-    if (this.#size + chunk.length <= partSize) return this.#keep(chunk);
-    const upload = this.#chunks;
-    this.#pending.push(chunk);
-    try {
-      if (!this.#opened) {
-        this.#session = await upload.start();
-        this.#opened = true;
-      }
-      const all = this.#take();
-      let sent = 0;
-      for (; all.length - sent > partSize; sent += partSize) {
-        const data = all.subarray(sent, sent + partSize);
-        this.#parts.push(
-          await upload.part(this.#session, ++this.#n, data, false)
-        );
-      }
-      this.#keep(all.subarray(sent));
-    } catch (err) {
-      await this.#cleanup();
-      throw err;
-    }
-  }
-  async close() {
-    const data = this.#take();
-    if (!this.#opened) return this.#put(data);
-    const upload = this.#chunks;
-    try {
-      this.#parts.push(
-        await upload.part(this.#session, ++this.#n, data, true)
-      );
-      await upload.finish?.(this.#session, this.#parts);
-    } catch (err) {
-      await this.#cleanup();
-      throw err;
-    }
-  }
-  async abort() {
-    this.#take();
-    await this.#cleanup();
-  }
-  async #cleanup() {
-    if (!this.#opened) return;
-    this.#opened = false;
-    const session = this.#session;
-    this.#session = null;
-    try {
-      await this.#chunks.abort?.(session);
-    } catch {
-    }
-  }
-};
-function chunkedWritable(uploader, signal) {
-  const chunker = new Chunker(uploader);
-  return guardedWritable(
-    {
-      write: (chunk) => chunker.write(chunk),
-      close: () => chunker.close(),
-      discard: () => chunker.abort()
-    },
-    signal
-  );
-}
-async function writeChunked(uploader, data) {
-  const chunker = new Chunker(uploader);
-  await chunker.write(data);
-  await chunker.close();
-}
-
 // src/lib/parse.ts
 var times = /^(-?(?:\d+\.?\d*|\d*\.?\d+)(?:e[-+]?\d+)?)\s*([\p{L}]*)$/iu;
 var units = /* @__PURE__ */ Object.create(null);
@@ -1030,6 +1031,7 @@ var unescapeXml = (text) => text.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-z]+);/g, (all
 
 // src/lib/http.ts
 var RETRIABLE = /* @__PURE__ */ new Set([408, 429, 500, 502, 503, 504]);
+var BUSY = /* @__PURE__ */ new Set([429, 503]);
 var IDEMPOTENT = /* @__PURE__ */ new Set(["GET", "HEAD", "PUT", "DELETE"]);
 var isTransient = (err) => err instanceof BucketError && (err.code === "NETWORK" || RETRIABLE.has(err.status ?? 0));
 var MAX_WAIT = 1e4;
@@ -1197,9 +1199,9 @@ var Http = class _Http {
    * methods above are the usual entry; this is for a method held in a variable. */
   async send(method, url, options = {}) {
     const { provider, authorize: authorize2, refresh } = this.#opts;
-    const { what = method, signal, auth = true, retryOn } = options;
+    const { what = method, signal, auth = true, tries = 3 } = options;
     const verb = method.toUpperCase();
-    const { tries = IDEMPOTENT.has(verb) ? 3 : 1 } = options;
+    const { repeatable = IDEMPOTENT.has(verb) } = options;
     let refreshed = false;
     let loginError2;
     const login2 = (work) => abortable(work(), signal).catch((err) => {
@@ -1231,13 +1233,13 @@ var Http = class _Http {
           return attempt();
         }
       }
-      if (options.raw && !RETRIABLE.has(res.status)) return res;
+      if (options.raw && !code && !RETRIABLE.has(res.status)) return res;
       return checkStatus(res, provider, what, options.ok, this.#path, code);
     };
     const when = (err) => {
       if (err === loginError2) return false;
-      if (!retryOn) return isTransient(err);
-      return err instanceof BucketError && retryOn.includes(err.status ?? 0);
+      if (repeatable) return isTransient(err);
+      return err instanceof BucketError && BUSY.has(err.status ?? 0);
     };
     return retry(attempt, { tries, signal, when });
   }
@@ -1714,7 +1716,8 @@ var FSFile = class extends BaseFile {
   // content type comes from the extension, as there is no metadata store.
   async fetch(opts) {
     const type = getContentType(this.path);
-    return new Response(new Uint8Array(await this.#read(opts?.signal)), {
+    const data = await this.#read(opts?.signal);
+    return new Response(data, {
       status: this.range ? 206 : 200,
       headers: type ? { "content-type": type } : {}
     });
@@ -2182,7 +2185,7 @@ async function finish(o, uploadId, parts, size) {
   await retry(
     async () => {
       try {
-        const res = await request2(o, "POST", { uploadId }, { body });
+        const res = await request2(o, "POST", { uploadId }, { body, tries: 1 });
         assertDone(await res.text(), o.provider, "multipart complete");
       } catch (err) {
         const gone = err instanceof BucketError && err.status === 404;
@@ -2270,7 +2273,8 @@ async function deleteObjects(files, options) {
     // Required body integrity header; S3/R2/MinIO 400 without it.
     headers: { "x-amz-checksum-sha256": await sha256base64(body) },
     signal,
-    what: "delete"
+    what: "delete",
+    tries: 1
   });
   const xml = await res.text();
   const key = (tag) => unescapeXml(getTag(tag, "Key"));
@@ -2548,9 +2552,20 @@ async function signS3(req, auth) {
 }
 
 // src/s3/Bucket.ts
+function hasBucket(endpoint, name) {
+  const { hostname, pathname } = new URL(endpoint);
+  if (pathname.endsWith(`/${name}`)) return true;
+  return hostname.startsWith(`${name}.`) && /^([\w-]+\.digitaloceanspaces\.com|s3[.-].*\.amazonaws\..+)$/.test(
+    hostname.slice(name.length + 1)
+  );
+}
 function s3Context(config) {
   const { name, region } = config;
   const aws = `s3.${region}.${awsDomain(region)}`;
+  if (config.endpoint && hasBucket(config.endpoint, name))
+    invalidConfig(
+      `The ${config.type} url "${config.endpoint}" already has the bucket "${name}". Remove it from the url, since it is added to each request`
+    );
   const host = config.endpoint || name.includes(".") && `https://${aws}`;
   const url = host ? `${host}/${name}` : `https://${name}.${aws}`;
   const auth = new TokenCache(config.type, async () => {
@@ -4055,7 +4070,8 @@ var B2File = class extends BaseFile {
             ...headers
           },
           signal,
-          what: "upload"
+          what: "upload",
+          tries: 1
         });
         await res.json();
         idle.push(auth);
@@ -4162,7 +4178,7 @@ var B2File = class extends BaseFile {
           "b2_finish_large_file",
           { fileId, partSha1Array: parts },
           // With any other failure it may be finished, and B2 would refuse it.
-          { signal: options.signal, tries: 5, retryOn: [429, 503] }
+          { signal: options.signal, tries: 5 }
         );
         await res.json();
       },
@@ -4186,7 +4202,7 @@ var B2File = class extends BaseFile {
         fileName: key,
         metadataDirective: "COPY"
       },
-      { signal: opts?.signal, tries: 5 }
+      { signal: opts?.signal, tries: 5, repeatable: true }
     );
     await res.json();
   }
@@ -4204,7 +4220,7 @@ var B2File = class extends BaseFile {
     const res = await this.#api(
       "b2_hide_file",
       { bucketId: auth.bucketId, fileName: this.path },
-      { signal: opts?.signal, tries: 5, raw: true }
+      { signal: opts?.signal, tries: 5, repeatable: true, raw: true }
     );
     if (res.ok) return;
     const { code = "" } = await res.clone().json().catch(() => ({}));
@@ -4335,7 +4351,7 @@ var MemoryFile = class extends BaseFile {
   async fetch() {
     const entry = this.#entry();
     const data = this.range ? entry.data.subarray(this.range.start, this.range.end) : entry.data;
-    return new Response(new Uint8Array(data), {
+    return new Response(data, {
       status: this.range ? 206 : 200,
       headers: entry.type ? { "content-type": entry.type } : {}
     });
@@ -4359,7 +4375,8 @@ var MemoryFile = class extends BaseFile {
   async _put(data, options) {
     throwIfAborted(options.signal);
     this.ctx.files.set(this.path, {
-      data,
+      // A copy, since the caller can change its buffer later.
+      data: data.slice(),
       modified: /* @__PURE__ */ new Date(),
       ...this.meta(options)
     });

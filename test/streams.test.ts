@@ -3,7 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { FileSystem, Memory, S3 } from "../src/index.ts";
-import { caught, codeOf, mockFetch, restoreFetch } from "./helpers.ts";
+import {
+  caught,
+  codeOf,
+  makeResponse,
+  mockFetch,
+  restoreFetch,
+} from "./helpers.ts";
 
 const root = mkdtempSync(join(tmpdir(), "bucket-streams-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -108,4 +114,41 @@ describe("remote files", () => {
     modified.setFullYear(1999);
     expect((await file.info())!.modified.getTime()).toBe(time);
   });
+});
+
+describe("writing a large Blob", () => {
+  restoreFetch();
+
+  it("reads it in pieces, keeping its type", async () => {
+    const blob = new Blob([new Uint8Array(20 << 20)], { type: "image/png" });
+    blob.arrayBuffer = () => Promise.reject(new Error("read whole"));
+    const sent: string[] = [];
+    mockFetch(async (url, init) => {
+      const { searchParams } = new URL(url);
+      const type = new Headers(init?.headers).get("content-type");
+      if (searchParams.has("uploads")) sent.push(`start ${type}`);
+      if (searchParams.has("partNumber"))
+        sent.push(`${(init!.body as unknown as Uint8Array).length >> 20} MB`);
+      return makeResponse("<R><UploadId>u</UploadId><ETag>e</ETag></R>", 200, {
+        etag: "e",
+      });
+    });
+    await S3("b", { id: "x", secret: "y" }).file("a").write(blob);
+    expect(sent).toEqual(["start image/png", "8 MB", "8 MB", "4 MB"]);
+  });
+});
+
+it("keeps what was written when the buffer changes later", async () => {
+  for (const bucket of [Memory(), FileSystem(join(root, "buffers"))]) {
+    const data = new TextEncoder().encode("hello");
+    const file = await bucket.file("a.txt").write(data);
+    data.fill(65);
+    expect(await file.text()).toBe("hello");
+    (await file.bytes()).fill(65);
+    expect(await file.text()).toBe("hello");
+    const copy = await file.copyTo("b.txt");
+    (await copy.bytes()).fill(65);
+    expect(await copy.text()).toBe("hello");
+    await bucket.remove(/./);
+  }
 });

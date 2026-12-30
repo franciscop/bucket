@@ -109,6 +109,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
           },
           signal,
           what: "upload",
+          tries: 1,
         });
         await res.json();
         idle.push(auth);
@@ -229,7 +230,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
           "b2_finish_large_file",
           { fileId, partSha1Array: parts },
           // With any other failure it may be finished, and B2 would refuse it.
-          { signal: options.signal, tries: 5, retryOn: [429, 503] },
+          { signal: options.signal, tries: 5 },
         );
         await res.json();
       },
@@ -256,7 +257,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
         fileName: key,
         metadataDirective: "COPY",
       },
-      { signal: opts?.signal, tries: 5 },
+      { signal: opts?.signal, tries: 5, repeatable: true },
     );
     await res.json();
   }
@@ -281,7 +282,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     const res = await this.#api(
       "b2_hide_file",
       { bucketId: auth.bucketId, fileName: this.path },
-      { signal: opts?.signal, tries: 5, raw: true },
+      { signal: opts?.signal, tries: 5, repeatable: true, raw: true },
     );
     if (res.ok) return;
     // Already hidden, or never there: a no-op, and no second hide marker

@@ -26,6 +26,7 @@ export default async function deleteObjects(
     headers: { "x-amz-checksum-sha256": await sha256base64(body) },
     signal,
     what: "delete",
+    tries: 1,
   });
   const xml = await res.text();
   const key = (tag: string) => unescapeXml(getTag(tag, "Key"));

@@ -100,14 +100,17 @@ describe("Http retries", () => {
     expect(calls).toBe(2);
   });
 
-  it("retries only the statuses that it was told", async () => {
+  it("retries a POST only when the server was busy", async () => {
     let calls = 0;
     const answers = [429, 503, 500, 200];
     mockFetch(async () => makeResponse("x", answers[calls++]));
-    const options = { tries: 5, retryOn: [429, 503] };
-    const send = () => http().send("POST", "https://example.com/a", options);
+    const send = () => http().post("https://example.com/a");
     expect(await codeOf(send)).toBe("UNKNOWN");
     expect(calls).toBe(3);
+    calls = 0;
+    mockFetch(() => (calls++, Promise.reject(new TypeError("network down"))));
+    expect(await codeOf(send)).toBe("NETWORK");
+    expect(calls).toBe(1);
   });
 
   it("does not retry a login that fails, even for a moment", async () => {
@@ -169,16 +172,6 @@ describe("Http retries", () => {
       return Promise.resolve(makeResponse("nope", 403));
     });
     await codeOf(() => http().send("GET", "https://example.com/a"));
-    expect(calls).toBe(1);
-  });
-
-  it("does not retry a POST, which may not be replayable", async () => {
-    let calls = 0;
-    mockFetch(() => {
-      calls++;
-      return Promise.resolve(makeResponse("busy", 503));
-    });
-    await codeOf(() => http().send("POST", "https://example.com/a"));
     expect(calls).toBe(1);
   });
 

@@ -194,6 +194,7 @@ export async function writeChunked<Session, Part>(
   uploader: Uploader<Session, Part>,
   data: Uint8Array,
 ): Promise<void> {
+  if (!uploader.chunks) return uploader.put(data);
   const chunker = new Chunker(uploader);
   await chunker.write(data);
   await chunker.close();
