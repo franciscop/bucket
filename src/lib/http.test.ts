@@ -145,7 +145,8 @@ describe("Http retries", () => {
     mockFetch(async () => makeResponse("", (calls++, 401)));
     calls = 0;
     const send = () => expired.post("https://example.com/a");
-    expect(await codeOf(send)).toBe("UNAUTHORIZED");
+    // The new login worked, so what is missing is the permission.
+    expect(await codeOf(send)).toBe("FORBIDDEN");
     expect(calls).toBe(2);
   });
 

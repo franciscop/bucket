@@ -114,6 +114,29 @@ describe("Azure account/url validation", () => {
     expect(bucket.type).toBe("Azure");
   });
 
+  it("accepts custom domains and the secondary address", async () => {
+    const options = { account: TEST_ACCOUNT, key: TEST_KEY };
+    for (const url of [
+      "https://files.example.com",
+      `https://${TEST_ACCOUNT}-secondary.blob.core.windows.net`,
+      `https://${TEST_ACCOUNT}.z01.blob.storage.azure.net`,
+    ]) {
+      const bucket = Azure(TEST_CONTAINER, { ...options, url });
+      expect((await bucket.info()).url).toBe(`${url}/${TEST_CONTAINER}`);
+    }
+  });
+
+  it("throws when the url needs another account", () => {
+    for (const url of [
+      "https://otheraccount.blob.core.windows.net",
+      "http://127.0.0.1:10000",
+      "http://localhost:10000",
+    ])
+      expect(() =>
+        Azure(TEST_CONTAINER, { account: TEST_ACCOUNT, key: TEST_KEY, url }),
+      ).toThrow("does not match the account in url");
+  });
+
   it("throws when the url account differs from the account", () => {
     expect(() =>
       Azure(TEST_CONTAINER, {

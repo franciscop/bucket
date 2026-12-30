@@ -2,7 +2,7 @@
 // turn a bad status into a BucketError. Each provider supplies only its own
 // `authorize` (SigV4, Azure SharedKey, a bearer token, a B2 session), so the
 // abort handling, the retry policy and the error shape are written once.
-import BucketError from "./BucketError.ts";
+import BucketError, { type BucketErrorCode } from "./BucketError.ts";
 import { getTag, unescapeXml } from "./xml.ts";
 import { abortable, throwIfAborted } from "./abort.ts";
 
@@ -115,14 +115,41 @@ export async function retry<T>(
  * which may have fired, but whoever aborts is waiting for this too. */
 export const cleanupSignal = () => AbortSignal.timeout(10_000);
 
+/** Azure also answers 404 and 410 while it updates its service. */
+const isTemporary = (provider: string, status: number) =>
+  RETRIABLE.has(status) ||
+  (provider === "Azure" && (status === 404 || status === 410));
+
+/** In ms. */
+const MAX_LOGIN = 30_000;
+
+/** Fails if a login takes too long. Every call shares it, so one that never
+ * ends would block them all. */
+export async function limitLogin<T>(
+  provider: string,
+  work: Promise<T>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    const fail = () =>
+      reject(
+        new BucketError(`${provider} login error: no answer in 30 seconds`, {
+          provider,
+          code: "NETWORK",
+        }),
+      );
+    timer = setTimeout(fail, MAX_LOGIN);
+  });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+}
+
 /** The error of a login that did not work, which is only UNAUTHORIZED when it
  * would not work a moment later either. */
 export const loginError = (provider: string, message: string, status: number) =>
   new BucketError(message, {
     provider,
     status,
-    // Azure answers 410 while it updates its service.
-    code: RETRIABLE.has(status) || status === 410 ? undefined : "UNAUTHORIZED",
+    code: isTemporary(provider, status) ? "UNKNOWN" : "UNAUTHORIZED",
   });
 
 /** The same for a login with OAuth, whose answer says what is wrong. */
@@ -203,7 +230,7 @@ const parseJson = (text: string) => {
 
 /** The code and message that the provider gave for an error. Only those, since
  * the rest of a signature error has what was signed. */
-async function reasonOf(res: Response): Promise<string> {
+export async function reasonOf(res: Response): Promise<string> {
   const body = await res.text().catch((err) => {
     if (err instanceof BucketError && err.code === "ABORTED") throw err;
     return "";
@@ -225,6 +252,16 @@ async function reasonOf(res: Response): Promise<string> {
   return reason && `: ${reason}`;
 }
 
+/** Whether a 401 is for a key without the permission, as Backblaze answers. A new
+ * login would not help. */
+async function isDenied(res: Response): Promise<boolean> {
+  const body = await res
+    .clone()
+    .text()
+    .catch(() => "");
+  return parseJson(body)?.code === "unauthorized";
+}
+
 /** Throws unless the response is 2xx or in `ok`. */
 export async function checkStatus(
   res: Response,
@@ -232,13 +269,14 @@ export async function checkStatus(
   what: string,
   ok: number[] = [],
   path?: string,
+  code?: BucketErrorCode,
 ): Promise<Response> {
   if (res.ok || ok.includes(res.status)) return res;
   const file = path ? ` for "${path}"` : "";
   const reason = redirection(res) || (await reasonOf(res));
   const error = new BucketError(
     `${provider} ${what} error: ${res.status}${file}${reason}`,
-    { provider, status: res.status },
+    { provider, status: res.status, code },
   );
   askedWaits.set(error, askedWait(res));
   throw error;
@@ -318,10 +356,12 @@ export class Http {
       // On every attempt: a signature carries a timestamp, and a token may have
       // been refreshed since the last one.
       const req = auth ? await login(async () => authorize(plain)) : plain;
-      // Cloudflare leaves the size out of a response that it compresses. Added
-      // after signing, since proxies can change this header.
+      // Cloudflare leaves the size out of a response that it compresses, and a
+      // slice of one is not readable. Added after signing, since proxies can
+      // change this header.
+      const { Range, "x-ms-range": range = Range } = plain.headers;
       const headers =
-        verb === "HEAD"
+        verb === "HEAD" || range
           ? { ...req.headers, "Accept-Encoding": "identity" }
           : req.headers;
       const res = await request(provider, what, req.url, {
@@ -330,13 +370,18 @@ export class Http {
         body: req.body as BodyInit | undefined,
         signal,
       });
-      if (res.status === 401 && refresh && auth && !refreshed) {
-        refreshed = true;
-        await login(() => refresh(req));
-        return attempt();
+      let code: BucketErrorCode | undefined;
+      if (res.status === 401 && refresh && auth) {
+        // Also when a new login did not help, since a HEAD has no reason.
+        if (refreshed || (await isDenied(res))) code = "FORBIDDEN";
+        else {
+          refreshed = true;
+          await login(() => refresh(req));
+          return attempt();
+        }
       }
       if (options.raw && !RETRIABLE.has(res.status)) return res;
-      return checkStatus(res, provider, what, options.ok, this.#path);
+      return checkStatus(res, provider, what, options.ok, this.#path, code);
     };
 
     const when = (err: unknown) => {

@@ -10,7 +10,7 @@ import chunkedWritable, {
   type ChunkedUpload,
   type Uploader,
 } from "./chunkedWritable.ts";
-import { isFile, isJson, toBody } from "./content.ts";
+import { discard, fromJson, isFile, isJson, toBody } from "./content.ts";
 import { assertType } from "./contentType.ts";
 import { hide, type FileContext } from "./context.ts";
 import { expiresIn } from "./expires.ts";
@@ -169,6 +169,21 @@ export abstract class BaseFile<
     return file;
   }
 
+  /** The slices of a compressed file are of its compressed bytes, which fetch()
+   * would fail to decompress, or turn into other content. */
+  async #assertPlain(res: Response): Promise<void> {
+    const encoding =
+      res.headers.get("content-encoding") ??
+      res.headers.get("x-goog-stored-content-encoding") ??
+      "";
+    if (!/\b(gzip|deflate|br|zstd)\b/i.test(encoding)) return;
+    await res.body?.cancel().catch(() => {});
+    throw new BucketError(
+      `Cannot read a slice of "${this.path}", since it is stored with "Content-Encoding: ${encoding}". Read the whole file instead`,
+      { provider: this.provider, code: "INVALID_CONTENT" },
+    );
+  }
+
   protected async get(opts?: ReadOptions): Promise<Response> {
     throwIfAborted(opts?.signal);
     if (this.range?.cuts && !(this.readsTail && isTail(this.range)))
@@ -177,6 +192,7 @@ export abstract class BaseFile<
       return new Response(new Uint8Array(0));
     try {
       const res = await this.fetch(opts);
+      if (this.range) await this.#assertPlain(res);
       if (!this.range || res.status === 206) return res;
       // The service ignored the range, and sent the whole file.
       if (this.range.cuts) {
@@ -200,6 +216,7 @@ export abstract class BaseFile<
   async info(opts?: ReadOptions): Promise<FileInfo | null> {
     throwIfAborted(opts?.signal);
     const info = await this.stat(opts);
+    throwIfAborted(opts?.signal);
     if (!info) return null;
     const type = info.type && !UNKNOWN_TYPE.test(info.type) ? info.type : null;
     return { ...info, type, size: rangeSize(this.range, info.size) };
@@ -234,16 +251,22 @@ export abstract class BaseFile<
     content: WriteContent,
     options: WriteOptions = {},
   ): Promise<this> {
-    this.assertWhole("write");
-    assertType(options.type);
+    let body: Uint8Array | ReadableStream | undefined;
     // One wrapper for every provider: whatever a _put() rejects with mid-flight
     // after the signal fired comes out as our ABORTED error.
     await withAbort(options.signal, async () => {
+      this.assertWhole("write");
+      assertType(options.type);
+      // Before any await, since the caller can change the data afterwards.
+      const data = isJson(content) ? fromJson(content) : content;
       const kept = await this.inherit(content, options);
-      const body = await toBody(content);
+      body = await toBody(data);
       if (body instanceof Uint8Array)
         await writeChunked(this.#uploader(kept), body);
       else await body.pipeTo(this.sink(kept), { signal: options.signal });
+    }).catch((err) => {
+      discard(isFile(content) ? body : content);
+      throw err;
     });
     return this;
   }

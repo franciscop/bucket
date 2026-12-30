@@ -20,6 +20,8 @@ describe("Retry-After", () => {
     waits = [];
     // Notes each wait without waiting.
     globalThis.setTimeout = ((fn: () => void, ms: number) => {
+      // The limit of a login, which is not a wait.
+      if (ms === 30_000) return setTimeout(fn, ms);
       waits.push(ms);
       return setTimeout(fn, 0);
     }) as typeof globalThis.setTimeout;

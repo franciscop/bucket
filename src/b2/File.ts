@@ -1,3 +1,4 @@
+import type BucketError from "../lib/BucketError.ts";
 import { sha1hex } from "../lib/webcrypto.ts";
 import { encodeKey, publicUrlFrom } from "../lib/urls.ts";
 import { assertWeek } from "../lib/sigv4.ts";
@@ -5,6 +6,7 @@ import { infoFromHeaders, metaHeaders } from "../lib/meta.ts";
 import { abortable, type ReadOptions } from "../lib/abort.ts";
 import {
   cleanupSignal,
+  isTransient,
   retry,
   type Http,
   type SendOptions,
@@ -14,12 +16,7 @@ import { BaseFile } from "../lib/BaseFile.ts";
 import type { FileContext } from "../lib/context.ts";
 import { PART_SIZE, type ChunkedUpload } from "../lib/chunkedWritable.ts";
 import type { FileInfo, WriteOptions } from "../lib/types.ts";
-import type { B2Auth, B2Session } from "./session.ts";
-
-interface B2UploadAuth {
-  uploadUrl: string;
-  authorizationToken: string;
-}
+import type { B2Auth, B2Session, B2UploadAuth } from "./session.ts";
 
 export interface B2Context extends FileContext {
   session: B2Session;
@@ -30,6 +27,10 @@ export interface B2Context extends FileContext {
 
 // B2 sends this on every private file that has no Cache-Control of its own.
 const NO_CACHE = "max-age=0, no-cache, no-store";
+
+/** B2 takes up to 5 GB, but only answers at the end, which can be longer than
+ * the 5 minutes that fetch() waits. */
+const MAX_COPY = 1e9;
 
 const decode = (value: string): string => {
   try {
@@ -65,7 +66,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     });
   }
 
-  // Asks for an upload URL, which comes with its own single-use token.
+  // Asks for an upload URL, which comes with its own token.
   async #uploadAuth(
     query: string,
     signal?: AbortSignal,
@@ -79,18 +80,23 @@ export class B2File extends BaseFile<B2Context, string, null> {
     return (await res.json()) as B2UploadAuth;
   }
 
-  // Uploads to the URL that `query` asks for, returning the SHA-1. The URL
-  // points to one server, which may be busy, so each attempt needs a new one.
+  // Uploads to an idle URL or the one that `query` asks for, returning the
+  // SHA-1. The URL points to one server, which may be busy, so a failure needs
+  // a new one.
   async #upload(
     query: string,
+    idle: B2UploadAuth[],
     data: Uint8Array,
     headers: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<string> {
     const sha1 = await sha1hex(data);
+    let reused = false;
     await retry(
       async () => {
-        const auth = await this.#uploadAuth(query, signal);
+        const old = idle.pop();
+        reused = !!old;
+        const auth = old ?? (await this.#uploadAuth(query, signal));
         const res = await this.#http.post(auth.uploadUrl, {
           // The URL's own token replaces the account's.
           auth: false,
@@ -105,8 +111,17 @@ export class B2File extends BaseFile<B2Context, string, null> {
           what: "upload",
         });
         await res.json();
+        idle.push(auth);
       },
-      { signal },
+      {
+        signal,
+        when: (err) => {
+          if (!reused) return isTransient(err);
+          // The others are likely too old as well.
+          idle.length = 0;
+          return isTransient(err) || (err as BucketError).status === 401;
+        },
+      },
     );
     return sha1;
   }
@@ -165,6 +180,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
       headers[`X-Bz-Info-${k}`] = encodeURIComponent(v);
     await this.#upload(
       "b2_get_upload_url?bucketId=" + auth.bucketId,
+      this.ctx.session.idle,
       data,
       headers,
       options.signal,
@@ -178,6 +194,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
   ): ChunkedUpload<{ fileId: string }, string> {
     // Built up front, so bad metadata fails before any request is sent.
     const fileInfo = this.#fileInfo(options);
+    const idle: B2UploadAuth[] = [];
     return {
       // B2's recommendedPartSize is ~100 MB, far too much to buffer per part,
       // so use our own 8 MiB and only defer to B2 when its minimum is higher.
@@ -202,6 +219,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
       part: ({ fileId }, n, data) =>
         this.#upload(
           "b2_get_upload_part_url?fileId=" + fileId,
+          idle,
           data,
           { "X-Bz-Part-Number": String(n) },
           options.signal,
@@ -225,6 +243,22 @@ export class B2File extends BaseFile<B2Context, string, null> {
         await res.json();
       },
     };
+  }
+
+  protected async _copy(key: string, opts?: ReadOptions): Promise<void> {
+    const info = await this.stat(opts);
+    // A missing file fails when it is read.
+    if (!info?.version || info.size > MAX_COPY) return super._copy(key, opts);
+    const res = await this.#api(
+      "b2_copy_file",
+      {
+        sourceFileId: info.version,
+        fileName: key,
+        metadataDirective: "COPY",
+      },
+      { signal: opts?.signal, tries: 5 },
+    );
+    await res.json();
   }
 
   // The name can be omitted, so compare the ids. The session is cached.
@@ -255,7 +289,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
       .clone()
       .json()
       .catch(() => ({}))) as { code?: string };
-    if (!/already_hidden|file_not_present|no_such_file/.test(code))
+    if (!/already_hidden|file_not_present|no_such_file|not_found/.test(code))
       await this.check(res, "b2_hide_file");
   }
 

@@ -3,7 +3,7 @@ import { TokenCache } from "./TokenCache.ts";
 describe("TokenCache", () => {
   it("shares one request between concurrent callers", async () => {
     let calls = 0;
-    const cache = new TokenCache(async () => {
+    const cache = new TokenCache("TEST", async () => {
       await new Promise((r) => setTimeout(r, 1));
       return [`token-${++calls}`, Date.now() + 60_000];
     });
@@ -15,7 +15,7 @@ describe("TokenCache", () => {
 
   it("tries again after a failure and once expired", async () => {
     let calls = 0;
-    const cache = new TokenCache(async () => {
+    const cache = new TokenCache("TEST", async () => {
       if (++calls === 1) throw new Error("offline");
       return [`token-${calls}`, Date.now() - 1];
     });

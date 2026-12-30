@@ -46,13 +46,14 @@ const KEPT =
 
 /** Other services may refuse the checksums that Amazon can require. */
 const isAmazon = (url: string): boolean =>
-  /\.amazonaws\.com(\.cn)?$/.test(new URL(url).hostname);
+  /\.amazonaws\.(com(\.cn)?|eu)$/.test(new URL(url).hostname);
 
 // AWS bucket names are unique across its regions and endpoints, except that
-// GovCloud and China have their own. Anywhere else the endpoint is part of it.
+// GovCloud, China and the European Sovereign Cloud have their own. Anywhere else the endpoint is part of it.
 const bucketId = ({ url, config }: S3Context): string => {
   const { host } = new URL(url);
   if (host.endsWith(".amazonaws.com.cn")) return `aws-cn/${config.name}`;
+  if (host.endsWith(".amazonaws.eu")) return `aws-eusc/${config.name}`;
   if (!host.endsWith(".amazonaws.com")) return address(url);
   return `${config.region.startsWith("us-gov-") ? "aws-gov" : "aws"}/${config.name}`;
 };

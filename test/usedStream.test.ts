@@ -33,6 +33,30 @@ describe("writing a Node stream", () => {
     expect(await file.text()).toBe("old");
   });
 
+  it("does not read ahead more than a few pieces", async () => {
+    let made = 0;
+    const source = new Readable({
+      highWaterMark: 1,
+      read() {
+        this.push(made++ < 50 ? Buffer.alloc(1000) : null);
+      },
+    });
+    const writer = Memory().file("a.bin");
+    let most = 0;
+    let taken = 0;
+    // A destination that is slower than the source.
+    const slow = new WritableStream({
+      async write() {
+        await new Promise((done) => setTimeout(done, 1));
+        most = Math.max(most, made - ++taken);
+      },
+    });
+    Object.assign(writer, { sink: () => slow });
+    await writer.write(source);
+    expect(taken).toBe(50);
+    expect(most).toBeLessThan(10);
+  });
+
   it("refuses a request that something else read", async () => {
     const file = await old();
     const codes: unknown[] = [];

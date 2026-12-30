@@ -8,7 +8,7 @@ export interface FailedFile {
 	file: BucketFile;
 	error: BucketError;
 }
-interface BucketErrorOptions {
+export interface BucketErrorOptions {
 	/** Provider that produced the error, e.g. "S3", "GCS", "FS".
 	 * Absent for errors raised before reaching a provider (the INVALID_* codes
 	 * and ABORTED). */
@@ -68,7 +68,9 @@ export interface BucketInfo {
 	/** Base URL of the bucket (the root folder path for the filesystem) */
 	url: string;
 }
-interface JsonObject {
+/** What `file.write()` stores as JSON. It cannot be checked in more detail, or
+ * your own interfaces would not fit. */
+export interface JsonObject {
 	[key: string]: any;
 	/** Not a promise, which needs an `await` first. */
 	then?: never;

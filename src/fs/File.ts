@@ -44,6 +44,9 @@ const writeError = (err: unknown): never => fsError(err, true);
 /** Files being written, which listings skip. */
 export const TMP_FILE = /^\.bucket-[0-9A-Za-z]{21}\.tmp$/;
 
+/** One read of the disk cannot take 2 GB or more. */
+const MAX_READ = 2 ** 30;
+
 export interface FSContext extends FileContext {
   root: string;
 }
@@ -111,8 +114,15 @@ export class FSFile extends BaseFile<FSContext, null> {
       if (stat.isDirectory()) this.#isFolder();
       const { start, end } = atSize(this.range, stat.size);
       const buf = Buffer.alloc(end - start);
-      if (end > start) await fh.read(buf, 0, end - start, start);
-      return buf;
+      let at = 0;
+      while (at < buf.length) {
+        const length = Math.min(buf.length - at, MAX_READ);
+        const { bytesRead } = await fh.read(buf, at, length, start + at);
+        // Something else made the file shorter.
+        if (!bytesRead) break;
+        at += bytesRead;
+      }
+      return buf.subarray(0, at);
     } catch (err) {
       return fsError(err);
     } finally {
@@ -163,9 +173,9 @@ export class FSFile extends BaseFile<FSContext, null> {
     }
   }
 
-  /** The permissions of the file that a write replaces, for the new one. */
-  async #mode(): Promise<number | undefined> {
-    const stat = await node.fsp.stat(this.#abs).catch(() => null);
+  /** The permissions of a file, if there is one. */
+  async #mode(path: string): Promise<number | undefined> {
+    const stat = await node.fsp.stat(path).catch(() => null);
     return stat?.isFile() ? stat.mode & 0o777 : undefined;
   }
 
@@ -173,13 +183,16 @@ export class FSFile extends BaseFile<FSContext, null> {
   async #draft(): Promise<Draft> {
     const path = this.#tmp();
     await this.#mkdir();
-    const mode = await this.#mode();
+    // The new file keeps the ones of the file that it replaces.
+    const mode = await this.#mode(this.#abs);
     return {
       path,
       mode: mode ?? 0o666,
       commit: async () => {
-        // The process can restrict the mode of a new file.
-        if (mode !== undefined) await node.fsp.chmod(path, mode);
+        // The process can restrict the mode of a new file. Only when it did,
+        // since some disks, like network ones, refuse any chmod().
+        if (mode !== undefined && mode !== (await this.#mode(path)))
+          await node.fsp.chmod(path, mode);
         await this.#replaceWith(path);
       },
       discard: () => node.fsp.unlink(path).catch(() => {}),
@@ -203,7 +216,9 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   // The filesystem has no metadata store, so only the bytes are kept.
-  protected _put(data: Uint8Array, { signal }: WriteOptions): Promise<void> {
+  protected async _put(data: Uint8Array, options: WriteOptions) {
+    this.meta(options); // Refuses what the other providers do
+    const { signal } = options;
     return this.#replace(
       (path, mode) => node.fsp.writeFile(path, data, { signal, mode }),
       signal,
@@ -305,6 +320,7 @@ export class FSFile extends BaseFile<FSContext, null> {
   }
 
   protected sink(options?: WriteOptions): WritableStream<Uint8Array | string> {
+    this.meta(options ?? {});
     let draft: Draft | undefined;
     let writer: import("node:fs").WriteStream | null = null;
     let failed: Error | null = null;
@@ -344,10 +360,10 @@ export class FSFile extends BaseFile<FSContext, null> {
         },
         close: async () => {
           try {
-            await new Promise<void>((resolve, reject) => {
-              writer!.end((err?: Error | null) =>
-                err ? reject(err) : resolve(),
-              );
+            if (failed) throw failed;
+            // Not the callback of end(), since closing the file can fail too.
+            await new Promise((resolve) => {
+              writer!.once("close", resolve).end();
             });
             if (failed) throw failed;
             throwIfAborted(options?.signal);

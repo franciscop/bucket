@@ -4,7 +4,7 @@
 import { throwIfAborted, type ReadOptions } from "../lib/abort.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { FailedFile } from "../lib/BucketError.ts";
-import { Http, retry } from "../lib/http.ts";
+import { Http, isTransient, retry } from "../lib/http.ts";
 import { TokenCache } from "../lib/TokenCache.ts";
 import type { BucketInfo, S3Auth } from "../lib/types.ts";
 import { extractTags, getTag, unescapeXml } from "../lib/xml.ts";
@@ -15,6 +15,7 @@ import {
   type S3Context,
   type S3LikeConfig,
 } from "./File.ts";
+import { awsDomain } from "./domain.ts";
 import signS3 from "./sign.ts";
 
 /** Builds the context a bucket and its files share. */
@@ -22,12 +23,12 @@ export function s3Context(config: S3LikeConfig): S3Context {
   // A custom endpoint (MinIO, Spaces, Ceph, R2) has the bucket in the path, and
   // AWS in the host, except that its certificate does not cover a name with dots.
   const { name, region } = config;
-  const aws = `s3.${region}.amazonaws.com${region.startsWith("cn-") ? ".cn" : ""}`;
+  const aws = `s3.${region}.${awsDomain(region)}`;
   const host = config.endpoint || (name.includes(".") && `https://${aws}`);
   const url = host ? `${host}/${name}` : `https://${name}.${aws}`;
   // Static credentials never expire; resolved ones are refreshed a minute
   // before their expiry.
-  const auth = new TokenCache<S3Auth>(async () => {
+  const auth = new TokenCache<S3Auth>(config.type, async () => {
     if (config.auth) return [config.auth, Infinity];
     const resolved = await config.resolveAuth!(config.region);
     return [resolved, resolved.expiry - 60_000];
@@ -86,7 +87,7 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
       ),
       next:
         getTag(xml, "IsTruncated") === "true"
-          ? getTag(xml, "NextContinuationToken")
+          ? unescapeXml(getTag(xml, "NextContinuationToken"))
           : undefined,
     };
   }
@@ -96,17 +97,28 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
     const url = makeUrl(this.ctx);
     const signal = opts?.signal;
     const failed: FailedFile[] = [];
+    const options = { provider, http, url, signal };
     for (let i = 0; i < files.length; i += MAX_DELETE) {
-      const batch = files.slice(i, i + MAX_DELETE);
+      let left = files.slice(i, i + MAX_DELETE);
+      let busy: FailedFile[] = [];
+      const remove = async () => {
+        busy = [];
+        const missed = await deleteObjects(left, options);
+        busy = missed.filter(({ error }) => isTransient(error));
+        failed.push(...missed.filter((one) => !busy.includes(one)));
+        left = busy.map(({ file }) => file as S3LikeFile);
+        if (busy.length) throw busy[0].error;
+      };
       try {
-        const options = { provider, http, url, signal };
-        const remove = () => deleteObjects(batch, options);
-        failed.push(...(await retry(remove, { signal })));
+        await retry(remove, { signal });
       } catch (err) {
         throwIfAborted(signal);
+        failed.push(...busy);
+        if (busy.length) continue;
         // The next batches would likely fail too, so none of them is tried.
         const error = this.failure(err);
-        return [...failed, ...files.slice(i).map((file) => ({ file, error }))];
+        const rest = [...left, ...files.slice(i + MAX_DELETE)];
+        return [...failed, ...rest.map((file) => ({ file, error }))];
       }
     }
     return failed;

@@ -9,11 +9,16 @@ const make = (name: string) =>
 describe("S3 bucket addresses", () => {
   restoreFetch();
 
-  it("uses the ones of China", async () => {
-    const keys = { id: "x", secret: "y", region: "cn-north-1" };
-    const host = "s3.cn-north-1.amazonaws.com.cn";
-    expect((await S3("media", keys).info()).url).toBe(`https://media.${host}`);
-    expect((await S3("a.b", keys).info()).url).toBe(`https://${host}/a.b`);
+  it("uses the ones of China and the European Sovereign Cloud", async () => {
+    for (const [region, host] of [
+      ["cn-north-1", "s3.cn-north-1.amazonaws.com.cn"],
+      ["eusc-de-east-1", "s3.eusc-de-east-1.amazonaws.eu"],
+    ]) {
+      const keys = { id: "x", secret: "y", region };
+      const { url } = await S3("media", keys).info();
+      expect(url).toBe(`https://media.${host}`);
+      expect((await S3("a.b", keys).info()).url).toBe(`https://${host}/a.b`);
+    }
   });
 
   for (const [name, base] of [

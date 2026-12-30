@@ -57,7 +57,11 @@ const HEADER_SAFE = /^[\x20-\x7e]*$/;
 // The characters that a header name can have.
 const HEADER_NAME = /^[\w!#$%&'*+.^`|~-]+$/;
 
-function assertHeaderSafe(field: string, value: string, provider: string) {
+export function assertHeaderSafe(
+  field: string,
+  value: string,
+  provider: string,
+) {
   if (HEADER_SAFE.test(value)) return;
   throw new BucketError(
     `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,

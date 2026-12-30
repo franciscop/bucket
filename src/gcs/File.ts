@@ -6,7 +6,7 @@ import { address } from "../lib/config.ts";
 import { encodeSegment, publicUrlFrom } from "../lib/urls.ts";
 import type { ReadOptions } from "../lib/abort.ts";
 import { backoff, cleanupSignal, type Http } from "../lib/http.ts";
-import { metaExtras } from "../lib/meta.ts";
+import { assertHeaderSafe, metaExtras, type WriteMeta } from "../lib/meta.ts";
 import { assertWeek } from "../lib/sigv4.ts";
 import { rangeHeaders } from "../lib/range.ts";
 import { BaseFile } from "../lib/BaseFile.ts";
@@ -80,6 +80,13 @@ export class GCSFile extends BaseFile<GCSContext> {
     };
   }
 
+  // The rest goes as JSON, which can have any text.
+  protected meta(options: WriteOptions, content?: Blob | Response): WriteMeta {
+    const meta = super.meta(options, content);
+    if (meta.type) assertHeaderSafe("type", meta.type, this.provider);
+    return meta;
+  }
+
   // The JSON metadata GCS wants on a multipart or resumable upload.
   #meta(options: WriteOptions): Record<string, unknown> {
     const meta = this.meta(options);
@@ -110,7 +117,7 @@ export class GCSFile extends BaseFile<GCSContext> {
       return;
     }
     // Metadata needs the multipart/related form: a JSON part, then the bytes.
-    const boundary = `_b_${Date.now()}`;
+    const boundary = `upload_${crypto.randomUUID()}`;
     const body = concat([
       toBytes(
         `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(this.#meta(options))}\r\n--${boundary}\r\nContent-Type: ${type ?? "application/octet-stream"}\r\n\r\n`,

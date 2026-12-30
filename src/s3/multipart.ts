@@ -51,7 +51,7 @@ function request(
 }
 
 /** The ones that S3 can send after answering 200, which may work later. */
-const TEMPORARY: Record<string, number> = {
+export const TEMPORARY: Record<string, number> = {
   InternalError: 500,
   ServiceUnavailable: 503,
   SlowDown: 503,
@@ -73,7 +73,7 @@ async function start(o: S3UploadOptions): Promise<string> {
     ...(o.checksums && { "x-amz-checksum-algorithm": "SHA256" }),
   };
   const res = await request(o, "POST", { uploads: "" }, { headers });
-  const uploadId = getTag(await res.text(), "UploadId");
+  const uploadId = unescapeXml(getTag(await res.text(), "UploadId"));
   if (!uploadId)
     throw new BucketError(`${o.provider} multipart start: no UploadId`, {
       provider: o.provider,

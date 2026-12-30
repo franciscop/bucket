@@ -16,8 +16,9 @@ describe("trying again", () => {
   restoreFetch();
   const { setTimeout } = globalThis;
   beforeEach(() => {
-    globalThis.setTimeout = ((fn: () => void) =>
-      setTimeout(fn, 0)) as typeof globalThis.setTimeout;
+    // Except the limit of a login.
+    globalThis.setTimeout = ((fn: () => void, ms: number) =>
+      setTimeout(fn, ms === 30_000 ? ms : 0)) as typeof globalThis.setTimeout;
   });
   afterEach(() => {
     globalThis.setTimeout = setTimeout;

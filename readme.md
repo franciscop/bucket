@@ -83,7 +83,7 @@ const bucket = S3("bucket-name", {
 
 To use it, see the next section [Bucket API](#bucket-api), but here's a quick example writing and reading a JSON file:
 
-```ts
+```js
 await bucket.file("user.json").write({ name: "Alice" });
 const user = await bucket.file("user.json").json();
 console.log(user.name); // "Alice"
@@ -237,7 +237,7 @@ await bucket.count();
 await bucket.count(/\.jpe?g$/);
 ```
 
-Accepts the same filter as `.list()`.
+Accepts the same filter as `.list()`. The services cannot count files, so it has to list all of them, which takes many requests in a large bucket.
 
 ```js
 const images = await bucket.count(/\.jpe?g$/);
@@ -583,6 +583,8 @@ Methods that change the file (`.write()`, `.writable()`, `.nodeWritable()`, `.mo
 await bucket.file("big.csv").slice(0, 1024).copyTo("preview.csv");
 ```
 
+Files stored with `Content-Encoding: gzip`, or another compression, have no readable slices, so reading one throws `"INVALID_CONTENT"`. This library never stores files that way, but other tools can.
+
 `info().size` on a slice reports the **clamped slice length** (the bytes this view yields), while every other field (`type`, `modified`, `version`, `metadata`) still describes the underlying file:
 
 ```js
@@ -644,7 +646,7 @@ Plain objects and arrays are written with `JSON.stringify()`, with the type `app
 
 Streams can contain bytes or strings, which are stored as UTF-8. Anything else, like `null`, a number, a `Map` or an instance of your own class, throws a `BucketError` with code `"INVALID_CONTENT"`.
 
-A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file.
+A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file. If the write fails, the stream is closed, so you cannot use it again.
 
 Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent). An extension that is not [in the list](#file-types), like a mistyped `"jpgg"`, throws a `BucketError` with code `"INVALID_CONTENT"`. Full types are used as they are, and the name of the file can have any extension:
 
@@ -665,7 +667,7 @@ await bucket.file("image.jpg").write(data, {
 });
 ```
 
-> **Note:** The filesystem has no metadata store, so it ignores every option here except `signal`. Use the [Memory provider](#memory) when developing against metadata: it is the one provider that ignores nothing.
+> **Note:** The filesystem has no metadata store, so it does not keep any of these options. Use the [Memory provider](#memory) when developing against metadata: it is the one provider that ignores nothing.
 
 Anything past ~8 MiB is uploaded in chunks. For files that are too big for the memory, pass a stream. See [Large file uploads](#large-file-uploads).
 
@@ -692,7 +694,7 @@ await file.copyTo(otherBucket.file("photo.jpg")); // into another bucket
 
 The string destination resolves against the bucket or folder the file came from: `"../"` navigates toward the bucket root, a leading `/` means the bucket root, and a trailing `/` copies into that folder keeping the file name. Destinations outside the bucket throw a `BucketError` with code `"INVALID_PATH"`. Pass a `BucketFile` instead of a string to copy into another bucket, even one from a different provider.
 
-Within the same bucket, S3, R2, GCS and Azure copy the file on their side, without downloading it. Files over 5 GB on S3 and R2 are copied in parts, which does not keep their S3 tags. If one of these changes during the copy, it throws a `BucketError` with code `"CONFLICT"` and nothing is copied.
+Within the same bucket, S3, R2, GCS, Azure and Backblaze copy the file on their side, without downloading it. Files over 5 GB on S3 and R2 are copied in parts, which does not keep their S3 tags, and files over 1 GB on Backblaze are downloaded and uploaded again. If one of these changes during the copy, it throws a `BucketError` with code `"CONFLICT"` and nothing is copied.
 
 The copy keeps the `type`, `cacheControl`, `disposition` and `metadata` of the original, except on the filesystem, which stores none of them. To change some of them, [write the file](#filewritebody-options) into the new one instead:
 
@@ -1003,7 +1005,7 @@ Symlinks inside the folder are followed when you read them by name, even to outs
 
 Upper and lower case follow the rules of the disk. On macOS and Windows `a.txt` and `A.txt` are usually the same file, while on Linux and on the remote providers they are two.
 
-`list()` skips linked files. It also skips linked folders on Node.js, but Bun lists the files inside them, so there `bucket.remove()` can delete them too.
+`list()` skips linked files and folders, so `bucket.remove()` never deletes what is inside of a linked folder.
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
@@ -1263,7 +1265,7 @@ A `BucketFile` is a **lazy remote handle, not a `Blob`**. It exposes the same re
 - **`file.stream()`**: a web `ReadableStream`, for streaming bodies (no buffering).
 - **`await file.blob()`**: a real `Blob`, for APIs that need one (`FormData`).
 
-> Passing the `BucketFile` object _itself_ to `new Response(file)` or `FormData.append(name, file)` will **not** work: it is not a `Blob`, and would serialize as empty. Always use `.stream()` or `.blob()`.
+> Passing the `BucketFile` object _itself_ to `new Response(file)` or `FormData.append(name, file)` will **not** work: it is not a `Blob`, and would send the text `[object Object]`. Always use `.stream()` or `.blob()`.
 
 ### Serve over HTTP
 
@@ -1414,7 +1416,12 @@ const fail = (statusCode, message) => {
 
 app.register(multipart, {
   attachFieldsToBody: "keyValues",
-  limits: { files: 1, fileSize: 10 * 1024 * 1024 },
+  limits: {
+    files: 1,
+    fileSize: 10 * 1024 * 1024,
+    fields: 10, // The text fields stay in memory
+    fieldSize: 10_000,
+  },
   async onFile(part) {
     const type = part.mimetype;
     if (part.fieldname !== "profile" || !IMAGES.includes(type)) {
@@ -1488,7 +1495,12 @@ function bucketStorage(bucket) {
 
 const upload = multer({
   storage: bucketStorage(bucket.folder("uploads")),
-  limits: { files: 1, fileSize: 10 * 1024 * 1024 },
+  limits: {
+    files: 1,
+    fileSize: 10 * 1024 * 1024,
+    fields: 10, // The text fields stay in memory
+    fieldSize: 10_000,
+  },
   fileFilter(req, file, callback) {
     callback(null, IMAGES.includes(file.mimetype));
   },
@@ -1775,7 +1787,7 @@ Everything else is Web standards: request signing uses **WebCrypto** (`crypto.su
 
 On S3, that needs the `s3:ListBucket` permission on the bucket. Without it, S3 answers `403` for a missing file, so all of them throw `FORBIDDEN`, including `.exists()`.
 
-A bucket that does not exist can look the same as a missing file. To check your name and keys, for example when your server starts, start listing it, which throws if the bucket is not there:
+A bucket that does not exist can look the same as a missing file. To check your name and keys, for example when your server starts, start listing it, which throws if the bucket is not there. The filesystem is the exception, since a missing folder is the same as an empty one:
 
 ```js
 for await (const file of bucket) break; // only asks for the first page
@@ -1785,7 +1797,7 @@ for await (const file of bucket) break; // only asks for the first page
 
 Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the file and the reason that the provider gave, like `S3 GET error: 403 for "data.txt": AccessDenied, Access Denied`. It also carries structured fields you can branch on:
 
-- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem.
+- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem. The exception is wrong keys, since S3 and Azure answer `"FORBIDDEN"` while Google Cloud and Backblaze answer `"UNAUTHORIZED"`, so check for both.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
 - `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it, and for an invalid `expires`. What can only be known by logging in fails on the first request, like a Backblaze key that needs a bucket name. `"INVALID_CONTENT"` means the body, type or metadata passed to a write cannot be stored, or that you used a slice where a whole file is needed.
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
@@ -1795,12 +1807,12 @@ Failed connections and `408`, `429`, `500`, `502`, `503` and `504` responses are
 
 These are tried up to 5 times:
 
-- `bucket.remove()` on S3 and R2, for each group of up to 1000 files.
-- Uploads and removals on Backblaze. In a large upload, only the part that failed is sent again.
+- `bucket.remove()` on S3 and R2, for each group of up to 1000 files. Then it only repeats the ones that are left.
+- Uploads, copies and removals on Backblaze. In a large upload, only the part that failed is sent again.
 - Finishing a large upload on S3, R2 and Backblaze, since failing there would discard everything already sent. On Backblaze, that is only after a `429` or a `503`.
 - Each part of a [copy over 5 GB](#filecopytopath) on S3 and R2.
 
-Logging in to get a token, and a connection that fails while you are reading a file, are not retried.
+Logging in to get a token, and a connection that fails while you are reading a file, are not retried. A login that takes more than 30 seconds fails with `"NETWORK"`, and the next call logs in again.
 
 ```js
 import { BucketError } from "bucket";
@@ -1847,7 +1859,7 @@ setTimeout(() => controller.abort(), 100);
 const text = await bucket.file("big.csv").text({ signal: controller.signal });
 ```
 
-Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). `scan()` rejects when you call it rather than on the first iteration, and stops a loop already running.
+Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). `scan()` throws when you call it rather than on the first iteration, and stops a loop already running.
 
 Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, if the service answers within 10 seconds.
 
@@ -1906,7 +1918,6 @@ You are unlikely to find any of these, since they need unusual file names, a fau
 
 - **`file.info()` can say that the `size` is `0` when it is not.** It happens if an S3-compatible service does not send the `Content-Length` header. The content is still read in full.
 - **`bucket.list()` can miss files without an error.** It happens if an S3-compatible service says that there are more files, but does not say how to ask for them. It also affects `.scan()`, `.count()` and `bucket.remove()`.
-- **A `file.slice()` can end in zeros on the filesystem.** It happens if something else makes the file shorter while you are reading that slice.
 - **`file.moveTo()` its own path does not always notice that the file is missing.** The filesystem throws `"NOT_FOUND"`, while the other providers do nothing. No file is changed in either case.
 
 ### TypeScript

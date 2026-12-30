@@ -122,7 +122,7 @@ describe("B2 bucket.remove() in batches", () => {
 describe("B2 file.remove()", () => {
   restoreFetch();
 
-  for (const code of ["already_hidden", "no_such_file"])
+  for (const code of ["already_hidden", "no_such_file", "not_found"])
     it(`counts ${code} as removed`, async () => {
       const { hidden } = mockB2([], { hide: () => json({ code }, 400) });
       await make().file("a.txt").remove();

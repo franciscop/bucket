@@ -25,7 +25,10 @@ function mockUploads(answer: (n: number) => Response | Error | null) {
       });
     if (url.startsWith("https://up.example")) {
       urls.push(url);
-      const result = answer(urls.length);
+      const n = urls.length;
+      // So that the ones at once overlap.
+      await new Promise((done) => setTimeout(done, 20));
+      const result = answer(n);
       if (result instanceof Error) throw result;
       return result ?? json({ fileId: "f" });
     }
@@ -98,5 +101,90 @@ describe("B2 upload retries", () => {
     const err = await caught(() => file().write("x", { signal }));
     expect(err?.code).toBe("ABORTED");
     expect(urls.length).toBe(1);
+  });
+});
+
+describe("B2 upload URLs", () => {
+  restoreFetch();
+  const numbers = (urls: string[]) => urls.map((url) => url.split("/").pop());
+
+  it("are used again, also by the folders and the parts of a file", async () => {
+    const { urls } = mockUploads(() => null);
+    const bucket = B2("b", { id: "x", secret: "y" });
+    await bucket.file("a.txt").write("x");
+    await bucket.folder("f").create("x");
+    await bucket.file("large").write(large());
+    expect(numbers(urls)).toEqual(["1", "1", "2", "2"]);
+  });
+
+  it("are not shared by two uploads at once", async () => {
+    const { urls } = mockUploads(() => null);
+    const bucket = B2("b", { id: "x", secret: "y" });
+    const write = () => bucket.file("a.txt").write("x");
+    await Promise.all([write(), write()]);
+    expect(numbers(urls).sort()).toEqual(["1", "2"]);
+    await Promise.all([write(), write()]);
+    expect(numbers(urls).sort()).toEqual(["1", "1", "2", "2"]);
+  });
+
+  it("are all replaced once an old one is refused", async () => {
+    const { urls } = mockUploads((n) =>
+      n === 9 ? makeResponse("", 401) : null,
+    );
+    const bucket = B2("b", { id: "x", secret: "y" });
+    const write = () => bucket.file("a.txt").write("x");
+    await Promise.all(Array.from({ length: 8 }, write));
+    await write();
+    await write();
+    expect(numbers(urls).slice(9)).toEqual(["9", "9"]);
+  });
+});
+
+describe("B2 copies", () => {
+  restoreFetch();
+
+  const serve = (size: number, copy = () => json({})) => {
+    const bodies: unknown[] = [];
+    const others: string[] = [];
+    mockFetch(async (url, init) => {
+      if (url.includes("b2_authorize_account")) return json(b2Login());
+      if (url.includes("b2_copy_file")) {
+        bodies.push(JSON.parse(String(init!.body)));
+        return copy();
+      }
+      if (init?.method === "HEAD")
+        return makeResponse(null, 200, {
+          "content-length": String(size),
+          "x-bz-file-id": "4_z",
+        });
+      others.push(url);
+      return url.includes("b2_get_upload_url")
+        ? json({ uploadUrl: "https://up.example", authorizationToken: "u" })
+        : json({});
+    });
+    return { bodies, others };
+  };
+
+  it("are made by B2, keeping everything", async () => {
+    const { bodies, others } = serve(5);
+    expect((await file().copyTo("b.txt")).path).toBe("b.txt");
+    expect(bodies).toEqual([
+      { sourceFileId: "4_z", fileName: "b.txt", metadataDirective: "COPY" },
+    ]);
+    expect(others).toEqual([]);
+  });
+
+  it("go through here over 1 GB", async () => {
+    const { bodies, others } = serve(1e9 + 1);
+    await file().copyTo("b.txt");
+    expect(bodies).toEqual([]);
+    expect(others.length).toBe(3); // download, upload URL and upload
+  });
+
+  it("keep the source when a move fails", async () => {
+    const { others } = serve(5, () => makeResponse("{}", 403));
+    const err = await caught(() => file().moveTo("b.txt"));
+    expect(err?.code).toBe("FORBIDDEN");
+    expect(others).toEqual([]);
   });
 });

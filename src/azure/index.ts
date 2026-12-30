@@ -23,7 +23,7 @@ import {
 
 function azureContext(config: AzureResolved): AzureContext {
   const { account, container, key, clientId, publicUrl } = config;
-  const token = new TokenCache(() => fetchIdentityToken(clientId));
+  const token = new TokenCache("Azure", () => fetchIdentityToken(clientId));
   // Default to the public cloud host; an explicit url (emulator, custom
   // or sovereign cloud) overrides it and already includes the account path.
   const host = config.url || `https://${account}.blob.core.windows.net`;

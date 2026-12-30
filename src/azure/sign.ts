@@ -1,3 +1,4 @@
+import BucketError from "../lib/BucketError.ts";
 import { encodeKey } from "../lib/urls.ts";
 import { hmacSha256, base64ToBytes, toBase64 } from "../lib/webcrypto.ts";
 
@@ -102,6 +103,13 @@ export async function presignAzure({
   permission,
   expires,
 }: PresignAzureOptions): Promise<string> {
+  // The signed text has one field per line, so the name could forge the others
+  // and make the URL work for another file.
+  if (/[\r\n]/.test(path))
+    throw new BucketError(
+      `Azure cannot sign a URL for a name with line breaks: ${JSON.stringify(path)}`,
+      { provider: "Azure", code: "INVALID_PATH" },
+    );
   const expiry = new Date(Date.now() + expires * 1000);
   const end = expiry.toISOString().replace(/\.\d+Z$/, "Z");
 

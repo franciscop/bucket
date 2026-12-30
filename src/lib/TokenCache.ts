@@ -1,13 +1,17 @@
+import { limitLogin } from "./http.ts";
+
 // Resolves a credential once and holds it until it expires. Lives in the
 // provider context, so every folder shares one instead of re-resolving.
 export class TokenCache<T> {
+  #provider: string;
   #resolve: () => Promise<[T, number]>;
   #value: T | null = null;
   #expiry = 0;
   #pending: Promise<T> | null = null;
 
   /** `resolve` returns the credential and the epoch millis it expires at. */
-  constructor(resolve: () => Promise<[T, number]>) {
+  constructor(provider: string, resolve: () => Promise<[T, number]>) {
+    this.#provider = provider;
     this.#resolve = resolve;
   }
 
@@ -21,7 +25,7 @@ export class TokenCache<T> {
   }
 
   async #refresh(): Promise<T> {
-    const [value, expiry] = await this.#resolve();
+    const [value, expiry] = await limitLogin(this.#provider, this.#resolve());
     this.#value = value;
     this.#expiry = expiry;
     return value;

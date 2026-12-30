@@ -226,6 +226,23 @@ describe("B2 token refresh", () => {
     expect(m.counts.auths).toBe(2);
   });
 
+  it("does not re-authorize for a key without the permission", async () => {
+    let auths = 0;
+    mockFetch(async (url) => {
+      if (!url.includes("b2_authorize_account"))
+        return makeResponse('{"code":"unauthorized","message":"no"}', 401);
+      auths++;
+      return makeResponse(JSON.stringify(AUTH_RESPONSE));
+    });
+    const file = Backblaze("test-bucket", CREDS).file("x.txt");
+    for (const run of [() => file.write("hi"), () => file.text()])
+      await expect(run()).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        status: 401,
+      });
+    expect(auths).toBe(1);
+  });
+
   it("does not re-authorize when the caller brought its own token", async () => {
     // B2 upload URLs carry a separate token, which re-authorizing the account
     // would not renew, so a 401 there must surface instead of retrying.
@@ -435,19 +452,22 @@ describe("B2 bucket resolution at auth", () => {
     expect((await bucket.info()).name).toBe("test-bucket");
   });
 
-  it("does not send rejected credentials again", async () => {
+  it("logs in again on the next call after a rejection", async () => {
     let auths = 0;
     mockFetch(() => {
       auths++;
       return Promise.resolve(makeResponse("nope", 401));
     });
     const bucket = Backblaze("test-bucket", CREDS);
-    for (const b of [bucket, bucket, bucket.folder("a")])
-      await expect(b.info()).rejects.toThrow(/B2 authorize error: 401/);
+    const denied = () =>
+      expect(bucket.info()).rejects.toThrow(/B2 authorize error: 401/);
+    await Promise.all([denied(), denied()]);
     expect(auths).toBe(1);
+    withAuth(AUTH_RESPONSE);
+    expect((await bucket.folder("a").info()).name).toBe("test-bucket");
   });
 
-  it("does not send credentials again once a refresh rejects them", async () => {
+  it("logs in again on the next call after a refresh is rejected", async () => {
     let auths = 0;
     mockFetch((url) => {
       if (!(url as string).includes("b2_authorize_account"))
@@ -461,8 +481,9 @@ describe("B2 bucket resolution at auth", () => {
     });
     const bucket = Backblaze("test-bucket", CREDS);
     await expect(bucket.list()).rejects.toThrow(/401/);
-    await expect(bucket.list()).rejects.toThrow(/401/);
     expect(auths).toBe(2);
+    await expect(bucket.list()).rejects.toThrow(/401/);
+    expect(auths).toBe(3);
   });
 
   it("surfaces a failed authorization instead of a later confusing error", async () => {

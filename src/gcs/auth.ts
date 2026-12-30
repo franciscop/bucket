@@ -1,3 +1,4 @@
+import BucketError from "../lib/BucketError.ts";
 import { invalidConfig } from "../lib/config.ts";
 import { env } from "../lib/env.ts";
 import { oauthError, request } from "../lib/http.ts";
@@ -73,7 +74,12 @@ export async function getMetadataToken(): Promise<[string, number]> {
     "metadata token",
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
     { headers: { "Metadata-Flavor": "Google" } },
-  );
+  ).catch((err) => {
+    throw new BucketError(
+      'GCS needs a "clientEmail" and "privateKey" as options, GOOGLE_APPLICATION_CREDENTIALS in the environment, or a service account when it runs on Google Cloud',
+      { provider: "GCS", code: "NETWORK", cause: err },
+    );
+  });
   if (!res.ok) throw await oauthError("GCS", "GCS metadata server error", res);
   return withExpiry((await res.json()) as TokenResponse);
 }

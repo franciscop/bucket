@@ -7,6 +7,7 @@ import assertNotOsPath from "./osPathGuard.ts";
 import * as node from "../lib/node.ts";
 import { FSFile, fsError, TMP_FILE, type FSContext } from "./File.ts";
 import { env } from "../lib/env.ts";
+import { pool } from "../lib/pool.ts";
 
 export interface FSConfig {
   /** Public origin the directory is served from, e.g. a static mount like
@@ -47,37 +48,35 @@ class FileSystemBucket extends BaseBucket<FSContext, FSFile> {
     };
   }
 
-  // Null when the folder does not exist, or is a file.
-  async #entries(attempt = 1): Promise<import("node:fs").Dirent[] | null> {
+  /** What a folder has, or nothing when it does not exist or is a file. Another
+   * program can delete it while we list. */
+  async #entries(dir: string): Promise<import("node:fs").Dirent[]> {
     try {
-      return await node.fsp.readdir(this.#dir, {
-        recursive: true,
-        withFileTypes: true,
-      });
+      const path = node.path.join(this.#dir, dir);
+      return await node.fsp.readdir(path, { withFileTypes: true });
     } catch (err) {
       const { code } = err as NodeJS.ErrnoException;
-      if (code !== "ENOENT" && code !== "ENOTDIR") return fsError(err);
-      const stat = await node.fsp.stat(this.#dir).catch(() => null);
-      if (!stat?.isDirectory()) return null;
-      // Node also fails when a subfolder is deleted while it reads.
-      if (attempt >= 5) return fsError(err);
-      return this.#entries(attempt + 1);
+      return code === "ENOENT" || code === "ENOTDIR" ? [] : fsError(err);
     }
   }
 
-  // The filesystem has no pagination: readdir returns everything at once.
+  // Folder by folder, since the recursive readdir() of Bun enters linked folders
+  // and the one of Node fails when a subfolder is deleted meanwhile.
   protected async page(prefix: string) {
-    const raw = await this.#entries();
-    if (!raw) return { keys: [] };
-    const keys = raw
-      .filter((d) => d.isFile() && !TMP_FILE.test(d.name))
-      .map((d) => {
-        const dir =
-          (d as unknown as { parentPath?: string }).parentPath ??
-          (d as unknown as { path: string }).path;
-        const rel = node.path.relative(this.#dir, node.path.join(dir, d.name));
-        return prefix + rel.split(node.path.sep).join("/");
+    const keys: string[] = [];
+    let dirs = [""];
+    while (dirs.length) {
+      const next: string[] = [];
+      await pool(dirs, 32, async (dir) => {
+        for (const entry of await this.#entries(dir)) {
+          const path = dir + entry.name;
+          if (entry.isDirectory()) next.push(path + "/");
+          else if (entry.isFile() && !TMP_FILE.test(entry.name))
+            keys.push(prefix + path);
+        }
       });
+      dirs = next;
+    }
     return { keys: keys.sort() };
   }
 }

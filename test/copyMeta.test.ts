@@ -34,14 +34,21 @@ describe("copies into another bucket", () => {
   });
 
   it("write() replaces only the options passed", async () => {
-    const copy = await Memory()
-      .file("b.html")
-      .write(await source(), { type: "json", metadata: {} });
-    expect(await copy.info()).toMatchObject({
-      ...meta,
-      type: "application/json",
-      metadata: {},
-    });
+    for (const options of [
+      { type: "application/json" },
+      { cacheControl: "no-store" },
+      { disposition: "inline" },
+      { metadata: { editor: "bob" } },
+    ]) {
+      const copy = Memory().file("b.html");
+      await copy.write(await source(), options);
+      const { type, cacheControl, disposition, metadata } =
+        (await copy.info())!;
+      expect({ type, cacheControl, disposition, metadata }).toEqual({
+        ...meta,
+        ...options,
+      } as typeof meta);
+    }
   });
 
   it("keeps everything on a slice, to a file or a path", async () => {

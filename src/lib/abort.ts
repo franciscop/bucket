@@ -13,7 +13,7 @@ export interface ReadOptions {
  * `AbortSignal.timeout()` is a "TimeoutError", which is how you tell a slow
  * server from a user who navigated away.
  */
-export function abortError(signal?: AbortSignal): BucketError {
+export function abortError(signal?: { reason?: unknown }): BucketError {
   const reason = signal?.reason as
     { name?: string; message?: string } | undefined;
   const err = new BucketError(reason?.message || "The operation was aborted", {
@@ -36,8 +36,9 @@ export function throwIfAborted(signal?: AbortSignal): void {
 export function rethrow(err: unknown, signal?: AbortSignal): never {
   if (signal?.aborted) throw abortError(signal);
   const name = (err as { name?: string })?.name;
+  // From another signal, like the one of the stream to write.
   if (name === "AbortError" || name === "TimeoutError")
-    throw abortError(signal);
+    throw abortError({ reason: err });
   throw err;
 }
 

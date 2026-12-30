@@ -18,13 +18,15 @@ export const isFile = (content: unknown): content is BucketFile =>
 export function isJson(content: unknown): boolean {
   if (Array.isArray(content)) return true;
   if (typeof content !== "object" || !content || isFile(content)) return false;
+  if (isWebStream(content) || isNodeReadable(content)) return false;
   const proto = Object.getPrototypeOf(content);
   return !proto || !Object.getPrototypeOf(proto);
 }
 
-function fromJson(content: object): Uint8Array {
+export function fromJson(content: unknown): Uint8Array {
   // Most likely a mistake, like the whole `req.file` instead of its `buffer`.
-  for (const value of Object.values(content))
+  // Only the first level, since going through all of it is slow.
+  for (const value of Object.values(content as object))
     if (value instanceof Blob || (typeof value === "object" && asBytes(value)))
       invalid("JSON cannot have binary data. Write each file on its own");
   let text: string | undefined;
@@ -64,9 +66,21 @@ function fromNode(content: Readable): ReadableStream {
   const { PassThrough, Readable, pipeline } = stream!;
   // Not directly: toWeb() crashes with text that has to wait, can wait forever
   // for a Duplex, and takes a cut stream of another library for a complete one.
-  const source = new PassThrough({ objectMode: true });
+  // It counts pieces, which can be large, so it only holds one of them.
+  const source = new PassThrough({ objectMode: true, highWaterMark: 1 });
   pipeline(content, source, () => {});
   return Readable.toWeb(source) as unknown as ReadableStream;
+}
+
+/** Closes a stream that nobody will read, since it can hold a file or a
+ * connection open. */
+export function discard(content: unknown): void {
+  const body = content instanceof Response ? content.body : content;
+  // It rejects when something else is reading it.
+  if (isWebStream(body)) body.cancel().catch(() => {});
+  // Not the request of a server, or its client would never get an answer.
+  else if (isNodeReadable(body) && !(body as { method?: string }).method)
+    body.destroy?.();
 }
 
 /** The content as bytes or a stream. It refuses the ones that were already read,
@@ -89,7 +103,6 @@ export async function toBody(
     return content;
   }
   if (stream && isNodeReadable(content)) return fromNode(content);
-  if (isJson(content)) return fromJson(content as object);
   return invalid(
     "write() needs a string, object, array, Buffer, ArrayBuffer, Blob, Response, stream, or a file from any bucket",
   );

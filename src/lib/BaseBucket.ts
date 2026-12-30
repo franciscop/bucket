@@ -8,6 +8,7 @@
 import { throwIfAborted, type ReadOptions } from "./abort.ts";
 import type { BaseFile } from "./BaseFile.ts";
 import BucketError, { type FailedFile } from "./BucketError.ts";
+import { discard } from "./content.ts";
 import { hide, type FileContext } from "./context.ts";
 import { assertFilter, requireFilter } from "./filter.ts";
 import { randomName } from "./nanoid.ts";
@@ -105,6 +106,7 @@ export abstract class BaseBucket<
     do {
       throwIfAborted(opts?.signal);
       const { keys, next } = await this.page(query, cursor, opts);
+      throwIfAborted(opts?.signal);
       yield keys.filter(test).map((key) => this.make(key));
       cursor = next;
     } while (cursor);
@@ -182,8 +184,15 @@ export abstract class BaseBucket<
   }
 
   async create(content: WriteContent, options?: WriteOptions): Promise<F> {
-    throwIfAborted(options?.signal);
-    return this.file(randomName(content, options)).write(content, options);
+    let file: F;
+    try {
+      throwIfAborted(options?.signal);
+      file = this.file(randomName(content, options));
+    } catch (err) {
+      discard(content);
+      throw err;
+    }
+    return file.write(content, options);
   }
 
   async *[Symbol.asyncIterator](): AsyncGenerator<F> {

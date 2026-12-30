@@ -39,18 +39,17 @@ export interface AzureResolved {
   publicUrl: string;
 }
 
-// The account in a blob URL is the subdomain (`<account>.blob.core.windows.net`)
-// or, for path-style emulators, the first path segment
-// (`http://127.0.0.1:10000/devstoreaccount1`). Account names are dot-free, so
-// both are unambiguous.
+// The account that a blob URL names: the first path segment for emulators
+// (`http://127.0.0.1:10000/devstoreaccount1`), or the subdomain. It is "" for a
+// custom domain, which does not have it.
 function accountFromUrl(url: string): string {
-  try {
-    const u = new URL(url);
-    const seg = u.pathname.replace(/^\/+|\/+$/g, "").split("/")[0];
-    return seg || u.hostname.split(".")[0] || "";
-  } catch {
-    return "";
-  }
+  const { hostname, pathname } = new URL(url);
+  const [name, service] = hostname.split(".");
+  const own =
+    hostname.includes(".blob.") || !service || /^[\d.]+$/.test(hostname);
+  const account = pathname.split("/")[1] || (own ? name : "");
+  // The read-only copy in another region.
+  return account.replace(/-secondary$/, "");
 }
 
 function parseConnectionString(cs: string) {
@@ -128,7 +127,6 @@ export function resolveConfig(
     invalidConfig(
       'Azure "clientId" is for Managed Identity, so it cannot be used with a key',
     );
-  // A custom url embeds the account, so make sure it agrees with the account.
   if (url && account) {
     const derived = accountFromUrl(url);
     if (derived && derived !== account)

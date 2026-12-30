@@ -1,6 +1,5 @@
-// Node's recursive readdir() fails if a subfolder is deleted while it reads.
 import fsp from "node:fs/promises";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,35 +9,52 @@ import { codeOf } from "./helpers.ts";
 const root = mkdtempSync(join(tmpdir(), "bucket-listing-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-describe("listing FS while a subfolder is deleted", () => {
+describe("listing FS", () => {
   const readdir = fsp.readdir;
   afterEach(() => {
     fsp.readdir = readdir;
   });
 
-  const failing = (times: number, code = "ENOENT") => {
-    let calls = 0;
+  const failing = (folder: string, code: string) => {
     fsp.readdir = ((...args: Parameters<typeof readdir>) =>
-      ++calls <= times
-        ? Promise.reject(Object.assign(new Error("gone"), { code }))
+      String(args[0]).includes(folder)
+        ? Promise.reject(Object.assign(new Error("failed"), { code }))
         : readdir(...args)) as typeof readdir;
-    return () => calls;
   };
 
-  it("lists again", async () => {
-    await FS(root).file("a.txt").write("x");
+  it("skips a subfolder that is deleted meanwhile", async () => {
+    const bucket = FS(join(root, "deleted"));
+    for (const name of ["a.txt", "gone/b.txt", "kept/deep/c.txt"])
+      await bucket.file(name).write("x");
     for (const code of ["ENOENT", "ENOTDIR"]) {
-      const calls = failing(2, code);
-      expect(await FS(root).count()).toBe(1);
-      expect(calls()).toBe(3);
+      failing("gone", code);
+      const paths = (await bucket.list()).map((file) => file.path);
+      expect(paths).toEqual(["a.txt", "kept/deep/c.txt"]);
     }
   });
 
-  it("fails instead of listing nothing when it keeps happening", async () => {
-    const calls = failing(Infinity);
-    expect(await codeOf(() => FS(root).list())).toBe("NOT_FOUND");
-    expect(calls()).toBe(5);
+  it("fails for a subfolder that it cannot read", async () => {
+    const bucket = FS(join(root, "locked"));
+    await bucket.file("secret/a.txt").write("x");
+    failing("secret", "EACCES");
+    expect(await codeOf(() => bucket.list())).toBe("FORBIDDEN");
   });
+
+  // Creating symlinks on Windows needs elevated permissions.
+  it.skipIf(process.platform === "win32")(
+    "never enters linked folders, nor deletes what they have",
+    async () => {
+      const outside = FS(join(root, "outside"));
+      await outside.file("keep.txt").write("x");
+      const bucket = FS(join(root, "linked"));
+      await bucket.file("a.txt").write("x");
+      symlinkSync(join(root, "outside"), join(root, "linked", "link"));
+      symlinkSync(join(root, "linked"), join(root, "linked", "loop"));
+      const removed = await bucket.remove(/./);
+      expect(removed.map((file) => file.path)).toEqual(["a.txt"]);
+      expect(await outside.count()).toBe(1);
+    },
+  );
 
   it("still lists nothing for a folder that is missing, or a file", async () => {
     await FS(root).file("a.txt").write("x");

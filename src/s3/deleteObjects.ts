@@ -3,6 +3,7 @@ import BucketError, { type FailedFile } from "../lib/BucketError.ts";
 import type { Http } from "../lib/http.ts";
 import type { BucketFile } from "../lib/types.ts";
 import { sha256base64 } from "../lib/webcrypto.ts";
+import { TEMPORARY } from "./multipart.ts";
 import { escapeXml, extractTags, getTag, unescapeXml } from "../lib/xml.ts";
 
 /** The most files that one request can delete. */
@@ -38,6 +39,7 @@ export default async function deleteObjects(
     if (deleted.has(file.path) || code === "NoSuchKey") continue;
     const error = new BucketError(code || "not confirmed as removed", {
       provider,
+      status: TEMPORARY[code ?? ""],
       code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN",
     });
     failed.push({ file, error });

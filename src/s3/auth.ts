@@ -6,14 +6,17 @@ import {
   checkStatus,
   isTransient,
   loginError,
+  reasonOf,
   request,
   retry,
 } from "../lib/http.ts";
 import { fs } from "../lib/node.ts";
+import { awsDomain } from "./domain.ts";
 import type { S3Auth } from "../lib/types.ts";
 import { getTag, unescapeXml } from "../lib/xml.ts";
 
 interface InstanceCredResponse {
+  Code?: string;
   AccessKeyId: string;
   SecretAccessKey: string;
   Token: string;
@@ -40,7 +43,7 @@ async function assumeRole(role: string, path: string, region: string) {
   const token = readToken("AWS_WEB_IDENTITY_TOKEN_FILE", path);
   // Where the code runs, which can be another region than the bucket's.
   const near = env.AWS_REGION || region;
-  const host = `sts.${near}.amazonaws.com${near.startsWith("cn-") ? ".cn" : ""}`;
+  const host = `sts.${near}.${awsDomain(near)}`;
   const body = new URLSearchParams({
     Action: "AssumeRoleWithWebIdentity",
     Version: "2011-06-15",
@@ -86,7 +89,7 @@ async function readKeys(
   if (!res.ok)
     throw loginError(
       "S3",
-      `S3 could not fetch ${what} credentials: ${res.status}`,
+      `S3 could not fetch ${what} credentials: ${res.status}${await reasonOf(res)}`,
       res.status,
     );
   const data: InstanceCredResponse | null = await res.json().catch((err) => {
@@ -94,11 +97,14 @@ async function readKeys(
     if (err instanceof BucketError) throw err;
     return null;
   });
-  if (!data?.AccessKeyId || !data.SecretAccessKey)
-    throw new BucketError(`S3 got invalid ${what} credentials`, {
+  if (!data?.AccessKeyId || !data.SecretAccessKey) {
+    // EC2 answers 200 with a code when it cannot use the role.
+    const reason = data?.Code ? `: ${data.Code}` : "";
+    throw new BucketError(`S3 got invalid ${what} credentials${reason}`, {
       provider: "S3",
       code: "UNAUTHORIZED",
     });
+  }
   return {
     id: data.AccessKeyId,
     secret: data.SecretAccessKey,

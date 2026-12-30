@@ -1,5 +1,5 @@
 // Node's own errors must come out as BucketError, like on every provider.
-import { mkdtempSync, promises, readdirSync, rmSync } from "node:fs";
+import fs, { mkdtempSync, promises, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -183,3 +183,80 @@ describe("FileSystem temporary files", () => {
     expect(await file.text()).toBe("y");
   });
 });
+
+it("refuses metadata that is not text, like the other providers", async () => {
+  const file = await bucket.file("meta.txt").write("old");
+  const options = { metadata: { id: 5 as never } };
+  for (const write of [
+    () => file.write("new", options),
+    () => file.write(new Blob(["new"]).stream(), options),
+    () => file.writable(options),
+  ])
+    expect(await codeOf(write)).toBe("INVALID_CONTENT");
+  expect(await file.text()).toBe("old");
+  await file.remove();
+});
+
+it("fails when the disk does so while closing the file", async () => {
+  const file = await bucket.file("close.txt").write("old");
+  const { close } = fs;
+  const failing = (fd: number, done: (err: Error) => void) =>
+    close(fd, () => done(Object.assign(new Error("EIO"), { code: "EIO" })));
+  fs.close = failing as typeof close;
+  try {
+    const write = file.write(new Blob(["new"]).stream());
+    expect(await codeOf(() => write)).toBe("UNKNOWN");
+  } finally {
+    fs.close = close;
+  }
+  expect(await file.text()).toBe("old");
+  await file.remove();
+});
+
+describe("FileSystem slices", () => {
+  const { open } = promises;
+  afterEach(() => {
+    promises.open = open;
+  });
+
+  // The disk gives up to 2 bytes each time, and none after `size`.
+  const slowDisk = (size = Infinity) => {
+    promises.open = (async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      const read = handle.read.bind(handle) as Function;
+      const some = (buf: Buffer, at: number, length: number, from: number) =>
+        read(buf, at, Math.max(Math.min(length, 2, size - from), 0), from);
+      return Object.assign(handle, { read: some });
+    }) as typeof open;
+  };
+
+  it("are read whole when the disk gives them in parts", async () => {
+    slowDisk();
+    expect(await bucket.file("a.txt").slice(0, 5).text()).toBe("hello");
+    expect(await bucket.file("a.txt").slice(1, 4).text()).toBe("ell");
+  });
+
+  it("end where the file does when it gets shorter meanwhile", async () => {
+    slowDisk(3);
+    expect(await bucket.file("a.txt").slice(1).text()).toBe("el");
+  });
+});
+
+// Creating files with these permissions does not work on Windows.
+it.skipIf(process.platform === "win32")(
+  "overwrites on a disk that refuses chmod(), if the permissions are the same",
+  async () => {
+    const { chmod } = promises;
+    promises.chmod = async () => {
+      throw Object.assign(new Error("EPERM: chmod"), { code: "EPERM" });
+    };
+    try {
+      const file = await bucket.file("same.txt").write("old");
+      await file.write("new");
+      expect(await file.text()).toBe("new");
+      await file.remove();
+    } finally {
+      promises.chmod = chmod;
+    }
+  },
+);

@@ -32,6 +32,7 @@ describe("upload checksums", () => {
   for (const [name, url, region] of [
     ["Amazon", "", "us-east-1"],
     ["Amazon in China", "", "cn-north-1"],
+    ["the European Sovereign Cloud", "", "eusc-de-east-1"],
     ["Amazon with its url", "https://s3.us-east-1.amazonaws.com", "us-east-1"],
   ])
     it(`are sent to ${name}, with every part`, async () => {

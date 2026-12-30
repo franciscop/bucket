@@ -6,7 +6,7 @@ import { toBytes } from "../lib/bytes.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
 import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
 import { invalidConfig } from "../lib/config.ts";
-import { request } from "../lib/http.ts";
+import { limitLogin, reasonOf, request } from "../lib/http.ts";
 
 const API_VERSION_URL = "/b2api/v4/";
 
@@ -49,7 +49,6 @@ const authError = (message: string, why: number | BucketErrorCode): never => {
 
 type Bucket = { id: string; name: string };
 
-// The credentials never change, so once B2 rejects them they stay rejected.
 const isRejected = (e: unknown) => e instanceof BucketError && e.status === 401;
 
 // The requests here produce the token that Http authorizes every other one with,
@@ -62,7 +61,11 @@ async function login(id: string, secret: string): Promise<B2AuthResponse> {
     `https://api.backblazeb2.com${API_VERSION_URL}b2_authorize_account`,
     { headers: { Authorization: "Basic " + derived } },
   );
-  if (!res.ok) authError(`B2 authorize error: ${res.status}`, res.status);
+  if (!res.ok)
+    authError(
+      `B2 authorize error: ${res.status}${await reasonOf(res)}`,
+      res.status,
+    );
   return (await res.json()) as B2AuthResponse;
 }
 
@@ -110,7 +113,7 @@ async function findBucket(data: B2AuthResponse, name: string): Promise<Bucket> {
   );
   if (!res.ok)
     authError(
-      `B2 cannot resolve the bucket "${name}": list buckets failed with ${res.status}`,
+      `B2 cannot resolve the bucket "${name}": list buckets failed with ${res.status}${await reasonOf(res)}`,
       res.status,
     );
   const { buckets } = (await res.json()) as {
@@ -150,11 +153,19 @@ async function authorize(
   };
 }
 
+/** Where to upload. It works for many files, but only one at a time. */
+export interface B2UploadAuth {
+  uploadUrl: string;
+  authorizationToken: string;
+}
+
 export class B2Session {
+  /** The ones that no upload is using. */
+  readonly idle: B2UploadAuth[] = [];
   #id: string;
   #secret: string;
   #name: string;
-  // Null until first used, and again after a login that is worth retrying.
+  // Null until first used, and again after a login that fails.
   #auth: Promise<B2Auth> | null = null;
   // The token currently in use; "" while a login is in flight.
   #token = "";
@@ -165,15 +176,16 @@ export class B2Session {
     this.#name = name;
   }
 
-  #adopt(auth: Promise<B2Auth>): Promise<B2Auth> {
+  #adopt(login: Promise<B2Auth>): Promise<B2Auth> {
+    const auth = limitLogin("B2", login);
     this.#auth = auth;
     // The rejection resurfaces wherever the auth is awaited.
     auth.then(
       (a) => {
         this.#token = a.token;
       },
-      (e) => {
-        if (!isRejected(e)) this.#auth = null;
+      () => {
+        if (this.#auth === auth) this.#auth = null;
       },
     );
     return auth;

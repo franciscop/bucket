@@ -61,6 +61,35 @@ describe("aborting while it logs in", () => {
   });
 });
 
+describe("a login that never answers", () => {
+  restoreFetch();
+  const { setTimeout: wait } = globalThis;
+  afterEach(() => {
+    globalThis.setTimeout = wait;
+  });
+
+  for (const [name, make] of Object.entries(buckets))
+    it(`fails on ${name}, and the next call logs in again`, async () => {
+      globalThis.setTimeout = ((fn: () => void, ms: number) =>
+        wait(fn, ms === 30_000 ? 20 : ms)) as typeof setTimeout;
+      let logins = 0;
+      mockFetch(() => {
+        logins++;
+        return new Promise(() => {});
+      });
+      const file = make().file("a.txt");
+      const errors = await Promise.all([
+        caught(() => file.text()),
+        caught(() => file.info()),
+      ]);
+      for (const err of errors)
+        expect(err).toMatchObject({ code: "NETWORK", provider: name });
+      expect(logins).toBe(1);
+      await caught(() => file.text());
+      expect(logins).toBe(2);
+    });
+});
+
 describe("Azure Managed Identity", () => {
   restoreFetch();
   const KEYS = ["IDENTITY_ENDPOINT", "IDENTITY_HEADER", "AZURE_CLIENT_ID"];
@@ -147,9 +176,35 @@ describe("a login that is refused", () => {
   });
 
   it("is not UNAUTHORIZED while Azure updates its service", async () => {
-    mockFetch(async () => new Response("", { status: 410 }));
-    const err = await caught(() => buckets.Azure().file("a.txt").text());
-    expect(err).toMatchObject({ code: "UNKNOWN", status: 410 });
+    for (const status of [404, 410]) {
+      mockFetch(async () => new Response("", { status }));
+      const err = await caught(() => buckets.Azure().file("a.txt").text());
+      expect(err).toMatchObject({ code: "UNKNOWN", status });
+    }
+    mockFetch(async () => new Response("", { status: 404 }));
+    const err = await caught(() => buckets.GCS().file("a.txt").text());
+    expect(err).toMatchObject({ code: "UNAUTHORIZED", status: 404 });
+  });
+
+  it("gives the reason of Backblaze", async () => {
+    mockFetch(async () =>
+      Response.json({ code: "bad_key", message: "No key" }, { status: 401 }),
+    );
+    const err = await caught(() => buckets.B2().file("a.txt").text());
+    expect(err.message).toBe("B2 authorize error: 401: bad_key, No key");
+  });
+
+  it("names the credentials when there is nothing to log in with", async () => {
+    mockFetch(() => Promise.reject(new TypeError("fetch failed")));
+    for (const [make, option] of [
+      [buckets.GCS, "clientEmail"],
+      [buckets.Azure, "AZURE_KEY"],
+    ] as const) {
+      const err = await caught(() => make().file("a.txt").text());
+      expect(err.code).toBe("NETWORK");
+      expect(err.message).toContain(option);
+      expect(err.cause.message).toContain("fetch failed");
+    }
   });
 });
 

@@ -122,3 +122,40 @@ describe("large uploads to GCS", () => {
     expect(err.message).toContain("after confirming");
   });
 });
+
+describe("small uploads to GCS with metadata", () => {
+  restoreFetch();
+  const options = { metadata: { name: "ñ" } };
+
+  it("separates the parts with something that nobody can guess", async () => {
+    const boundaries = new Set<string>();
+    mockFetch(async (_, init) => {
+      const type = new Headers(init!.headers).get("content-type")!;
+      const boundary = type.split("boundary=")[1];
+      const body = new TextDecoder().decode(
+        init!.body as Uint8Array<ArrayBuffer>,
+      );
+      expect(body.split(`--${boundary}`)).toHaveLength(4);
+      expect(body).toContain('"ñ"');
+      boundaries.add(boundary);
+      return Response.json({});
+    });
+    await file().write("a", options);
+    await file().write("a", options);
+    expect(boundaries.size).toBe(2);
+    for (const boundary of boundaries)
+      expect(boundary).toMatch(/^upload_[0-9a-f-]{36}$/);
+  });
+
+  it("refuses a type with line breaks, of any size", async () => {
+    let sent = 0;
+    mockFetch(async () => (sent++, Response.json({})));
+    const type = "image/png\r\nX-Other: 1";
+    for (const body of ["a", new Uint8Array(9 * MB)])
+      for (const more of [{}, options]) {
+        const err = await caught(() => file().write(body, { type, ...more }));
+        expect(err.code).toBe("INVALID_CONTENT");
+      }
+    expect(sent).toBe(0);
+  });
+});

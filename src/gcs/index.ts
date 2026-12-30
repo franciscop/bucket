@@ -71,7 +71,7 @@ function gcsContext(config: GCSResolved, own: Partial<GCSAuth>): GCSContext {
       own.clientEmail !== undefined || own.privateKey !== undefined;
     if (!config.anonymous || passed) throw err;
   }
-  const token = new TokenCache(() =>
+  const token = new TokenCache("GCS", () =>
     auth ? getAccessToken(auth) : getMetadataToken(),
   );
   return {

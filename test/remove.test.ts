@@ -155,6 +155,36 @@ for (const [name, make] of Object.entries(batched)) {
       expect(failedPaths(err)).toEqual(["f1.txt"]);
     });
 
+    it("tries again only the files that failed for a moment", async () => {
+      const sent: string[][] = [];
+      mockBatched(named(3), (batch) => {
+        sent.push(batch);
+        if (sent.length > 1) return result(batch);
+        return result(
+          ["f0.txt"],
+          [
+            ["f1.txt", "SlowDown"],
+            ["f2.txt", "AccessDenied"],
+          ],
+        );
+      });
+      const err = await caught(() => make().remove(/./));
+      expect(sent).toEqual([named(3), ["f1.txt"]]);
+      expect(paths(err.removed)).toEqual(["f0.txt", "f1.txt"]);
+      expect(failedPaths(err)).toEqual(["f2.txt"]);
+    });
+
+    it("goes on with the next batch when one file keeps failing", async () => {
+      mockBatched(named(1001), (batch) =>
+        batch[0] === "f0.txt"
+          ? result(batch.slice(1), [["f0.txt", "InternalError"]])
+          : result(batch),
+      );
+      const err = await caught(() => make().remove(/./));
+      expect(failedPaths(err)).toEqual(["f0.txt"]);
+      expect(err.removed.length).toBe(1000);
+    }, 15_000);
+
     it("stops when a whole request keeps failing", async () => {
       let requests = 0;
       mockBatched(named(2500), (batch) =>

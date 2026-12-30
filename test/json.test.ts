@@ -75,6 +75,16 @@ describe("writing JSON", () => {
     expect(await file.text()).toBe("old");
   });
 
+  it("keeps the data as it was when calling write() or create()", async () => {
+    const bucket = Memory();
+    const log = [{ a: 1 }];
+    const writes = [bucket.file("a.json").write(log), bucket.create(log)];
+    log[0].a = 2;
+    log.length = 0;
+    for (const file of await Promise.all(writes))
+      expect(await file.text()).toBe('[{"a":1}]');
+  });
+
   it("still refuses objects in a stream", async () => {
     const writer = Memory().file("a.json").writable().getWriter();
     writer.closed.catch(() => {});

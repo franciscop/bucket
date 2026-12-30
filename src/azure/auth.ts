@@ -1,3 +1,4 @@
+import BucketError from "../lib/BucketError.ts";
 import { env } from "../lib/env.ts";
 import { oauthError, request } from "../lib/http.ts";
 
@@ -27,7 +28,14 @@ export async function fetchIdentityToken(
   clientId: string,
 ): Promise<[string, number]> {
   const [url, headers] = tokenRequest(clientId);
-  const res = await request("Azure", "identity token", url, { headers });
+  const res = await request("Azure", "identity token", url, { headers }).catch(
+    (err) => {
+      throw new BucketError(
+        'Azure needs a "key" as an option, AZURE_KEY or AZURE_CONNECTION_STRING in the environment, or a Managed Identity when it runs on Azure',
+        { provider: "Azure", code: "NETWORK", cause: err },
+      );
+    },
+  );
   if (!res.ok)
     throw await oauthError(
       "Azure",
