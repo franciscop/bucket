@@ -96,12 +96,13 @@ describe("trying again", () => {
   });
 
   /** Finishes a large upload, with `answer` for each try. */
-  const finish = async (answer: (n: number) => Response) => {
+  const finish = async (answer: (n: number) => Response, failures = 0) => {
     const count = { finish: 0, cancel: 0 };
     mockFetch(async (url) => {
       if (url.includes("b2_authorize_account")) return Response.json(b2Login());
       if (url.includes("b2_finish_large_file")) return answer(++count.finish);
-      if (url.includes("b2_cancel_large_file")) count.cancel++;
+      if (url.includes("b2_cancel_large_file") && ++count.cancel <= failures)
+        return makeResponse("", 500);
       return Response.json({
         fileId: "f",
         uploadUrl: "https://up.example",
@@ -122,5 +123,10 @@ describe("trying again", () => {
   it("does not repeat one that Backblaze may have finished", async () => {
     const result = await finish(() => makeResponse("", 500));
     expect(result).toEqual({ finish: 1, cancel: 1, status: 500 });
+  });
+
+  it("cancels it again if that fails, or its parts would be billed", async () => {
+    const result = await finish(() => makeResponse("", 500), 1);
+    expect(result).toEqual({ finish: 1, cancel: 2, status: 500 });
   });
 });

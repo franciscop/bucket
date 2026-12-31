@@ -96,9 +96,10 @@ export async function toBody(
   const bytes = asBytes(content);
   if (bytes) return bytes;
   if (content instanceof Blob)
-    return content.size > PART_SIZE
-      ? content.stream()
-      : new Uint8Array(await content.arrayBuffer());
+    // The size of an S3File of Bun is NaN, so it is streamed.
+    return content.size <= PART_SIZE
+      ? new Uint8Array(await content.arrayBuffer())
+      : content.stream();
   if (content instanceof Response) {
     // An error page is never the file that was asked for.
     if (content.status >= 400)

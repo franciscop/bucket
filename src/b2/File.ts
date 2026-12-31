@@ -257,7 +257,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
         const res = await this.#api(
           "b2_cancel_large_file",
           { fileId },
-          { signal: cleanupSignal() },
+          { signal: cleanupSignal(), repeatable: true },
         );
         await readJson(res, this.provider, "b2_cancel_large_file");
       },

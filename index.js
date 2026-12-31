@@ -444,7 +444,7 @@ async function toBody(content) {
   const bytes = asBytes(content);
   if (bytes) return bytes;
   if (content instanceof Blob)
-    return content.size > PART_SIZE ? content.stream() : new Uint8Array(await content.arrayBuffer());
+    return content.size <= PART_SIZE ? new Uint8Array(await content.arrayBuffer()) : content.stream();
   if (content instanceof Response) {
     if (content.status >= 400)
       invalid(`The Response to write failed with a ${content.status}`);
@@ -4429,7 +4429,7 @@ var B2File = class extends BaseFile {
         const res = await this.#api(
           "b2_cancel_large_file",
           { fileId },
-          { signal: cleanupSignal() }
+          { signal: cleanupSignal(), repeatable: true }
         );
         await readJson(res, this.provider, "b2_cancel_large_file");
       }

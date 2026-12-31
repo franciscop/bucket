@@ -152,3 +152,45 @@ it("keeps what was written when the buffer changes later", async () => {
     await bucket.delete(/./);
   }
 });
+
+describe("a file of Bun's own S3 client", () => {
+  restoreFetch();
+
+  it("is streamed, in one upload if small", async () => {
+    const MB = 1 << 20;
+    let size = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(new Uint8Array(size)),
+    });
+    const client = new Bun.S3Client({
+      accessKeyId: "x",
+      secretAccessKey: "y",
+      bucket: "b",
+      endpoint: `http://localhost:${server.port}`,
+    });
+    for (const [length, parts] of [
+      [5, 0],
+      [20 * MB, 3],
+    ]) {
+      size = length;
+      const sent: string[] = [];
+      mockFetch(async (url, init) => {
+        sent.push(
+          `${init?.method}${url.includes("partNumber") ? " part" : ""}`,
+        );
+        return makeResponse(
+          "<CompleteMultipartUploadResult><UploadId>u</UploadId><ETag>e</ETag></CompleteMultipartUploadResult>",
+          200,
+          { etag: "e" },
+        );
+      });
+      const source = client.file("a");
+      source.arrayBuffer = () => Promise.reject(new Error("read at once"));
+      await s3().file("a").write(source);
+      expect(sent.filter((one) => one === "PUT part").length).toBe(parts);
+      if (!parts) expect(sent).toEqual(["PUT"]);
+    }
+    server.stop(true);
+  });
+});
