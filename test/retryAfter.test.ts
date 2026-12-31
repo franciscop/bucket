@@ -62,7 +62,7 @@ describe("Retry-After", () => {
 
   it("adds to a wait that doubles each time", async () => {
     mockFetch(async () => busy());
-    await caught(() => s3().file("a.txt").remove());
+    await caught(() => s3().file("a.txt").delete());
     expect(waits).toHaveLength(2);
     for (const [i, wait] of waits.entries())
       between(wait, 100 * 2 ** i, 300 * 2 ** i + 1);

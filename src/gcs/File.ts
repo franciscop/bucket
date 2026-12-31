@@ -273,7 +273,7 @@ export class GCSFile extends BaseFile<GCSContext> {
   }
 
   protected async _delete(opts?: ReadOptions): Promise<void> {
-    // No `generation` parameter: this removes the path, not a specific
+    // No `generation` parameter: this deletes the path, not a specific
     // generation, so on a versioned bucket the prior ones are kept.
     await this.#http.delete(this.#url, {
       signal: opts?.signal,

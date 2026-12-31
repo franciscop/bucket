@@ -21,7 +21,7 @@ export interface WriteMeta {
 const invalidCache = (cache: unknown): never => {
   throw new BucketError(
     `Invalid cache: ${JSON.stringify(cache)}. Use seconds, a duration like "1h", or a header like "private, max-age=60"`,
-    { code: "INVALID_CONTENT" },
+    { code: "INVALID_OPTIONS" },
   );
 };
 
@@ -49,13 +49,13 @@ export function assertWriteOptions(
     owner,
     options,
     ["type", "cache", "disposition", "metadata", "signal"],
-    "INVALID_CONTENT",
+    "INVALID_OPTIONS",
   );
   for (const key of ["type", "disposition"] as const)
     if (options[key] != null && typeof options[key] !== "string")
       throw new BucketError(
         `The option "${key}" must be a string, got ${typeof options[key]}`,
-        { code: "INVALID_CONTENT" },
+        { code: "INVALID_OPTIONS" },
       );
   // Only here, since a copy keeps the header of the original, whatever it is.
   const header = cacheHeader(options.cache);
@@ -92,7 +92,7 @@ export function writeMeta(
     if (typeof value !== "string")
       throw new BucketError(
         `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
-        { code: "INVALID_CONTENT" },
+        { code: "INVALID_OPTIONS" },
       );
   return {
     type: resolveContentType(path, content, options) ?? null,
@@ -133,7 +133,7 @@ export function assertHeaderSafe(
   if (HEADER_SAFE.test(value)) return;
   throw new BucketError(
     `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,
-    { code: "INVALID_CONTENT" },
+    { code: "INVALID_OPTIONS" },
   );
 }
 
@@ -151,7 +151,7 @@ export function metaHeaders(
     if (!HEADER_NAME.test(k))
       throw new BucketError(
         `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
-        { code: "INVALID_CONTENT" },
+        { code: "INVALID_OPTIONS" },
       );
     assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
   }

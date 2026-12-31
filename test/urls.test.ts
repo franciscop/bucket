@@ -42,13 +42,13 @@ for (const [name, bucket] of Object.entries(buckets)) {
       for (const opts of [{ expiresIn: 60 }, 60, "15min", null])
         for (const method of ["signedUrl", "uploadUrl"] as const) {
           const err = await caught(() => file[method](opts as never));
-          expect(err?.code).toBe("INVALID_CONFIG");
+          expect(err?.code).toBe("INVALID_OPTIONS");
           expect(err.message).toContain(`got ${JSON.stringify(opts)}`);
         }
       const err = await caught(() =>
         file.signedUrl({ expires: null as never }),
       );
-      expect(err?.code).toBe("INVALID_CONFIG");
+      expect(err?.code).toBe("INVALID_OPTIONS");
     });
 
     it("refuses an invalid expires, even when it cannot sign", async () => {
@@ -56,7 +56,7 @@ for (const [name, bucket] of Object.entries(buckets)) {
       for (const expires of ["5 minuts", "", 0, -5, NaN, Infinity])
         for (const method of ["signedUrl", "uploadUrl"] as const) {
           const err = await caught(() => file[method]({ expires }));
-          expect(err?.code).toBe("INVALID_CONFIG");
+          expect(err?.code).toBe("INVALID_OPTIONS");
           expect(err.message).toContain(String(expires));
         }
     });
@@ -72,7 +72,7 @@ for (const [name, bucket] of Object.entries(buckets)) {
         const file = bucket.file("a.txt");
         for (const method of ["signedUrl", "uploadUrl"] as const) {
           const err = await caught(() => file[method]({ expires: "8d" }));
-          expect(err?.code).toBe("INVALID_CONFIG");
+          expect(err?.code).toBe("INVALID_OPTIONS");
           expect(err.message).toContain("7 days");
           // B2 would have to log in first.
           if (name !== "B2") await file[method]({ expires: "7d" });

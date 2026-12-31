@@ -18,7 +18,7 @@ var BucketError = class extends Error {
     this.provider = options.provider;
     this.status = options.status;
     this.code = options.code ?? (options.status === void 0 ? "UNKNOWN" : CODE_BY_STATUS[options.status] ?? "UNKNOWN");
-    for (const key of ["removed", "failed"])
+    for (const key of ["deleted", "failed"])
       if (options[key])
         Object.defineProperty(this, key, {
           value: options[key],
@@ -29,6 +29,7 @@ var BucketError = class extends Error {
 
 // src/lib/env.ts
 var runtime = globalThis;
+var isWorkers = () => globalThis.navigator?.userAgent === "Cloudflare-Workers";
 var env = runtime.Netlify?.env.toObject() ?? globalThis.process?.env ?? {};
 
 // src/lib/config.ts
@@ -114,7 +115,8 @@ function abortError(signal) {
   return err;
 }
 function assertReadOptions(opts) {
-  if (opts != null) assertOptions("This method", opts, ["signal"]);
+  if (opts != null)
+    assertOptions("This method", opts, ["signal"], "INVALID_OPTIONS");
 }
 function checkOptions(opts) {
   assertReadOptions(opts);
@@ -470,9 +472,9 @@ var hide = (target, key, value) => {
 var invalid2 = (got, method) => {
   const describe = got === void 0 ? "no filter" : got === null ? "null" : typeof got === "string" ? `the string ${JSON.stringify(got)}` : `a ${typeof got}`;
   const byName2 = "a RegExp like /\\.tmp$/ to match by name";
-  const hint = got && typeof got === "object" ? "The filter goes first, and the options second." : method === "remove" ? `Use .remove(/./) to empty it, .folder(path) to scope it, or ${byName2}.` : `Use .folder(path) to scope it, or ${byName2}.`;
+  const hint = got && typeof got === "object" ? "The filter goes first, and the options second." : method !== "delete" ? `Use .folder(path) to scope it, or ${byName2}.` : typeof got === "string" && /^[^*]*[^*/]$/.test(got) ? `To delete one file, use .file(${JSON.stringify(got)}).delete()` : `Use ${byName2}, .folder(path) to scope it, or .delete(/./) to empty it.`;
   throw new BucketError(
-    `${method}() ${method === "remove" ? "needs" : "takes"} a RegExp filter, got ${describe}. ${hint}`,
+    `${method}() ${method === "delete" ? "needs" : "takes"} a RegExp filter, got ${describe}. ${hint}`,
     { code: "INVALID_FILTER" }
   );
 };
@@ -482,7 +484,7 @@ function assertFilter(filter, method) {
 }
 function requireFilter(filter) {
   if (filter instanceof RegExp) return;
-  invalid2(filter, "remove");
+  invalid2(filter, "delete");
 }
 
 // src/lib/mimes.ts
@@ -639,7 +641,7 @@ function assertType(type) {
   if (!type?.trim() || type.includes("/") || lookup(mimes_default, bare(type))) return;
   throw new BucketError(
     `Unknown type ${JSON.stringify(type)}. Use a known extension like "png", a full type like "image/png", or add yours to \`mimes\``,
-    { code: "INVALID_CONTENT" }
+    { code: "INVALID_OPTIONS" }
   );
 }
 var PREFERRED = {
@@ -730,7 +732,7 @@ function parse(str) {
 var invalidCache = (cache) => {
   throw new BucketError(
     `Invalid cache: ${JSON.stringify(cache)}. Use seconds, a duration like "1h", or a header like "private, max-age=60"`,
-    { code: "INVALID_CONTENT" }
+    { code: "INVALID_OPTIONS" }
   );
 };
 function cacheHeader(cache) {
@@ -748,13 +750,13 @@ function assertWriteOptions(options, owner = "write()") {
     owner,
     options,
     ["type", "cache", "disposition", "metadata", "signal"],
-    "INVALID_CONTENT"
+    "INVALID_OPTIONS"
   );
   for (const key of ["type", "disposition"])
     if (options[key] != null && typeof options[key] !== "string")
       throw new BucketError(
         `The option "${key}" must be a string, got ${typeof options[key]}`,
-        { code: "INVALID_CONTENT" }
+        { code: "INVALID_OPTIONS" }
       );
   const header = cacheHeader(options.cache);
   const words = header?.match(/([^,"]|"[^"]*"?)+/g) ?? [];
@@ -777,7 +779,7 @@ function writeMeta(path2, options = {}, content) {
     if (typeof value !== "string")
       throw new BucketError(
         `The metadata ${JSON.stringify(key)} must be a string, got ${value === null ? "null" : typeof value}`,
-        { code: "INVALID_CONTENT" }
+        { code: "INVALID_OPTIONS" }
       );
   return {
     type: resolveContentType(path2, content, options) ?? null,
@@ -797,7 +799,7 @@ function assertHeaderSafe(field, value, provider) {
   if (HEADER_SAFE.test(value)) return;
   throw new BucketError(
     `${provider} sends ${field} as an HTTP header, which must be printable ASCII; got ${JSON.stringify(value)}. Encode it first, e.g. with encodeURIComponent().`,
-    { code: "INVALID_CONTENT" }
+    { code: "INVALID_OPTIONS" }
   );
 }
 function metaHeaders(meta, names) {
@@ -810,7 +812,7 @@ function metaHeaders(meta, names) {
     if (!HEADER_NAME.test(k))
       throw new BucketError(
         `${provider} sends each metadata key as an HTTP header name, which cannot be empty or have spaces, accents or most symbols; got ${JSON.stringify(k)}`,
-        { code: "INVALID_CONTENT" }
+        { code: "INVALID_OPTIONS" }
       );
     assertHeaderSafe(`metadata ${JSON.stringify(k)}`, v, provider);
   }
@@ -911,7 +913,7 @@ function scope(prefix, filter) {
 }
 
 // src/lib/BaseBucket.ts
-var MAX_REMOVES = 50;
+var MAX_DELETES = 50;
 var BaseBucket = class {
   constructor(ctx) {
     hide(this, "ctx", ctx);
@@ -928,11 +930,11 @@ var BaseBucket = class {
   }
   /** Deletes the listed files, returning the ones that could not be.
    * Overridden where the provider has a batch delete. */
-  async _removeAll(files, opts) {
+  async _deleteAll(files, opts) {
     const failed = [];
-    await pool(files, MAX_REMOVES, async (file) => {
+    await pool(files, MAX_DELETES, async (file) => {
       try {
-        await file.remove(opts);
+        await file.delete(opts);
       } catch (err) {
         throwIfAborted(opts?.signal);
         failed.push({ file, error: this.failure(err) });
@@ -987,13 +989,13 @@ var BaseBucket = class {
     for await (const page of this.pages(filter, opts)) total += page.length;
     return total;
   }
-  async remove(filter, opts) {
+  async delete(filter, opts) {
     requireFilter(filter);
     checkOptions(opts);
     const files = await this.list(filter, opts);
     if (!files.length) return [];
     const errors = /* @__PURE__ */ new Map();
-    for (const { file, error } of await this._removeAll(files, opts))
+    for (const { file, error } of await this._deleteAll(files, opts))
       errors.set(file, error);
     if (!errors.size) return files;
     const failed = files.filter((file) => errors.has(file)).map((file) => ({ file, error: errors.get(file) }));
@@ -1004,13 +1006,13 @@ var BaseBucket = class {
     const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
     const [{ error: first }] = failed;
     throw new BucketError(
-      `${this.ctx.provider} could not remove ${failed.length} of ${files.length} files: ${names}${more}`,
+      `${this.ctx.provider} could not delete ${failed.length} of ${files.length} files: ${names}${more}`,
       {
         provider: this.ctx.provider,
         code: first.code,
         status: first.status,
         cause: first,
-        removed: files.filter((file) => !errors.has(file)),
+        deleted: files.filter((file) => !errors.has(file)),
         failed
       }
     );
@@ -1145,7 +1147,7 @@ var expiresIn = (opts = {}) => {
   if (!isOptions || Object.keys(opts).some((key) => key !== "expires"))
     throw new BucketError(
       `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
-      { code: "INVALID_CONFIG" }
+      { code: "INVALID_OPTIONS" }
     );
   const { expires = 3600 } = opts;
   const isValid = typeof expires === "number" || typeof expires === "string";
@@ -1154,7 +1156,7 @@ var expiresIn = (opts = {}) => {
     return Math.ceil(seconds);
   const got = typeof expires === "string" ? `"${expires}"` : expires;
   throw new BucketError(`Invalid expires: ${got}`, {
-    code: "INVALID_CONFIG"
+    code: "INVALID_OPTIONS"
   });
 };
 
@@ -1273,10 +1275,13 @@ async function readToken(provider, res) {
     });
   return data;
 }
-var strangeAnswer = (provider, what) => new BucketError(
-  `${provider} ${what} error: the answer is not from ${provider}. Check that the "url" option is the address of its API`,
-  { provider }
-);
+var strangeAnswer = (provider, what) => {
+  const hint = provider === "B2" ? "Check whether a proxy or firewall answers instead" : 'Check that the "url" option is the address of its API';
+  return new BucketError(
+    `${provider} ${what} error: the answer is not from ${provider}. ${hint}`,
+    { provider }
+  );
+};
 var readJson = (res, provider, what) => res.json().catch((err) => {
   if (err instanceof BucketError) throw err;
   throw strangeAnswer(provider, what);
@@ -1479,7 +1484,7 @@ var BaseFile = class _BaseFile {
     await this.at(key).write(this, opts);
   }
   /** Moves this file onto another one of the same provider in a single step,
-   * or returns false to copy it and then remove it. It can be the same file. */
+   * or returns false to copy it and then delete it. It can be the same file. */
   async _move(_dest) {
     return false;
   }
@@ -1663,8 +1668,8 @@ var BaseFile = class _BaseFile {
     await this._copy(key, opts);
     return this.at(key);
   }
-  async remove(opts) {
-    this.assertWhole("remove");
+  async delete(opts) {
+    this.assertWhole("delete");
     checkOptions(opts);
     await this._delete(opts);
     return this;
@@ -1681,12 +1686,12 @@ var BaseFile = class _BaseFile {
         if (!changesInfo(opts)) return dest;
         throw new BucketError(
           "moveTo() cannot change the options of a file that stays in place, use file.write(file, options) instead",
-          { code: "INVALID_CONTENT" }
+          { code: "INVALID_OPTIONS" }
         );
       }
     }
     const moved = await this.copyTo(dest, opts);
-    await this.remove({ signal: opts.signal });
+    await this.delete({ signal: opts.signal });
     return moved;
   }
   async rename(name, opts) {
@@ -1703,10 +1708,6 @@ var BaseFile = class _BaseFile {
       );
     const folder = this.path.slice(0, -this.name.length);
     return this.moveTo(this.at(folder + name), opts);
-  }
-  // Bun-style alias, so muscle memory from Bun's S3File carries over
-  unlink(opts) {
-    return this.remove(opts);
   }
   stream(opts) {
     assertReadOptions(opts);
@@ -2181,10 +2182,17 @@ var TokenCache = class {
   }
   async get() {
     if (this.#value !== null && Date.now() < this.#expiry) return this.#value;
+    if (isWorkers()) return this.#refresh();
     this.#pending ??= this.#refresh().finally(() => {
       this.#pending = null;
     });
     return this.#pending;
+  }
+  /** Forgets the credential, returning it. */
+  clear() {
+    const value = this.#value;
+    this.#value = null;
+    return value;
   }
   async #refresh() {
     const [value, expiry] = await limitLogin(this.#provider, this.#resolve());
@@ -2400,7 +2408,7 @@ async function deleteObjects(files, options) {
   for (const file of files) {
     const code = errors.get(file.path);
     if (deleted.has(file.path) || code === "NoSuchKey") continue;
-    const error = new BucketError(code || "not confirmed as removed", {
+    const error = new BucketError(code || "not confirmed as deleted", {
       provider,
       status: TEMPORARY[code ?? ""],
       code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN"
@@ -2416,7 +2424,7 @@ function assertWeek(provider, seconds) {
   if (seconds > 7 * 24 * 3600)
     throw new BucketError(
       `Invalid expires: ${provider} URLs can last up to 7 days, got ${seconds} seconds`,
-      { code: "INVALID_CONFIG" }
+      { code: "INVALID_OPTIONS" }
     );
 }
 var ordinal = (a, b) => a < b ? -1 : a > b ? 1 : 0;
@@ -2754,7 +2762,7 @@ var S3LikeBucket = class extends BaseBucket {
       next: getTag(xml, "IsTruncated") === "true" ? unescapeXml(getTag(xml, "NextContinuationToken")) : void 0
     };
   }
-  async _removeAll(files, opts) {
+  async _deleteAll(files, opts) {
     const { provider, http } = this.ctx;
     const url = makeUrl(this.ctx);
     const signal = opts?.signal;
@@ -2763,7 +2771,7 @@ var S3LikeBucket = class extends BaseBucket {
     for (let i = 0; i < files.length; i += MAX_DELETE) {
       let left = files.slice(i, i + MAX_DELETE);
       let busy = [];
-      const remove = async () => {
+      const deleteBatch = async () => {
         busy = [];
         const missed = await deleteObjects(left, options);
         busy = missed.filter(({ error }) => isTransient(error));
@@ -2772,7 +2780,7 @@ var S3LikeBucket = class extends BaseBucket {
         if (busy.length) throw busy[0].error;
       };
       try {
-        await retry(remove, { signal });
+        await retry(deleteBatch, { signal });
       } catch (err) {
         throwIfAborted(signal);
         failed.push(...busy);
@@ -3548,7 +3556,7 @@ var GCSInstance = class extends BaseBucket {
       next: data.nextPageToken
     };
   }
-  async _removeAll(files, opts) {
+  async _deleteAll(files, opts) {
     const { http, url } = this.ctx;
     const left = await batchDelete(files, {
       http,
@@ -3562,7 +3570,7 @@ var GCSInstance = class extends BaseBucket {
       }),
       signal: opts?.signal
     });
-    return super._removeAll(left, opts);
+    return super._deleteAll(left, opts);
   }
 };
 function GCS(bucket = env.GCS_BUCKET || "", config = {}) {
@@ -4071,7 +4079,7 @@ var AzureInstance = class extends BaseBucket {
   }
   // A batch also needs permission to write, so whatever it leaves is deleted
   // one by one.
-  async _removeAll(files, opts) {
+  async _deleteAll(files, opts) {
     const { http, authorize: authorize2, url, container } = this.ctx;
     const left = await batchDelete(files, {
       http,
@@ -4084,7 +4092,7 @@ var AzureInstance = class extends BaseBucket {
       }),
       signal: opts?.signal
     });
-    return super._removeAll(left, opts);
+    return super._deleteAll(left, opts);
   }
 };
 function Azure(container = env.AZURE_CONTAINER || "", config = {}) {
@@ -4113,7 +4121,7 @@ async function login(id, secret) {
       `B2 authorize error: ${res.status}${await reasonOf(res)}`,
       res.status
     );
-  return await res.json();
+  return readJson(res, "B2", "authorize");
 }
 function pickBucket(allowed, name) {
   const [first] = allowed;
@@ -4155,7 +4163,7 @@ async function findBucket(data, name) {
       `B2 cannot resolve the bucket "${name}": list buckets failed with ${res.status}${await reasonOf(res)}`,
       res.status
     );
-  const { buckets } = await res.json();
+  const { buckets } = await readJson(res, "B2", "list buckets");
   const found = buckets?.find((b) => b.bucketName === name);
   if (!found)
     return authError(
@@ -4188,45 +4196,42 @@ var B2Session = class {
   #id;
   #secret;
   #name;
-  // Null until first used, and again after a login that fails.
-  #auth = null;
-  // The token currently in use; "" while a login is in flight.
+  // The token currently in use; "" while it is replaced.
   #token = "";
+  // The bucket of a token that expired, to not look for it again.
+  #known = null;
+  #logins = new TokenCache("B2", async () => {
+    const auth = await this.#login();
+    this.#token = auth.token;
+    return [auth, Infinity];
+  });
   constructor(id, secret, name) {
     this.#id = id;
     this.#secret = secret;
     this.#name = name;
   }
-  #adopt(login2) {
-    const auth = limitLogin("B2", login2);
-    this.#auth = auth;
-    auth.then(
-      (a) => {
-        this.#token = a.token;
-      },
-      () => {
-        if (this.#auth === auth) this.#auth = null;
+  async #login() {
+    const known = this.#known;
+    this.#known = null;
+    if (known)
+      try {
+        const { bucketName, bucketId: bucketId2 } = known;
+        return await authorize(this.#id, this.#secret, bucketName, bucketId2);
+      } catch (err) {
+        if (isRejected(err)) throw err;
       }
-    );
-    return auth;
+    return authorize(this.#id, this.#secret, this.#name);
   }
   get() {
-    return this.#auth ?? this.#adopt(authorize(this.#id, this.#secret, this.#name));
+    return this.#logins.get();
   }
   /** Re-authorizes because `token` was rejected as expired. Only the first
    * caller with the current token re-authorizes; every other one, and any
-   * later caller still holding an old token, awaits that same replacement. */
+   * later caller still holding an old token, gets that same replacement. */
   async refresh(token) {
     if (token && token === this.#token) {
       this.#token = "";
-      this.#adopt(
-        this.get().then(
-          (a) => authorize(this.#id, this.#secret, a.bucketName, a.bucketId)
-        ).catch((e) => {
-          if (isRejected(e)) throw e;
-          return authorize(this.#id, this.#secret, this.#name);
-        })
-      );
+      this.#known = this.#logins.clear();
     }
     await this.get();
   }
@@ -4272,7 +4277,7 @@ var B2File = class extends BaseFile {
       tries: 1,
       what: "upload url"
     });
-    return await res.json();
+    return readJson(res, this.provider, "upload url");
   }
   // Uploads to an idle URL or the one that `query` asks for, returning the
   // SHA-1. The URL points to one server, which may be busy, so a failure needs
@@ -4299,7 +4304,7 @@ var B2File = class extends BaseFile {
           what: "upload",
           tries: 1
         });
-        await res.json();
+        await readJson(res, this.provider, "upload");
         idle.push(auth);
       },
       {
@@ -4398,7 +4403,11 @@ var B2File = class extends BaseFile {
           },
           { signal: options.signal }
         );
-        return await res.json();
+        return readJson(
+          res,
+          this.provider,
+          "b2_start_large_file"
+        );
       },
       part: ({ fileId }, n, data) => this.#upload(
         "b2_get_upload_part_url?fileId=" + fileId,
@@ -4414,7 +4423,7 @@ var B2File = class extends BaseFile {
           // With any other failure it may be finished, and B2 would refuse it.
           { signal: options.signal, tries: 5 }
         );
-        await res.json();
+        await readJson(res, this.provider, "b2_finish_large_file");
       },
       abort: async ({ fileId }) => {
         const res = await this.#api(
@@ -4422,7 +4431,7 @@ var B2File = class extends BaseFile {
           { fileId },
           { signal: cleanupSignal() }
         );
-        await res.json();
+        await readJson(res, this.provider, "b2_cancel_large_file");
       }
     };
   }
@@ -4453,7 +4462,7 @@ var B2File = class extends BaseFile {
       },
       { signal: opts.signal, tries: 5, repeatable: true }
     );
-    await res.json();
+    await readJson(res, this.provider, "b2_copy_file");
   }
   // The name can be omitted, so compare the ids. The session is cached.
   async same(other) {
@@ -4489,7 +4498,7 @@ var B2File = class extends BaseFile {
       fileNamePrefix: this.path,
       validDurationInSeconds: seconds
     });
-    const { authorizationToken } = await res.json();
+    const { authorizationToken } = await readJson(res, this.provider, "b2_get_download_authorization");
     return `${await this.#downloadUrl()}?Authorization=${encodeURIComponent(authorizationToken)}`;
   }
 };
@@ -4549,7 +4558,7 @@ var BackblazeInstance = class extends BaseBucket {
   }
   // Only the S3-compatible API deletes in batches. It also hides the files, but
   // it refuses master keys, so whatever it leaves is hidden one by one.
-  async _removeAll(files, opts) {
+  async _deleteAll(files, opts) {
     const { provider, s3: http, session } = this.ctx;
     const { s3Url: url } = await abortable(session.get(), opts?.signal);
     const signal = opts?.signal;
@@ -4568,7 +4577,7 @@ var BackblazeInstance = class extends BaseBucket {
           throwIfAborted(signal);
           batches = isTransient(err);
         }
-      failed.push(...await super._removeAll(left, opts));
+      failed.push(...await super._deleteAll(left, opts));
     }
     return failed;
   }
@@ -4616,7 +4625,7 @@ var MemoryFile = class extends BaseFile {
       size: entry.data.length,
       type: entry.type,
       modified: new Date(entry.modified),
-      // Nothing is versioned here: remove() deletes.
+      // Nothing is versioned here, so a deleted file is gone.
       version: null,
       metadata: { ...entry.metadata },
       ...entry.cache ? { cache: entry.cache } : {},

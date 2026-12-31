@@ -53,7 +53,7 @@ export class MemoryFile extends BaseFile<MemoryContext, null> {
       size: entry.data.length,
       type: entry.type,
       modified: new Date(entry.modified),
-      // Nothing is versioned here: remove() deletes.
+      // Nothing is versioned here, so a deleted file is gone.
       version: null,
       metadata: { ...entry.metadata },
       ...(entry.cache ? { cache: entry.cache } : {}),

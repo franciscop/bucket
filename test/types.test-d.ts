@@ -52,15 +52,14 @@ void file.moveTo("c.txt", { type: "png", disposition: "inline" });
 // @ts-expect-error It only changes the name
 void file.rename("d.txt", { cache: "1h" });
 void file.rename("d.txt", { signal });
-void file.remove({ signal });
-void file.unlink({ signal });
+void file.delete({ signal });
 
 // ── Bucket ──────────────────────────────────────────────────────────────────
 void bucket.info({ signal });
 void bucket.list(/./, { signal });
 void bucket.scan(/./, { signal });
 void bucket.count(/./, { signal });
-void bucket.remove(/./, { signal });
+void bucket.delete(/./, { signal });
 void bucket.create("x", { signal });
 
 // Objects and arrays, also the ones with an interface.

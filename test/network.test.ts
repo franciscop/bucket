@@ -142,5 +142,5 @@ it("aborting a FS stream is ABORTED", async () => {
     expect(`${err?.code} ${err?.name}`).toBe("ABORTED AbortError");
     expect(err).toBeInstanceOf(BucketError);
   }
-  await file.remove();
+  await file.delete();
 });

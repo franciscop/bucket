@@ -2,8 +2,8 @@
 
 import { Readable, Writable } from 'node:stream';
 
-export type BucketErrorCode = "NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN";
-/** A file that `bucket.remove()` could not remove, and why. */
+export type BucketErrorCode = "NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_OPTIONS" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN";
+/** A file that `bucket.delete()` could not delete, and why. */
 export interface FailedFile {
 	file: BucketFile;
 	error: BucketError;
@@ -19,18 +19,18 @@ export interface BucketErrorOptions {
 	code?: BucketErrorCode;
 	/** The underlying error or response that caused this */
 	cause?: unknown;
-	/** Files that a failed `bucket.remove()` did remove */
-	removed?: BucketFile[];
-	/** Files that a failed `bucket.remove()` could not remove */
+	/** Files that a failed `bucket.delete()` did delete */
+	deleted?: BucketFile[];
+	/** Files that a failed `bucket.delete()` could not delete */
 	failed?: FailedFile[];
 }
 export declare class BucketError extends Error {
 	readonly provider?: string;
 	readonly status?: number;
 	readonly code: BucketErrorCode;
-	/** Only on a failed `bucket.remove()`: the files that were removed. */
-	readonly removed?: BucketFile[];
-	/** Only on a failed `bucket.remove()`: the files that were not, and why. */
+	/** Only on a failed `bucket.delete()`: the files that were deleted. */
+	readonly deleted?: BucketFile[];
+	/** Only on a failed `bucket.delete()`: the files that were not, and why. */
 	readonly failed?: FailedFile[];
 	constructor(message: string, options: BucketErrorOptions);
 }
@@ -138,10 +138,8 @@ export interface BucketFile<Read extends string | null = string | null, Write ex
 	 * and on a slice.
 	 */
 	rename(name: string, opts?: ReadOptions): Promise<BucketFile<Read, Write>>;
-	/** Deletes the file, resolving to it. Alias: `unlink()` */
-	remove(opts?: ReadOptions): Promise<this>;
-	/** Alias of `remove()` (Bun `S3File.unlink()`) */
-	unlink(opts?: ReadOptions): Promise<this>;
+	/** Deletes the file, resolving to it. */
+	delete(opts?: ReadOptions): Promise<this>;
 	/**
 	 * A read-only view of a byte range of this file, like `Blob.slice()`:
 	 * `end` is exclusive and defaults to the end of the file, and negative numbers
@@ -187,14 +185,14 @@ export interface Bucket<F extends BucketFile = BucketFile> {
 	scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F>;
 	/**
 	 * Deletes every file matching the filter, returning the deleted files.
-	 * The filter is required and must be a `RegExp`: use `.remove(/./)` to empty
+	 * The filter is required and must be a `RegExp`: use `.delete(/./)` to empty
 	 * the bucket, or `.folder(path)` to scope it first. Anything else throws a
 	 * `BucketError` with code `"INVALID_FILTER"`.
 	 *
-	 * Files already gone count as removed. If any other cannot be removed, it
-	 * still tries the rest and then throws, with `err.removed` and `err.failed`.
+	 * Files already gone count as deleted. If any other cannot be deleted, it
+	 * still tries the rest and then throws, with `err.deleted` and `err.failed`.
 	 */
-	remove(filter: RegExp, opts?: ReadOptions): Promise<F[]>;
+	delete(filter: RegExp, opts?: ReadOptions): Promise<F[]>;
 	/** Returns the number of files matching the optional filter */
 	count(filter?: RegExp, opts?: ReadOptions): Promise<number>;
 	/** Returns a file handle for the given path (does not check existence) */

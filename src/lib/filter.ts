@@ -13,11 +13,13 @@ const invalid = (got: unknown, method: string): never => {
   const hint =
     got && typeof got === "object"
       ? "The filter goes first, and the options second."
-      : method === "remove"
-        ? `Use .remove(/./) to empty it, .folder(path) to scope it, or ${byName}.`
-        : `Use .folder(path) to scope it, or ${byName}.`;
+      : method !== "delete"
+        ? `Use .folder(path) to scope it, or ${byName}.`
+        : typeof got === "string" && /^[^*]*[^*/]$/.test(got)
+          ? `To delete one file, use .file(${JSON.stringify(got)}).delete()`
+          : `Use ${byName}, .folder(path) to scope it, or .delete(/./) to empty it.`;
   throw new BucketError(
-    `${method}() ${method === "remove" ? "needs" : "takes"} a RegExp filter, got ${describe}. ${hint}`,
+    `${method}() ${method === "delete" ? "needs" : "takes"} a RegExp filter, got ${describe}. ${hint}`,
     { code: "INVALID_FILTER" },
   );
 };
@@ -31,9 +33,9 @@ export function assertFilter(
   invalid(filter, method);
 }
 
-/** For remove(), where a filter is mandatory: no argument would delete every
+/** For delete(), where a filter is mandatory: no argument would delete every
  * file, which is too easy to do by accident with an undefined variable. */
 export function requireFilter(filter: unknown): asserts filter is RegExp {
   if (filter instanceof RegExp) return;
-  invalid(filter, "remove");
+  invalid(filter, "delete");
 }

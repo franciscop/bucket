@@ -1,3 +1,4 @@
+import { isWorkers } from "./env.ts";
 import { limitLogin } from "./http.ts";
 
 // Resolves a credential once and holds it until it expires. Lives in the
@@ -17,11 +18,20 @@ export class TokenCache<T> {
 
   async get(): Promise<T> {
     if (this.#value !== null && Date.now() < this.#expiry) return this.#value;
+    // There, a login whose request ends would never finish for the others.
+    if (isWorkers()) return this.#refresh();
     // Concurrent callers share one request; a failed one is not kept.
     this.#pending ??= this.#refresh().finally(() => {
       this.#pending = null;
     });
     return this.#pending;
+  }
+
+  /** Forgets the credential, returning it. */
+  clear(): T | null {
+    const value = this.#value;
+    this.#value = null;
+    return value;
   }
 
   async #refresh(): Promise<T> {

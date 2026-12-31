@@ -50,8 +50,8 @@ describe("listing FS", () => {
       await bucket.file("a.txt").write("x");
       symlinkSync(join(root, "outside"), join(root, "linked", "link"));
       symlinkSync(join(root, "linked"), join(root, "linked", "loop"));
-      const removed = await bucket.remove(/./);
-      expect(removed.map((file) => file.path)).toEqual(["a.txt"]);
+      const deleted = await bucket.delete(/./);
+      expect(deleted.map((file) => file.path)).toEqual(["a.txt"]);
       expect(await outside.count()).toBe(1);
     },
   );

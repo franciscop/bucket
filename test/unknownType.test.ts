@@ -22,7 +22,7 @@ describe("the type of a write", () => {
         () => FS(tmpdir()).file("never.jpg").writable({ type }),
       ]) {
         const err = await caught(write);
-        expect(err.code).toBe("INVALID_CONTENT");
+        expect(err.code).toBe("INVALID_OPTIONS");
         expect(err.message).toContain(JSON.stringify(type));
       }
     expect(await file.text()).toBe("old");

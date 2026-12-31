@@ -1142,7 +1142,7 @@ describe("B2 file().rename()", () => {
   });
 });
 
-describe("B2 bucket.remove()", () => {
+describe("B2 bucket.delete()", () => {
   let originalFetch: typeof fetch;
   beforeEach(() => {
     originalFetch = globalThis.fetch;
@@ -1167,14 +1167,14 @@ describe("B2 bucket.remove()", () => {
       return Promise.resolve(makeResponse(null));
     });
 
-    const deleted = await bucket.remove(/./);
+    const deleted = await bucket.delete(/./);
     expect(deleted.length).toBe(2);
     expect(hidden.sort()).toEqual(["data/world.json", "hello.txt"]);
   });
 
   it("never destroys a version", async () => {
     // b2_delete_file_version would both drop the newest version and uncover
-    // the one before it, which is the opposite of removing a path.
+    // the one before it, which is the opposite of deleting a path.
     const calls: string[] = [];
     const bucket = await makeBucket((url) => {
       const u = url as string;
@@ -1183,7 +1183,7 @@ describe("B2 bucket.remove()", () => {
       if (u.includes("b2_")) calls.push(u.split("b2_").pop()!.split("?")[0]);
       return Promise.resolve(makeResponse("{}"));
     });
-    await bucket.remove(/./);
+    await bucket.delete(/./);
     expect(calls).not.toContain("delete_file_version");
     expect(calls).not.toContain("list_file_versions");
   });
@@ -1207,7 +1207,7 @@ describe("B2 bucket.remove()", () => {
       }
       return Promise.resolve(makeResponse("{}"));
     });
-    const file = await bucket.file("gone.txt").remove();
+    const file = await bucket.file("gone.txt").delete();
     expect(file.path).toBe("gone.txt");
     expect(hides).toBe(1); // one attempt, no retry and no second marker
   });
@@ -1220,7 +1220,7 @@ describe("B2 bucket.remove()", () => {
         );
       return Promise.resolve(makeResponse(null));
     });
-    const deleted = await bucket.remove(/./);
+    const deleted = await bucket.delete(/./);
     expect(deleted).toEqual([]);
   });
 });
@@ -1263,7 +1263,7 @@ describe("B2 file().moveTo()", () => {
     expect(requests.some((r) => r.includes("/upload"))).toBe(true);
     expect(requests.some((r) => r.includes("b2_hide_file"))).toBe(true);
     // The source is hidden, never deleted: a move keeps the history that
-    // removing the same file would have kept.
+    // deleting the same file would have kept.
     expect(requests.some((r) => r.includes("b2_delete_file_version"))).toBe(
       false,
     );
@@ -1329,7 +1329,7 @@ describe("B2 special-character keys and metadata", () => {
         () => null,
         (e: { code?: string }) => e,
       );
-    expect(err?.code).toBe("INVALID_CONTENT");
+    expect(err?.code).toBe("INVALID_OPTIONS");
     expect(seen.length).toBe(before);
   });
 });

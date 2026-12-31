@@ -41,7 +41,7 @@ describe("FileSystem bucket-relative paths", () => {
     await file.write("here");
     const fs = await import("node:fs/promises");
     expect(await fs.readFile(join(ROOT, file.path), "utf-8")).toBe("here");
-    await file.remove();
+    await file.delete();
   });
 
   it("folder('../') climbs back within the root only", () => {
@@ -87,7 +87,7 @@ describe("FileSystem bucket-relative paths", () => {
       e.startsWith(".bucket-"),
     );
     expect(leftovers).toEqual([]);
-    await file.remove();
+    await file.delete();
   });
 
   it("failed whole-body writes are atomic too", async () => {
@@ -109,7 +109,7 @@ describe("FileSystem bucket-relative paths", () => {
       .readdirSync(ROOT)
       .filter((e) => e.startsWith(".bucket-"));
     expect(leftovers).toEqual([]);
-    await file.remove();
+    await file.delete();
   });
 
   it("readers never observe a half-written file during a streaming write", async () => {
@@ -135,7 +135,7 @@ describe("FileSystem bucket-relative paths", () => {
     release();
     await done;
     expect(await file.text()).toBe("after-complete");
-    await file.remove();
+    await file.delete();
   });
 
   // Windows ignores chmod on directories, so the lock cannot be set up there.
@@ -183,7 +183,7 @@ describe("FileSystem bucket-relative paths", () => {
     } catch (err) {
       expect((err as { code?: string }).code).toBe("INVALID_PATH");
     }
-    await src.remove();
+    await src.delete();
   });
 });
 
@@ -208,7 +208,7 @@ describe("FileSystem streaming writes", () => {
       expect((await file.info())!.size).toBe(256 * 64 * 1024);
       await new Promise((r) => setTimeout(r, 10)); // warnings are emitted async
       expect(warnings).not.toContain("MaxListenersExceededWarning");
-      await file.remove();
+      await file.delete();
     } finally {
       process.off("warning", onWarning);
     }
@@ -254,7 +254,7 @@ describe("FileSystem folders are not files", () => {
     expect(await dir.file("sub").info()).toBe(null);
     expect(await dir.file("sub").exists()).toBe(false);
     expect(await child.exists()).toBe(true);
-    await child.remove();
+    await child.delete();
   });
 
   it("reading a folder rejects with NOT_FOUND", async () => {
@@ -265,7 +265,7 @@ describe("FileSystem folders are not files", () => {
     expect(await read(dir.file("sub").slice(0, 1))).toBe("NOT_FOUND");
     // Past the folder's own size, which is always the case on Windows (0)
     expect(await read(dir.file("sub").slice(1e6, 1e6 + 1))).toBe("NOT_FOUND");
-    await child.remove();
+    await child.delete();
   });
 });
 
@@ -284,7 +284,7 @@ describe("FileSystem moving a folder", () => {
       "NOT_FOUND",
     );
     expect(await child.text()).toBe("hi");
-    await child.remove();
+    await child.delete();
   });
 });
 
@@ -292,7 +292,7 @@ describe("FileSystem info() errors", () => {
   it("returns null when a parent in the path is a file", async () => {
     const parent = await bucket.file("info-parent.txt").write("hi");
     expect(await bucket.file("info-parent.txt/child").info()).toBe(null);
-    await parent.remove();
+    await parent.delete();
   });
 
   it("throws anything other than a missing file", async () => {

@@ -65,7 +65,7 @@ describe("FileSystem errors", () => {
           expect(await codeOf(write)).toBe(code);
       } finally {
         promises.rename = rename;
-        await source.remove();
+        await source.delete();
       }
       expect(readdirSync(root).sort()).toEqual(["a.txt", "folder"]);
     });
@@ -77,14 +77,14 @@ describe("FileSystem errors", () => {
     const err = await caught(async () => {
       for await (const _ of stream) controller.abort();
     });
-    await file.remove();
+    await file.delete();
     expect(err.code).toBe("ABORTED");
     expect(err.name).toBe("AbortError");
   });
 
   it("treats a file as a folder with nothing in it", async () => {
     expect(await bucket.folder("a.txt").list()).toEqual([]);
-    await bucket.file("a.txt/x").remove();
+    await bucket.file("a.txt/x").delete();
   });
 });
 
@@ -104,7 +104,7 @@ describe("FileSystem copies", () => {
     }
     expect(await bucket.file("kept.txt").text()).toBe("old");
     expect(readdirSync(root).filter((name) => /\.tmp$/.test(name))).toEqual([]);
-    await bucket.file("kept.txt").remove();
+    await bucket.file("kept.txt").delete();
   });
 
   it("copies over a file, also onto itself", async () => {
@@ -112,7 +112,7 @@ describe("FileSystem copies", () => {
     await bucket.file("a.txt").copyTo("old.txt");
     await bucket.file("old.txt").copyTo("old.txt");
     expect(await bucket.file("old.txt").text()).toBe("hello");
-    await bucket.file("old.txt").remove();
+    await bucket.file("old.txt").delete();
   });
 
   it("never shows a half copied file", async () => {
@@ -131,8 +131,8 @@ describe("FileSystem copies", () => {
     }
     expect(during).toBe("old");
     expect((await bucket.file("dest.txt").info())?.size).toBe(1000);
-    await bucket.file("big.txt").remove();
-    await bucket.file("dest.txt").remove();
+    await bucket.file("big.txt").delete();
+    await bucket.file("dest.txt").delete();
   });
 });
 
@@ -152,7 +152,7 @@ describe.skipIf(process.platform === "win32")("FileSystem permissions", () => {
         await write();
         expect((await promises.stat(path)).mode & 0o777).toBe(mode);
       }
-    await file.remove();
+    await file.delete();
   });
 });
 
@@ -192,9 +192,9 @@ it("refuses metadata that is not text, like the other providers", async () => {
     () => file.write(new Blob(["new"]).stream(), options),
     () => file.writable(options),
   ])
-    expect(await codeOf(write)).toBe("INVALID_CONTENT");
+    expect(await codeOf(write)).toBe("INVALID_OPTIONS");
   expect(await file.text()).toBe("old");
-  await file.remove();
+  await file.delete();
 });
 
 it("fails when the disk does so while closing the file", async () => {
@@ -210,7 +210,7 @@ it("fails when the disk does so while closing the file", async () => {
     fs.close = close;
   }
   expect(await file.text()).toBe("old");
-  await file.remove();
+  await file.delete();
 });
 
 describe("FileSystem slices", () => {
@@ -254,7 +254,7 @@ it.skipIf(process.platform === "win32")(
       const file = await bucket.file("same.txt").write("old");
       await file.write("new");
       expect(await file.text()).toBe("new");
-      await file.remove();
+      await file.delete();
     } finally {
       promises.chmod = chmod;
     }

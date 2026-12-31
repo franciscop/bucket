@@ -116,7 +116,7 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
     };
   }
 
-  protected async _removeAll(files: S3LikeFile[], opts?: ReadOptions) {
+  protected async _deleteAll(files: S3LikeFile[], opts?: ReadOptions) {
     const { provider, http } = this.ctx;
     const url = makeUrl(this.ctx);
     const signal = opts?.signal;
@@ -125,7 +125,7 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
     for (let i = 0; i < files.length; i += MAX_DELETE) {
       let left = files.slice(i, i + MAX_DELETE);
       let busy: FailedFile[] = [];
-      const remove = async () => {
+      const deleteBatch = async () => {
         busy = [];
         const missed = await deleteObjects(left, options);
         busy = missed.filter(({ error }) => isTransient(error));
@@ -134,7 +134,7 @@ export class S3LikeBucket<Type extends string> extends BaseBucket<
         if (busy.length) throw busy[0].error;
       };
       try {
-        await retry(remove, { signal });
+        await retry(deleteBatch, { signal });
       } catch (err) {
         throwIfAborted(signal);
         failed.push(...busy);

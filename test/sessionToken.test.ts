@@ -76,7 +76,7 @@ describe.skipIf(!onEmulators)("S3 temporary (STS) credentials", () => {
     const file = bucketWith(trio.token).file(`sts-${Date.now()}.txt`);
     await file.write("temporary credentials");
     expect(await file.text()).toBe("temporary credentials");
-    await file.remove();
+    await file.delete();
   });
 
   it("is rejected without the token, proving the token is what works", async () => {
@@ -103,7 +103,7 @@ describe.skipIf(!onEmulators)("S3 temporary (STS) credentials", () => {
     const res = await fetch(url!);
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("presigned with a token");
-    await file.remove();
+    await file.delete();
   });
 
   it("presigns an upload URL that the provider actually accepts", async () => {
@@ -113,6 +113,6 @@ describe.skipIf(!onEmulators)("S3 temporary (STS) credentials", () => {
     const res = await fetch(url!, { method: "PUT", body: "uploaded" });
     expect(res.status).toBe(200);
     expect(await file.text()).toBe("uploaded");
-    await file.remove();
+    await file.delete();
   });
 });

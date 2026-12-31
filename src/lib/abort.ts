@@ -27,7 +27,8 @@ export function abortError(signal?: { reason?: unknown }): BucketError {
 
 /** Refuses the options that a method without a body does not have. */
 export function assertReadOptions(opts?: ReadOptions): void {
-  if (opts != null) assertOptions("This method", opts, ["signal"]);
+  if (opts != null)
+    assertOptions("This method", opts, ["signal"], "INVALID_OPTIONS");
 }
 
 /** Throws before doing any work with a wrong option or an aborted signal. */

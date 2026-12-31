@@ -30,9 +30,8 @@ describe("closes the stream that it does not write", () => {
     it(`for ${name}`, async () => {
       const node = new Readable({ read() {} });
       const code = (await caught(() => write(node))).code;
-      expect(code).toBe(
-        name.includes("aborted") ? "ABORTED" : "INVALID_CONTENT",
-      );
+      const expected = name.includes("aborted") ? "ABORTED" : "INVALID_OPTIONS";
+      expect(code).toBe(name === "a slice" ? "INVALID_CONTENT" : expected);
       await new Promise((done) => setTimeout(done, 5));
       expect(node.destroyed).toBe(true);
 
@@ -54,7 +53,7 @@ it("can still answer the request that it refuses", async () => {
   const { port } = server.address() as AddressInfo;
   const url = `http://127.0.0.1:${port}`;
   const res = await fetch(url, { method: "POST", body: "hello" });
-  expect([res.status, await res.text()]).toEqual([415, "INVALID_CONTENT"]);
+  expect([res.status, await res.text()]).toEqual([415, "INVALID_OPTIONS"]);
   server.close();
 });
 

@@ -33,7 +33,7 @@ for (const name of Object.keys(buckets) as (keyof typeof buckets)[])
       for (const run of [
         () => file.text(),
         () => file.write("x"),
-        () => file.remove(),
+        () => file.delete(),
         () => file.write(new Uint8Array(9 * 1024 * 1024)),
       ]) {
         const err = await caught(run);

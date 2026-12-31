@@ -133,10 +133,8 @@ export interface BucketFile<
    * and on a slice.
    */
   rename(name: string, opts?: ReadOptions): Promise<BucketFile<Read, Write>>;
-  /** Deletes the file, resolving to it. Alias: `unlink()` */
-  remove(opts?: ReadOptions): Promise<this>;
-  /** Alias of `remove()` (Bun `S3File.unlink()`) */
-  unlink(opts?: ReadOptions): Promise<this>;
+  /** Deletes the file, resolving to it. */
+  delete(opts?: ReadOptions): Promise<this>;
 
   /**
    * A read-only view of a byte range of this file, like `Blob.slice()`:
@@ -187,14 +185,14 @@ export interface Bucket<F extends BucketFile = BucketFile> {
   scan(filter?: RegExp, opts?: ReadOptions): AsyncGenerator<F>;
   /**
    * Deletes every file matching the filter, returning the deleted files.
-   * The filter is required and must be a `RegExp`: use `.remove(/./)` to empty
+   * The filter is required and must be a `RegExp`: use `.delete(/./)` to empty
    * the bucket, or `.folder(path)` to scope it first. Anything else throws a
    * `BucketError` with code `"INVALID_FILTER"`.
    *
-   * Files already gone count as removed. If any other cannot be removed, it
-   * still tries the rest and then throws, with `err.removed` and `err.failed`.
+   * Files already gone count as deleted. If any other cannot be deleted, it
+   * still tries the rest and then throws, with `err.deleted` and `err.failed`.
    */
-  remove(filter: RegExp, opts?: ReadOptions): Promise<F[]>;
+  delete(filter: RegExp, opts?: ReadOptions): Promise<F[]>;
   /** Returns the number of files matching the optional filter */
   count(filter?: RegExp, opts?: ReadOptions): Promise<number>;
   /** Returns a file handle for the given path (does not check existence) */

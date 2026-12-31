@@ -156,7 +156,7 @@ describe("small uploads to GCS with metadata", () => {
     for (const body of ["a", new Uint8Array(9 * MB)])
       for (const more of [{}, options]) {
         const err = await caught(() => file().write(body, { type, ...more }));
-        expect(err.code).toBe("INVALID_CONTENT");
+        expect(err.code).toBe("INVALID_OPTIONS");
       }
     expect(sent).toBe(0);
   });

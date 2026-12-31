@@ -193,11 +193,17 @@ export async function readToken<T extends { access_token: string }>(
 }
 
 /** The error for a 200 that something else answered, like a web page. */
-export const strangeAnswer = (provider: string, what: string) =>
-  new BucketError(
-    `${provider} ${what} error: the answer is not from ${provider}. Check that the "url" option is the address of its API`,
+export const strangeAnswer = (provider: string, what: string) => {
+  // Backblaze has no "url" option.
+  const hint =
+    provider === "B2"
+      ? "Check whether a proxy or firewall answers instead"
+      : 'Check that the "url" option is the address of its API';
+  return new BucketError(
+    `${provider} ${what} error: the answer is not from ${provider}. ${hint}`,
     { provider },
   );
+};
 
 /** The JSON of an answer, whose parser's error would not say what is wrong. */
 export const readJson = <T>(

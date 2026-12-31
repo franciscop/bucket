@@ -122,7 +122,7 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
 
   // A batch also needs permission to write, so whatever it leaves is deleted
   // one by one.
-  protected async _removeAll(files: AzureFile[], opts?: ReadOptions) {
+  protected async _deleteAll(files: AzureFile[], opts?: ReadOptions) {
     const { http, authorize, url, container } = this.ctx;
     const left = await batchDelete(files, {
       http,
@@ -136,7 +136,7 @@ class AzureInstance extends BaseBucket<AzureContext, AzureFile> {
         }),
       signal: opts?.signal,
     });
-    return super._removeAll(left, opts);
+    return super._deleteAll(left, opts);
   }
 }
 

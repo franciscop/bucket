@@ -103,7 +103,7 @@ describe("the internal methods", () => {
   it("are not on a file or a bucket under a common name", () => {
     const bucket = Memory();
     for (const target of [bucket, bucket.file("a.txt")])
-      for (const name of ["put", "copy", "move", "delete", "removeAll"])
+      for (const name of ["put", "copy", "move", "deleteAll"])
         expect(name in target).toBe(false);
   });
 });

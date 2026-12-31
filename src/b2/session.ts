@@ -6,7 +6,8 @@ import { toBytes } from "../lib/bytes.ts";
 import { toBase64 } from "../lib/webcrypto.ts";
 import BucketError, { type BucketErrorCode } from "../lib/BucketError.ts";
 import { invalidConfig } from "../lib/config.ts";
-import { limitLogin, reasonOf, request } from "../lib/http.ts";
+import { readJson, reasonOf, request } from "../lib/http.ts";
+import { TokenCache } from "../lib/TokenCache.ts";
 
 const API_VERSION_URL = "/b2api/v4/";
 
@@ -66,7 +67,7 @@ async function login(id: string, secret: string): Promise<B2AuthResponse> {
       `B2 authorize error: ${res.status}${await reasonOf(res)}`,
       res.status,
     );
-  return (await res.json()) as B2AuthResponse;
+  return readJson<B2AuthResponse>(res, "B2", "authorize");
 }
 
 /** The bucket to use of the ones that a key is restricted to: the one asked for,
@@ -116,9 +117,9 @@ async function findBucket(data: B2AuthResponse, name: string): Promise<Bucket> {
       `B2 cannot resolve the bucket "${name}": list buckets failed with ${res.status}${await reasonOf(res)}`,
       res.status,
     );
-  const { buckets } = (await res.json()) as {
+  const { buckets } = await readJson<{
     buckets?: { bucketId: string; bucketName: string }[];
-  };
+  }>(res, "B2", "list buckets");
   const found = buckets?.find((b) => b.bucketName === name);
   if (!found)
     return authError(
@@ -165,10 +166,15 @@ export class B2Session {
   #id: string;
   #secret: string;
   #name: string;
-  // Null until first used, and again after a login that fails.
-  #auth: Promise<B2Auth> | null = null;
-  // The token currently in use; "" while a login is in flight.
+  // The token currently in use; "" while it is replaced.
   #token = "";
+  // The bucket of a token that expired, to not look for it again.
+  #known: B2Auth | null = null;
+  #logins = new TokenCache<B2Auth>("B2", async () => {
+    const auth = await this.#login();
+    this.#token = auth.token;
+    return [auth, Infinity];
+  });
 
   constructor(id: string, secret: string, name: string) {
     this.#id = id;
@@ -176,43 +182,30 @@ export class B2Session {
     this.#name = name;
   }
 
-  #adopt(login: Promise<B2Auth>): Promise<B2Auth> {
-    const auth = limitLogin("B2", login);
-    this.#auth = auth;
-    // The rejection resurfaces wherever the auth is awaited.
-    auth.then(
-      (a) => {
-        this.#token = a.token;
-      },
-      () => {
-        if (this.#auth === auth) this.#auth = null;
-      },
-    );
-    return auth;
+  async #login(): Promise<B2Auth> {
+    const known = this.#known;
+    this.#known = null;
+    if (known)
+      try {
+        const { bucketName, bucketId } = known;
+        return await authorize(this.#id, this.#secret, bucketName, bucketId);
+      } catch (err) {
+        if (isRejected(err)) throw err;
+      }
+    return authorize(this.#id, this.#secret, this.#name);
   }
 
   get(): Promise<B2Auth> {
-    return (
-      this.#auth ?? this.#adopt(authorize(this.#id, this.#secret, this.#name))
-    );
+    return this.#logins.get();
   }
 
   /** Re-authorizes because `token` was rejected as expired. Only the first
    * caller with the current token re-authorizes; every other one, and any
-   * later caller still holding an old token, awaits that same replacement. */
+   * later caller still holding an old token, gets that same replacement. */
   async refresh(token: string): Promise<void> {
     if (token && token === this.#token) {
       this.#token = "";
-      this.#adopt(
-        this.get()
-          .then((a) =>
-            authorize(this.#id, this.#secret, a.bucketName, a.bucketId),
-          )
-          .catch((e) => {
-            if (isRejected(e)) throw e;
-            return authorize(this.#id, this.#secret, this.#name);
-          }),
-      );
+      this.#known = this.#logins.clear();
     }
     await this.get();
   }

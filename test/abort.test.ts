@@ -113,18 +113,18 @@ describe("file methods accept a signal", () => {
     }
   });
 
-  it("rejects info(), exists() and remove()", async () => {
+  it("rejects info(), exists() and delete()", async () => {
     const bucket = freshBucket();
     await bucket.file("a.txt").write("x");
 
-    for (const method of ["info", "exists", "remove"] as const) {
+    for (const method of ["info", "exists", "delete"] as const) {
       const file = bucket.file("a.txt");
       const err = await caught(() =>
         (file[method] as Function)({ signal: aborted() }),
       );
       expect(`${method}: ${err?.code}`).toBe(`${method}: ABORTED`);
     }
-    // remove() aborted means the file is still there
+    // delete() aborted means the file is still there
     expect(await bucket.file("a.txt").exists()).toBe(true);
   });
 
@@ -163,7 +163,7 @@ describe("file methods accept a signal", () => {
 });
 
 describe("bucket methods accept a signal", () => {
-  it("rejects list(), count() and remove()", async () => {
+  it("rejects list(), count() and delete()", async () => {
     const bucket = freshBucket();
     await bucket.file("a.txt").write("x");
 
@@ -174,9 +174,9 @@ describe("bucket methods accept a signal", () => {
       (await caught(() => bucket.count(undefined, { signal: aborted() }))).code,
     ).toBe("ABORTED");
     expect(
-      (await caught(() => bucket.remove(/./, { signal: aborted() }))).code,
+      (await caught(() => bucket.delete(/./, { signal: aborted() }))).code,
     ).toBe("ABORTED");
-    // The aborted remove() deleted nothing
+    // The aborted delete() deleted nothing
     expect(await bucket.count()).toBe(1);
   });
 
@@ -340,7 +340,7 @@ describe("every provider honours a signal", () => {
     expect(calls).toBe(0);
   });
 
-  it("rejects listings and removes on every provider", async () => {
+  it("rejects listings and deletes on every provider", async () => {
     globalThis.fetch = (() =>
       Promise.resolve(new Response("nope"))) as unknown as typeof fetch;
 
@@ -348,9 +348,9 @@ describe("every provider honours a signal", () => {
       for (const run of [
         () => bucket.list(undefined, { signal: aborted() }),
         () => bucket.count(undefined, { signal: aborted() }),
-        () => bucket.remove(/./, { signal: aborted() }),
+        () => bucket.delete(/./, { signal: aborted() }),
         () => bucket.scan(undefined, { signal: aborted() }),
-        () => bucket.file("a.txt").remove({ signal: aborted() }),
+        () => bucket.file("a.txt").delete({ signal: aborted() }),
         () => bucket.file("a.txt").info({ signal: aborted() }),
         () => bucket.file("a.txt").write("x", { signal: aborted() }),
       ]) {
@@ -421,7 +421,7 @@ describe("aborting a writable that is waiting for data", () => {
     }
   });
 
-  it("removes the temporary file on FS", async () => {
+  it("deletes the temporary file on FS", async () => {
     const bucket = freshBucket();
     const dir = dirs.at(-1)!;
     const controller = new AbortController();

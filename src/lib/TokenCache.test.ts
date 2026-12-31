@@ -13,6 +13,28 @@ describe("TokenCache", () => {
     expect(calls).toBe(1);
   });
 
+  it("does not wait for the login of another request on Workers", async () => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, "navigator")!;
+    Object.defineProperty(globalThis, "navigator", {
+      value: { userAgent: "Cloudflare-Workers" },
+      configurable: true,
+    });
+    try {
+      let calls = 0;
+      const cache = new TokenCache("TEST", async () => {
+        // The request that started it ended, so it never settles.
+        if (++calls === 1) await new Promise(() => {});
+        return [`token-${calls}`, Date.now() + 60_000];
+      });
+      void cache.get();
+      expect(await cache.get()).toBe("token-2");
+      expect(await cache.get()).toBe("token-2");
+      expect(calls).toBe(2);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", before);
+    }
+  });
+
   it("tries again after a failure and once expired", async () => {
     let calls = 0;
     const cache = new TokenCache("TEST", async () => {

@@ -66,7 +66,7 @@ describe("the errors of a service", () => {
       Azure: Azure("c", { account: "a", key: "eA==", url: "" }),
       B2: B2("b", { id: "x", secret: "y" }),
     }))
-      for (const run of [() => bucket.list(), () => bucket.remove(/./)]) {
+      for (const run of [() => bucket.list(), () => bucket.delete(/./)]) {
         const err = await caught(run);
         expect(err).toBeInstanceOf(BucketError);
         expect(err.message).toContain(`the answer is not from ${name}`);
@@ -76,6 +76,38 @@ describe("the errors of a service", () => {
     const err = await caught(() => s3().file("a").moveTo("b"));
     expect(err.message).toContain("the answer is not from S3");
     expect(sent).toEqual(["PUT"]);
+  });
+
+  it("explains a web page instead of any answer of Backblaze", async () => {
+    const large = new Uint8Array(20 << 20);
+    const uploadUrl = "https://up.example.com/x";
+    const answers: Record<string, unknown> = {
+      b2_authorize_account: b2Login(),
+      b2_get_upload_url: { uploadUrl, authorizationToken: "t" },
+      b2_get_upload_part_url: { uploadUrl, authorizationToken: "t" },
+      b2_start_large_file: { fileId: "f" },
+      "up.example.com": {},
+    };
+    const file = () => B2("b", { id: "x", secret: "y" }).file("a");
+    for (const [page, run] of [
+      ["b2_authorize_account", () => file().text()],
+      ["b2_get_upload_url", () => file().write("x")],
+      ["up.example.com", () => file().write("x")],
+      ["b2_start_large_file", () => file().write(large)],
+      ["b2_finish_large_file", () => file().write(large)],
+      ["b2_copy_file", () => file().copyTo("c")],
+      ["b2_get_download_authorization", () => file().signedUrl()],
+    ] as const) {
+      mockFetch(async (url) => {
+        const name = Object.keys(answers).find((one) => url.includes(one));
+        if (name && name !== page) return Response.json(answers[name]);
+        return makeResponse("<!doctype html>", 200, { "x-bz-file-id": "f" });
+      });
+      const err = await caught(run);
+      expect(err).toBeInstanceOf(BucketError);
+      expect(err.message).toContain("the answer is not from B2");
+      expect(err.message).not.toContain('"url"');
+    }
   });
 
   it("does not list the folders of Azure as files", async () => {
@@ -91,7 +123,7 @@ describe("the errors of a service", () => {
     const bucket = Azure("c", { account: "a", key: "eA==", url: "" });
     expect((await bucket.list()).map((f) => f.path)).toEqual(["photos/a.jpg"]);
     expect(await bucket.count()).toBe(1);
-    await bucket.remove(/./);
+    await bucket.delete(/./);
     expect(deleted).toEqual(["/c/photos/a.jpg"]);
   });
 

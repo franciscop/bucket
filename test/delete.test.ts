@@ -1,4 +1,4 @@
-// What a bulk remove() does when some of the files cannot be removed.
+// What a bulk delete() does when some of the files cannot be deleted.
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,31 +42,31 @@ const listing = (names: string[]) =>
     .join("") +
   "</EnumerationResults></ListBucketResult>";
 
-/** Lists `names`, and answers each single-file delete with `remove(name)`. */
+/** Lists `names`, and answers each single-file delete with `answer(name)`. */
 function mockPerFile(
   names: string[],
-  remove: (name: string) => Response | Promise<Response>,
+  answer: (name: string) => Response | Promise<Response>,
 ) {
   mockFetch(async (url, init) => {
     if (url.includes("b2_authorize_account")) return json(b2Login());
     if (url.includes("b2_list_file_names"))
       return json({ files: names.map((fileName) => ({ fileName })) });
     if (url.includes("b2_hide_file"))
-      return remove(JSON.parse(String(init?.body)).fileName);
+      return answer(JSON.parse(String(init?.body)).fileName);
     if (init?.method === "DELETE")
-      return remove(new URL(url).pathname.split("/").pop()!);
+      return answer(new URL(url).pathname.split("/").pop()!);
     if (url.includes("googleapis"))
       return json({ items: names.map((name) => ({ name })) });
     return makeResponse(listing(names));
   });
 }
 
-/** Lists `names`, and answers each batch delete with `remove(batch)`. */
-function mockBatched(names: string[], remove: (batch: string[]) => Response) {
+/** Lists `names`, and answers each batch delete with `answer(batch)`. */
+function mockBatched(names: string[], answer: (batch: string[]) => Response) {
   mockFetch(async (_url, init) => {
     if (init?.method !== "POST") return makeResponse(listing(names));
     const body = String(init?.body);
-    return remove([...body.matchAll(/<Key>(.*?)<\/Key>/g)].map((m) => m[1]));
+    return answer([...body.matchAll(/<Key>(.*?)<\/Key>/g)].map((m) => m[1]));
   });
 }
 
@@ -81,7 +81,7 @@ const result = (deleted: string[], errors: [string, string][] = []) =>
   );
 
 for (const [name, make] of Object.entries(perFile)) {
-  describe(`${name} bucket.remove() with failures`, () => {
+  describe(`${name} bucket.delete() with failures`, () => {
     restoreFetch();
 
     it("tries every file, then throws with both lists", async () => {
@@ -90,21 +90,21 @@ for (const [name, make] of Object.entries(perFile)) {
         tried.push(file);
         return file === "f1.txt" ? json({}, 403) : json({});
       });
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(err).toBeInstanceOf(BucketError);
       expect(err.code).toBe("FORBIDDEN");
       expect(err.message).toContain(
-        "could not remove 1 of 4 files: f1.txt (FORBIDDEN)",
+        "could not delete 1 of 4 files: f1.txt (FORBIDDEN)",
       );
       expect(tried.sort()).toEqual(named(4));
-      expect(paths(err.removed)).toEqual(["f0.txt", "f2.txt", "f3.txt"]);
+      expect(paths(err.deleted)).toEqual(["f0.txt", "f2.txt", "f3.txt"]);
       expect(failedPaths(err)).toEqual(["f1.txt"]);
       expect(err.failed[0].error.code).toBe("FORBIDDEN");
     });
 
-    it("counts a file already gone as removed", async () => {
+    it("counts a file already gone as deleted", async () => {
       mockPerFile(named(2), () => json({ code: "no_such_file" }, 404));
-      expect(paths(await make().remove(/./))).toEqual(named(2));
+      expect(paths(await make().delete(/./))).toEqual(named(2));
     });
 
     it("throws ABORTED when aborted", async () => {
@@ -114,7 +114,7 @@ for (const [name, make] of Object.entries(perFile)) {
         return json({});
       });
       const err = await caught(() =>
-        make().remove(/./, { signal: controller.signal }),
+        make().delete(/./, { signal: controller.signal }),
       );
       expect(err.code).toBe("ABORTED");
     });
@@ -122,7 +122,7 @@ for (const [name, make] of Object.entries(perFile)) {
 }
 
 for (const [name, make] of Object.entries(batched)) {
-  describe(`${name} bucket.remove() with failures`, () => {
+  describe(`${name} bucket.delete() with failures`, () => {
     restoreFetch();
 
     it("tries every batch, then throws with both lists", async () => {
@@ -134,27 +134,27 @@ for (const [name, make] of Object.entries(batched)) {
           ? result(rest, [[first, "AccessDenied"]])
           : result(batch);
       });
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(sizes).toEqual([1000, 1000, 500]);
       expect(err.code).toBe("FORBIDDEN");
       expect(err.message).toBe(
-        `${name} could not remove 1 of 2500 files: f0.txt (FORBIDDEN)`,
+        `${name} could not delete 1 of 2500 files: f0.txt (FORBIDDEN)`,
       );
-      expect(err.removed.length).toBe(2499);
+      expect(err.deleted.length).toBe(2499);
       expect(failedPaths(err)).toEqual(["f0.txt"]);
     });
 
-    it("counts a file already gone as removed", async () => {
+    it("counts a file already gone as deleted", async () => {
       mockBatched(named(2), () =>
         result(["f0.txt"], [["f1.txt", "NoSuchKey"]]),
       );
-      expect(paths(await make().remove(/./))).toEqual(named(2));
+      expect(paths(await make().delete(/./))).toEqual(named(2));
     });
 
-    it("does not count a file missing from the answer as removed", async () => {
+    it("does not count a file missing from the answer as deleted", async () => {
       mockBatched(named(2), () => result(["f0.txt"]));
-      const err = await caught(() => make().remove(/./));
-      expect(paths(err.removed)).toEqual(["f0.txt"]);
+      const err = await caught(() => make().delete(/./));
+      expect(paths(err.deleted)).toEqual(["f0.txt"]);
       expect(failedPaths(err)).toEqual(["f1.txt"]);
     });
 
@@ -171,9 +171,9 @@ for (const [name, make] of Object.entries(batched)) {
           ],
         );
       });
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(sent).toEqual([named(3), ["f1.txt"]]);
-      expect(paths(err.removed)).toEqual(["f0.txt", "f1.txt"]);
+      expect(paths(err.deleted)).toEqual(["f0.txt", "f1.txt"]);
       expect(failedPaths(err)).toEqual(["f2.txt"]);
     });
 
@@ -183,9 +183,9 @@ for (const [name, make] of Object.entries(batched)) {
           ? result(batch.slice(1), [["f0.txt", "InternalError"]])
           : result(batch),
       );
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(failedPaths(err)).toEqual(["f0.txt"]);
-      expect(err.removed.length).toBe(1000);
+      expect(err.deleted.length).toBe(1000);
     }, 15_000);
 
     it("stops when a whole request keeps failing", async () => {
@@ -193,10 +193,10 @@ for (const [name, make] of Object.entries(batched)) {
       mockBatched(named(2500), (batch) =>
         ++requests === 1 ? result(batch) : makeResponse("", 503),
       );
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(requests).toBe(1 + 5);
       expect(err.status).toBe(503);
-      expect(err.removed.length).toBe(1000);
+      expect(err.deleted.length).toBe(1000);
       expect(err.failed.length).toBe(1500);
       expect(err.message).toContain("and 1495 more");
     });
@@ -208,17 +208,17 @@ for (const [name, make] of Object.entries(batched)) {
           ? result(batch.slice(1), [["f0.txt", "AccessDenied"]])
           : makeResponse("", 403),
       );
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(requests).toBe(2);
       expect(failedPaths(err)).toEqual(["f0.txt", ...named(1500).slice(1000)]);
-      expect(err.removed.length).toBe(999);
+      expect(err.deleted.length).toBe(999);
     });
 
     it("wraps a lost connection", async () => {
       mockBatched(named(2), () => {
         throw new TypeError("fetch failed");
       });
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(err).toBeInstanceOf(BucketError);
       expect(err.code).toBe("NETWORK");
       expect(err.cause.message).toContain("fetch failed");
@@ -228,7 +228,7 @@ for (const [name, make] of Object.entries(batched)) {
 
     it("keeps the credentials out of a serialized error", async () => {
       mockBatched(named(2), () => result(["f0.txt"]));
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(JSON.stringify(err)).not.toContain("my-secret");
     });
   });
@@ -236,16 +236,16 @@ for (const [name, make] of Object.entries(batched)) {
 
 // Windows has no such permissions, and root ignores them.
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-  "FS bucket.remove() throws with both lists",
+  "FS bucket.delete() throws with both lists",
   async () => {
-    const root = mkdtempSync(join(tmpdir(), "bucket-remove-"));
+    const root = mkdtempSync(join(tmpdir(), "bucket-delete-"));
     try {
       const bucket = FS(root);
       await bucket.file("a.txt").write("a");
       await bucket.file("locked/b.txt").write("b");
       chmodSync(join(root, "locked"), 0o555);
-      const err = await caught(() => bucket.remove(/./));
-      expect(paths(err.removed)).toEqual(["a.txt"]);
+      const err = await caught(() => bucket.delete(/./));
+      expect(paths(err.deleted)).toEqual(["a.txt"]);
       expect(failedPaths(err)).toEqual(["locked/b.txt"]);
       expect(await bucket.file("locked/b.txt").exists()).toBe(true);
     } finally {

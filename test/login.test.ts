@@ -30,7 +30,7 @@ describe("aborting while it logs in", () => {
         caught(() => bucket.file("a.txt").text({ signal })),
         caught(() => bucket.file("a.txt").info({ signal })),
         caught(() => bucket.file("a.txt").write("x", { signal })),
-        caught(() => bucket.file("a.txt").remove({ signal })),
+        caught(() => bucket.file("a.txt").delete({ signal })),
         caught(() => bucket.list(undefined, { signal })),
       ]);
       expect(errors.map((err) => err?.code)).toEqual(

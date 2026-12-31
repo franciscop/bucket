@@ -47,12 +47,12 @@ const onBunny = (process.env.AWS_ENDPOINT_URL ?? "").includes("bunnycdn.com");
 const testFile = (ext = "txt"): string =>
   `test${Math.floor(Math.random() * 100000)}.${ext}`;
 
-const removeTestFiles = async (
+const deleteTestFiles = async (
   bucket: (typeof buckets)[string]["bucket"],
 ): Promise<void> => {
   try {
-    // bucket.remove() batches deletes into one request on S3/R2.
-    await bucket.remove(/test[^.]*\..*/);
+    // bucket.delete() batches deletes into one request on S3/R2.
+    await bucket.delete(/test[^.]*\..*/);
   } catch (_) {}
 };
 
@@ -70,18 +70,18 @@ const seedBucket = async (
 const unseedBucket = async (
   bucket: (typeof buckets)[string]["bucket"],
 ): Promise<void> => {
-  await Promise.all(FIXTURES.map((path) => bucket.file(path).remove()));
+  await Promise.all(FIXTURES.map((path) => bucket.file(path).delete()));
 };
 
 for (const [name, { bucket }] of Object.entries(buckets)) {
   describe(name, () => {
     beforeAll(async () => {
       await bucket.info(); // Warm up (auth, etc.)
-      await removeTestFiles(bucket); // clear leftovers from an interrupted run
+      await deleteTestFiles(bucket); // clear leftovers from an interrupted run
       await seedBucket(bucket);
     });
     afterAll(async () => {
-      await removeTestFiles(bucket); // don't litter real buckets with test files
+      await deleteTestFiles(bucket); // don't litter real buckets with test files
       await unseedBucket(bucket);
     });
 
@@ -121,7 +121,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       // and the S3/R2 batch delete body) and must be percent-encoded in
       // signed S3-style URLs, so they must round-trip end to end.
       it.skipIf(name === "S3" && onBunny)(
-        "round-trips names with & < > ' through list() and remove()",
+        "round-trips names with & < > ' through list() and delete()",
         async () => {
           // Windows forbids "<" and ">" in file names, so FS there tests the rest.
           const special =
@@ -135,7 +135,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           const names = (await bucket.list()).map((f) => f.name);
           expect(names).toContain(fname);
 
-          const deleted = await bucket.remove(/-a&<?b>?'\.txt$/);
+          const deleted = await bucket.delete(/-a&<?b>?'\.txt$/);
           expect(deleted.map((f) => f.name)).toContain(fname);
           expect(await bucket.file(fname).exists()).toBe(false);
         },
@@ -154,14 +154,14 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       };
 
       it.skipIf(name === "S3" && onBunny)(
-        "round-trips through write, read, info, list and remove",
+        "round-trips through write, read, info, list and delete",
         async () => {
           const name = odd();
           await bucket.file(name).write("odd");
           expect(await bucket.file(name).text()).toBe("odd");
           expect((await bucket.file(name).info())!.size).toBe(3);
           expect((await bucket.list()).map((f) => f.name)).toContain(name);
-          await bucket.file(name).remove();
+          await bucket.file(name).delete();
           expect(await bucket.file(name).exists()).toBe(false);
         },
       );
@@ -170,8 +170,8 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const src = await bucket.file(odd()).write("copied");
         const dst = await src.copyTo(odd());
         expect(await dst.text()).toBe("copied");
-        await src.remove();
-        await dst.remove();
+        await src.delete();
+        await dst.delete();
       });
 
       it("lists a folder whose name has spaces and symbols", async () => {
@@ -180,7 +180,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         );
         await folder.file("a.txt").write("x");
         expect((await folder.list()).map((f) => f.name)).toEqual(["a.txt"]);
-        await folder.file("a.txt").remove();
+        await folder.file("a.txt").delete();
       });
 
       it("serves such a key through its signed URL", async () => {
@@ -191,7 +191,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           expect(`${bucket.type} ${res.status}`).toBe(`${bucket.type} 200`);
           expect(await res.text()).toBe("signed");
         }
-        await file.remove();
+        await file.delete();
       });
 
       it("accepts an upload through such a key's upload URL", async () => {
@@ -206,7 +206,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         });
         expect(`${bucket.type} ${res.status}`).toMatch(/ 20[01]$/);
         expect(await file.text()).toBe("uploaded");
-        await file.remove();
+        await file.delete();
       });
     });
 
@@ -372,7 +372,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const empty = testFile("txt");
         await bucket.file(empty).write("");
         expect(await bucket.file(empty).slice(0, 10).text()).toBe("");
-        await bucket.file(empty).remove();
+        await bucket.file(empty).delete();
       });
 
       it("still throws for a missing file", async () => {
@@ -447,14 +447,13 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await dest.exists()).toBe(false);
       });
 
-      it("cannot be written or removed, keeping the file", async () => {
+      it("cannot be written or deleted, keeping the file", async () => {
         const slice = bucket.file(name).slice(2, 5);
         for (const change of [
           async () => slice.write("x"),
           async () => slice.writable(),
           async () => slice.nodeWritable(),
-          async () => slice.remove(),
-          async () => slice.unlink(),
+          async () => slice.delete(),
           async () => bucket.file(name).copyTo(slice),
         ])
           await expect(change()).rejects.toMatchObject({
@@ -684,7 +683,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           const file = await bucket.file(testFile()).write("a,b", { type });
           const expected = bucket.type === "FS" ? "text/plain" : "text/csv";
           expect((await file.info())!.type).toBe(expected);
-          await file.remove();
+          await file.delete();
         }
       });
     });
@@ -697,7 +696,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       ] as const) {
         const file = await bucket.file(testFile(ext)).write("x", options);
         expect((await file.info())!.type).toBeNull();
-        await file.remove();
+        await file.delete();
       }
     });
 
@@ -722,7 +721,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           expect(await file.text()).toBe(expected);
           await pipeline(Readable.from(parts), file.nodeWritable());
           expect(await file.text()).toBe(expected);
-          await file.remove();
+          await file.delete();
         }
       });
 
@@ -734,7 +733,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         stream.end("IQ==", "base64");
         await finished(stream);
         expect([...(await file.bytes())]).toEqual([0x68, 0x69, 0xe9, 0x21]);
-        await file.remove();
+        await file.delete();
       });
 
       it("keeps every byte of a stream with chunks of any size", async () => {
@@ -744,7 +743,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           await file.write(chunkStream(chunks));
           const data = Buffer.from(await file.bytes());
           expect(data.equals(Buffer.concat(chunks))).toBe(true);
-          await file.remove();
+          await file.delete();
         }
       });
 
@@ -793,7 +792,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await at(16 * 1024 * 1024)).toBe(16 * 1024 * 1024);
         expect(await at(size - 4)).toBe(size - 4);
 
-        await bucket.file(name).remove();
+        await bucket.file(name).delete();
       }, 120000);
 
       it("an erroring source after escalation cleans up the session", async () => {
@@ -849,7 +848,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const file = await bucket.file(name).write("chained");
         expect(file.path).toBe(name);
         expect(await file.text()).toBe("chained");
-        await file.remove();
+        await file.delete();
       });
 
       it("copyTo() resolves to the copy, moveTo() to the moved file", async () => {
@@ -867,7 +866,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await moved.text()).toBe("returned");
         expect(await bucket.file(b).exists()).toBe(false);
 
-        await Promise.all([src.remove(), moved.remove()]);
+        await Promise.all([src.delete(), moved.delete()]);
       });
 
       it("copyTo('folder/') resolves to the file inside the folder", async () => {
@@ -876,7 +875,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const copy = await src.copyTo("nested/");
         expect(copy.path).toBe("nested/" + name);
         expect(await copy.text()).toBe("in-folder");
-        await Promise.all([src.remove(), copy.remove()]);
+        await Promise.all([src.delete(), copy.delete()]);
       });
 
       it("copyTo(file) resolves to the destination file", async () => {
@@ -885,7 +884,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const written = await src.copyTo(dest);
         expect(written.path).toBe(dest.path);
         expect(await written.text()).toBe("cross");
-        await Promise.all([src.remove(), dest.remove()]);
+        await Promise.all([src.delete(), dest.delete()]);
       });
 
       it("rename() resolves to the renamed file", async () => {
@@ -896,15 +895,15 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const out = await src.rename(b);
         expect(out.path).toBe("nested/" + b);
         expect(await out.text()).toBe("renamed");
-        await out.remove();
+        await out.delete();
       });
 
-      it("remove() resolves to the file it deleted", async () => {
+      it("delete() resolves to the file it deleted", async () => {
         const name = testFile();
         const file = await bucket.file(name).write("bye");
-        const removed = await file.remove();
-        expect(removed.path).toBe(name);
-        expect(await removed.exists()).toBe(false);
+        const deleted = await file.delete();
+        expect(deleted.path).toBe(name);
+        expect(await deleted.exists()).toBe(false);
       });
     });
 
@@ -916,7 +915,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(file.name).toMatch(/^[A-Za-z0-9]{21}$/);
         expect(file.path).toBe(file.name);
         expect(await file.text()).toBe("generated");
-        await file.remove();
+        await file.delete();
       });
 
       it("never reuses a name", async () => {
@@ -926,14 +925,14 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           bucket.create("c"),
         ]);
         expect(new Set(files.map((f) => f.path)).size).toBe(3);
-        await Promise.all(files.map((f) => f.remove()));
+        await Promise.all(files.map((f) => f.delete()));
       });
 
       it("creates inside the folder it is called on", async () => {
         const file = await bucket.folder("nested").create("scoped");
         expect(file.path).toMatch(/^nested\/[A-Za-z0-9]{21}$/);
         expect(await file.text()).toBe("scoped");
-        await file.remove();
+        await file.delete();
       });
 
       it("keeps the extension of a named body, and passes options through", async () => {
@@ -946,7 +945,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         if (bucket.type !== "FS") {
           expect(info!.metadata.from).toBe("create");
         }
-        await file.remove();
+        await file.delete();
       });
 
       it("keeps the extension when copying another file in", async () => {
@@ -954,13 +953,13 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const file = await bucket.create(source);
         expect(file.name).toMatch(/\.csv$/);
         expect(await file.text()).toBe("a,b");
-        await Promise.all([source.remove(), file.remove()]);
+        await Promise.all([source.delete(), file.delete()]);
       });
 
       it("has no extension when the body carries no name", async () => {
         const file = await bucket.create(Buffer.from("raw"));
         expect(file.name).toMatch(/^[A-Za-z0-9]{21}$/);
-        await file.remove();
+        await file.delete();
       });
 
       it("takes the extension from the type, as a mime type or extension", async () => {
@@ -978,23 +977,23 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(fromExt.name).toMatch(/\.json$/);
         expect((await fromExt.info())!.type).toBe("application/json");
 
-        await Promise.all([fromMime.remove(), fromExt.remove()]);
+        await Promise.all([fromMime.delete(), fromExt.delete()]);
       });
     });
 
-    // ── Removal ───────────────────────────────────────────────────────────────
+    // ── Deletion ───────────────────────────────────────────────────────────────
 
-    describe("remove() makes the path stop resolving", () => {
+    describe("delete() makes the path stop resolving", () => {
       it("the file no longer exists", async () => {
         const file = await bucket.file(testFile()).write("bye");
         expect(await file.exists()).toBe(true);
-        await file.remove();
+        await file.delete();
         expect(await file.exists()).toBe(false);
       });
 
       it("reads throw NOT_FOUND", async () => {
         const file = await bucket.file(testFile()).write("bye");
-        await file.remove();
+        await file.delete();
         for (const read of [
           () => file.text(),
           () => file.json(),
@@ -1013,7 +1012,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
 
       it("info() is null", async () => {
         const file = await bucket.file(testFile()).write("bye");
-        await file.remove();
+        await file.delete();
         expect(await file.info()).toBeNull();
       });
 
@@ -1021,7 +1020,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         const name = testFile();
         const file = await bucket.file(name).write("bye");
         const before = await bucket.count();
-        await file.remove();
+        await file.delete();
 
         expect((await bucket.list()).map((f) => f.path)).not.toContain(name);
         expect(await bucket.count()).toBe(before - 1);
@@ -1030,27 +1029,27 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(scanned).not.toContain(name);
       });
 
-      it("removing twice does not throw", async () => {
+      it("deleting twice does not throw", async () => {
         const file = await bucket.file(testFile()).write("bye");
-        await file.remove();
-        await file.remove(); // no second marker, no error
+        await file.delete();
+        await file.delete(); // no second marker, no error
         expect(await file.exists()).toBe(false);
       });
 
-      it("removing a path that never existed does not throw", async () => {
+      it("deleting a path that never existed does not throw", async () => {
         const file = bucket.file(`never-existed-${testFile()}`);
-        const removed = await file.remove();
-        expect(removed.path).toBe(file.path);
+        const deleted = await file.delete();
+        expect(deleted.path).toBe(file.path);
       });
 
-      it("resolves to the file it removed", async () => {
+      it("resolves to the file it deleted", async () => {
         const name = testFile();
         const file = await bucket.file(name).write("bye");
-        const removed = await file.remove();
-        expect(removed.path).toBe(name);
+        const deleted = await file.delete();
+        expect(deleted.path).toBe(name);
       });
 
-      it("a folder's remove() only touches that folder", async () => {
+      it("a folder's delete() only touches that folder", async () => {
         const dir = `rm-${Math.floor(Math.random() * 100000)}`;
         const outside = await bucket.file(testFile()).write("keep");
         const folder = bucket.folder(dir);
@@ -1058,11 +1057,11 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         await folder.file("deep/b.txt").write("x");
         expect(await folder.count()).toBe(2);
 
-        const removed = await folder.remove(/./);
-        expect(removed.length).toBe(2);
+        const deleted = await folder.delete(/./);
+        expect(deleted.length).toBe(2);
         expect(await folder.count()).toBe(0);
         expect(await outside.exists()).toBe(true);
-        await outside.remove();
+        await outside.delete();
       });
     });
 
@@ -1111,7 +1110,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await bucket.file(dstPath).text()).toBe("move-content");
       });
 
-      it("removes the original", async () => {
+      it("deletes the original", async () => {
         const src = bucket.file(testFile());
         await src.write("will-move");
         const srcPath = src.path;
@@ -1144,7 +1143,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(await bucket.file(newName).text()).toBe("rename-content");
       });
 
-      it("removes the original name", async () => {
+      it("deletes the original name", async () => {
         const src = bucket.file(testFile());
         await src.write("will-rename");
         const srcPath = src.path;
@@ -1186,21 +1185,14 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       });
     });
 
-    // ── file.remove() ─────────────────────────────────────────────────────────
+    // ── file.delete() ─────────────────────────────────────────────────────────
 
-    describe("file.remove()", () => {
-      it("removes the file so it no longer exists", async () => {
+    describe("file.delete()", () => {
+      it("deletes the file so it no longer exists", async () => {
         const file = bucket.file(testFile());
-        await file.write("to be removed");
+        await file.write("to be deleted");
         expect(await file.exists()).toBe(true);
-        await file.remove();
-        expect(await file.exists()).toBe(false);
-      });
-
-      it("unlink() removes the file (alias of remove)", async () => {
-        const file = bucket.file(testFile());
-        await file.write("via unlink");
-        await file.unlink();
+        await file.delete();
         expect(await file.exists()).toBe(false);
       });
     });
@@ -1210,7 +1202,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
     describe("count()", () => {
       // These assert exact counts, so they need a clean slate; other describes
       // tolerate leftover test files (they use unique names and >= assertions).
-      beforeEach(() => removeTestFiles(bucket));
+      beforeEach(() => deleteTestFiles(bucket));
 
       it("returns 0 when no test files exist", async () => {
         expect(await bucket.count(/^test[^/]*\./)).toBe(0);
@@ -1230,14 +1222,14 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       });
     });
 
-    // ── Bucket.remove() ───────────────────────────────────────────────────────
+    // ── Bucket.delete() ───────────────────────────────────────────────────────
 
-    describe("Bucket.remove()", () => {
-      it("removes all files matching a filter", async () => {
+    describe("Bucket.delete()", () => {
+      it("deletes all files matching a filter", async () => {
         await bucket.file(testFile("txt")).write("a");
         await bucket.file(testFile("txt")).write("b");
         await bucket.file(testFile("jpg")).write("c");
-        await bucket.remove(/^test[^/]*\.txt$/);
+        await bucket.delete(/^test[^/]*\.txt$/);
         expect(await bucket.count(/^test[^/]*\.txt$/)).toBe(0);
         expect(await bucket.count(/^test[^/]*\.jpg$/)).toBeGreaterThanOrEqual(
           1,
@@ -1247,13 +1239,13 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
       it("returns the list of deleted files", async () => {
         await bucket.file(testFile("txt")).write("x");
         await bucket.file(testFile("txt")).write("y");
-        const deleted = await bucket.remove(/^test[^/]*\.txt$/);
+        const deleted = await bucket.delete(/^test[^/]*\.txt$/);
         expect(deleted.length).toBeGreaterThanOrEqual(2);
         expect(deleted.every((f) => f.name.endsWith(".txt"))).toBe(true);
       });
 
       it("returns an empty array when nothing matches", async () => {
-        const deleted = await bucket.remove(/^test[^/]*\.nonexistent$/);
+        const deleted = await bucket.delete(/^test[^/]*\.nonexistent$/);
         expect(deleted).toEqual([]);
       });
     });
@@ -1520,7 +1512,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         expect(`${bucket.type} ${res.status}`).toMatch(/ 20[01]$/);
         const copy = await src.copyTo(testFile("txt"), { cache: "1h" });
         expect(await copy.text()).toBe("compressed");
-        await src.remove();
+        await src.delete();
       });
 
       it("rejects non-ASCII metadata where it travels as headers", async () => {
@@ -1533,7 +1525,7 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
           );
         if (["S3", "R2", "Azure", "B2"].includes(bucket.type)) {
           expect(`${bucket.type} ${err?.code}`).toBe(
-            `${bucket.type} INVALID_CONTENT`,
+            `${bucket.type} INVALID_OPTIONS`,
           );
           expect(err?.message).toContain('"note"');
           expect(await file.exists()).toBe(false);
@@ -1555,17 +1547,17 @@ for (const [name, { bucket }] of Object.entries(buckets)) {
         await src.copyTo(dst);
         expect(await dst.text()).toBe("payload");
         expect(await src.exists()).toBe(true);
-        await dst.remove();
+        await dst.delete();
       });
 
-      it("moveTo(file) writes to the destination and removes the original", async () => {
+      it("moveTo(file) writes to the destination and deletes the original", async () => {
         const src = bucket.file(testFile("txt"));
         await src.write("payload");
         const dst = bucket.file("moved-" + testFile("txt"));
         await src.moveTo(dst);
         expect(await dst.text()).toBe("payload");
         expect(await src.exists()).toBe(false);
-        await dst.remove();
+        await dst.delete();
       });
     });
 

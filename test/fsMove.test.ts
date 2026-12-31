@@ -32,7 +32,7 @@ describe("a move to another disk", () => {
   });
   afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-  it("copies the file and then removes it", async () => {
+  it("copies the file and then deletes it", async () => {
     await one.file("a.txt").moveTo(two.file("b.txt"));
     expect(await two.file("b.txt").text()).toBe("new");
     expect(existsSync(source)).toBe(false);

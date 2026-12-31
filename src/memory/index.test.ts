@@ -198,7 +198,7 @@ describe("Memory errors match the other providers", () => {
 
   it("throws INVALID_FILTER like every other bucket", async () => {
     const bucket = Memory();
-    expect(await codeOf(() => bucket.remove(undefined as never))).toBe(
+    expect(await codeOf(() => bucket.delete(undefined as never))).toBe(
       "INVALID_FILTER",
     );
     expect(await codeOf(() => bucket.list("x" as never))).toBe(
@@ -218,16 +218,16 @@ describe("Memory errors match the other providers", () => {
     for (const run of [
       () => bucket.file("a.txt").text({ signal }),
       () => bucket.file("a.txt").info({ signal }),
-      () => bucket.file("a.txt").remove({ signal }),
+      () => bucket.file("a.txt").delete({ signal }),
       () => bucket.file("b.txt").write("x", { signal }),
       () => bucket.list(undefined, { signal }),
       () => bucket.count(undefined, { signal }),
-      () => bucket.remove(/./, { signal }),
+      () => bucket.delete(/./, { signal }),
       () => bucket.scan(undefined, { signal }),
     ]) {
       expect(await codeOf(run)).toBe("ABORTED");
     }
-    // The aborted remove() deleted nothing
+    // The aborted delete() deleted nothing
     expect(await bucket.count()).toBe(1);
   });
 });

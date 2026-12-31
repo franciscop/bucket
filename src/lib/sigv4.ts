@@ -14,7 +14,7 @@ export function assertWeek(provider: string, seconds: number): void {
   if (seconds > 7 * 24 * 3600)
     throw new BucketError(
       `Invalid expires: ${provider} URLs can last up to 7 days, got ${seconds} seconds`,
-      { code: "INVALID_CONFIG" },
+      { code: "INVALID_OPTIONS" },
     );
 }
 

@@ -20,7 +20,7 @@ for (const [name, bucket] of Object.entries({
   Memory: Memory(),
 })) {
   describe(name, () => {
-    it("writes, reads, lists and removes", async () => {
+    it("writes, reads, lists and deletes", async () => {
       const file = await bucket.file("basic/a.json").write('{"a":1}');
       assert.equal(await file.text(), '{"a":1}');
       assert.deepEqual(await file.json(), { a: 1 });
@@ -32,7 +32,7 @@ for (const [name, bucket] of Object.entries({
         (await folder.list()).map((f) => f.path),
         ["basic/a.json"],
       );
-      await folder.remove(/./);
+      await folder.delete(/./);
       assert.equal(await file.exists(), false);
       await assert.rejects(file.text(), { code: "NOT_FOUND" });
     });

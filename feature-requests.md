@@ -9,4 +9,4 @@ await bucket.file("photos/a.jpg").write(data);
 await bucket.list(); // only photos/a.jpg, without photos
 ```
 
-`.scan()`, `.count()` and `.remove()` should skip the folders as well.
+`.scan()`, `.count()` and `.delete()` should skip the folders as well.

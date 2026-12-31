@@ -10,7 +10,7 @@ import { escapeXml, extractTags, getTag, unescapeXml } from "../lib/xml.ts";
 export const MAX_DELETE = 1000;
 
 /** Deletes up to MAX_DELETE files in one request, returning the ones that were
- * not removed. Rejects when the request itself fails. */
+ * not deleted. Rejects when the request itself fails. */
 export default async function deleteObjects(
   files: BucketFile[],
   options: { provider: string; http: Http; url: string; signal?: AbortSignal },
@@ -38,7 +38,7 @@ export default async function deleteObjects(
   for (const file of files) {
     const code = errors.get(file.path);
     if (deleted.has(file.path) || code === "NoSuchKey") continue;
-    const error = new BucketError(code || "not confirmed as removed", {
+    const error = new BucketError(code || "not confirmed as deleted", {
       provider,
       status: TEMPORARY[code ?? ""],
       code: code === "AccessDenied" ? "FORBIDDEN" : "UNKNOWN",

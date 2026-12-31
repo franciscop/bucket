@@ -304,7 +304,7 @@ describe("S3 file().write()", () => {
   });
 });
 
-describe("S3 file().remove()", () => {
+describe("S3 file().delete()", () => {
   let originalFetch: typeof fetch;
 
   beforeEach(() => {
@@ -323,27 +323,27 @@ describe("S3 file().remove()", () => {
       return Promise.resolve(makeResponse(null, 204));
     });
 
-    await bucket.file("hello.txt").remove();
+    await bucket.file("hello.txt").delete();
     expect(capturedMethod).toBe("DELETE");
   });
 
   it("accepts 204 No Content as success", async () => {
     const bucket = S3(TEST_BUCKET, TEST_CONFIG);
     mockFetch(() => Promise.resolve(makeResponse(null, 204)));
-    const removed = await bucket.file("hello.txt").remove();
-    expect(removed.path).toBe("hello.txt");
+    const deleted = await bucket.file("hello.txt").delete();
+    expect(deleted.path).toBe("hello.txt");
   });
 
   it("throws on error responses", async () => {
     const bucket = S3(TEST_BUCKET, TEST_CONFIG);
     mockFetch(() => Promise.resolve(makeResponse(null, 403)));
-    await expect(bucket.file("hello.txt").remove()).rejects.toThrow(
+    await expect(bucket.file("hello.txt").delete()).rejects.toThrow(
       "S3 DELETE error: 403",
     );
   });
 });
 
-describe("S3 bucket.remove()", () => {
+describe("S3 bucket.delete()", () => {
   let originalFetch: typeof fetch;
 
   beforeEach(() => {
@@ -366,7 +366,7 @@ describe("S3 bucket.remove()", () => {
       return Promise.resolve(makeResponse(deleted));
     });
 
-    const deleted = await bucket.remove(/./);
+    const deleted = await bucket.delete(/./);
     const deleteReq = requests.find((r) => r.url.includes("delete="));
     expect(deleteReq).toBeDefined();
     expect(deleted.length).toBe(2);
@@ -383,7 +383,7 @@ describe("S3 bucket.remove()", () => {
       return Promise.resolve(makeResponse(deleted));
     });
 
-    const deleted = await bucket.remove(/./);
+    const deleted = await bucket.delete(/./);
     expect(deleted.map((f) => f.path)).toEqual([
       "hello.txt",
       "data/world.json",
@@ -395,7 +395,7 @@ describe("S3 bucket.remove()", () => {
     const emptyXml = `<?xml version="1.0"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`;
     mockFetch(() => Promise.resolve(makeResponse(emptyXml)));
 
-    const deleted = await bucket.remove(/\.nonexistent$/);
+    const deleted = await bucket.delete(/\.nonexistent$/);
     expect(deleted).toEqual([]);
   });
 
@@ -422,7 +422,7 @@ describe("S3 bucket.remove()", () => {
       return Promise.resolve(makeResponse(deletedXml));
     });
 
-    const deleted = await bucket.remove(/./);
+    const deleted = await bucket.delete(/./);
     expect(deleted.length).toBe(2);
   });
 });

@@ -55,7 +55,7 @@ for (const [name, make] of Object.entries(buckets))
           () => file.write("private"),
           () => file.text(),
           () => file.copyTo("b.txt"),
-          () => file.remove(),
+          () => file.delete(),
           () => make(url).list(),
         ]) {
           const err = await caught(run);

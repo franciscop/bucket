@@ -146,7 +146,7 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
     };
   }
 
-  protected async _removeAll(files: GCSFile[], opts?: ReadOptions) {
+  protected async _deleteAll(files: GCSFile[], opts?: ReadOptions) {
     const { http, url } = this.ctx;
     const left = await batchDelete(files, {
       http,
@@ -161,7 +161,7 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
       signal: opts?.signal,
     });
     // Also the ones that failed for a moment, since these are retried.
-    return super._removeAll(left, opts);
+    return super._deleteAll(left, opts);
   }
 }
 

@@ -9,7 +9,7 @@ export const expiresIn = (opts: UrlOptions = {}): number => {
   if (!isOptions || Object.keys(opts).some((key) => key !== "expires"))
     throw new BucketError(
       `Expected options like { expires: "15min" }, got ${JSON.stringify(opts)}`,
-      { code: "INVALID_CONFIG" },
+      { code: "INVALID_OPTIONS" },
     );
   const { expires = 3600 } = opts;
   const isValid = typeof expires === "number" || typeof expires === "string";
@@ -19,6 +19,6 @@ export const expiresIn = (opts: UrlOptions = {}): number => {
     return Math.ceil(seconds);
   const got = typeof expires === "string" ? `"${expires}"` : expires;
   throw new BucketError(`Invalid expires: ${got}`, {
-    code: "INVALID_CONFIG",
+    code: "INVALID_OPTIONS",
   });
 };

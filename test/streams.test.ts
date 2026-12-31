@@ -52,11 +52,11 @@ describe("FS files", () => {
     expect(await new Response(stream).text()).toBe("new");
   });
 
-  it("leave a folder alone when removing its path", async () => {
+  it("leave a folder alone when deleting its path", async () => {
     const bucket = FileSystem(root);
     await bucket.file("folder/a.txt").write("x");
-    await bucket.file("folder").remove();
-    await bucket.file("folder/a.txt/b.txt").remove();
+    await bucket.file("folder").delete();
+    await bucket.file("folder/a.txt/b.txt").delete();
     expect(existsSync(join(root, "folder/a.txt"))).toBe(true);
   });
 });
@@ -149,6 +149,6 @@ it("keeps what was written when the buffer changes later", async () => {
     const copy = await file.copyTo("b.txt");
     (await copy.bytes()).fill(65);
     expect(await copy.text()).toBe("hello");
-    await bucket.remove(/./);
+    await bucket.delete(/./);
   }
 });

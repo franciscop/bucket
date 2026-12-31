@@ -220,7 +220,7 @@ export class S3LikeFile extends BaseFile<S3Context, string> {
   }
 
   protected async _delete(opts?: ReadOptions): Promise<void> {
-    // Already gone is success: removing a path twice is a no-op
+    // Already gone is success: deleting a path twice is a no-op
     await this.#http.delete(this.#url(this.path), {
       signal: opts?.signal,
       ok: [404, 204],

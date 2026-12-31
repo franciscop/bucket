@@ -149,7 +149,7 @@ Every bucket instance has the same methods:
 - [`.list(filter?)`](#list): return the list of all files in the bucket.
 - [`.scan(filter?)`](#scan): async generator that lazily yields files (streams pages).
 - [`.count(filter?)`](#count): return the Number of items in the bucket.
-- [`.remove(filter)`](#remove): delete all files matching the filter, returning them.
+- [`.delete(filter)`](#delete): delete all files matching the filter, returning them.
 - [`.folder(path)`](#folder): a Bucket scoped to a path prefix (see below).
 - [`.file(path)`](#file): creates a BucketFile instance for the given path.
 - [`.create(body, options?)`](#create): writes the body under a random file name.
@@ -182,7 +182,7 @@ await bucket.list();
 await bucket.list(/\.jpe?g$/);
 ```
 
-Only files are listed, not folders. That includes the empty objects ending in `/` that some services and dashboards create for a folder, which `.scan()`, `.count()` and `.remove()` skip as well.
+Only files are listed, not folders. That includes the empty objects ending in `/` that some services and dashboards create for a folder, which `.scan()`, `.count()` and `.delete()` skip as well.
 
 Accepts an optional `RegExp` to filter by pattern; to scope to a path prefix, use [`.folder()`](#folder), whose filters match below the folder. The `path` of each file always starts at the root of the bucket, so to find it again use `bucket.file(path)`, not the `.file()` of the folder.
 
@@ -248,37 +248,37 @@ console.log(`There are ${images} images`);
 
 - [`.list(filter?)`](#list): the matching files themselves.
 
-### .remove()
+### .delete()
 
 Deletes every file matching the filter, returning the deleted files:
 
 ```js
-await bucket.remove(/\.tmp$/);
-await bucket.remove(/./); // empties the bucket
+await bucket.delete(/\.tmp$/);
+await bucket.delete(/./); // empties the bucket
 ```
 
 The filter is required and must be a `RegExp`. Anything else, including no
 argument at all and a plain string, throws a `BucketError` with code
 `"INVALID_FILTER"` before a single request is made. This is deliberate: an
-`undefined` variable can never silently become "delete everything", and strings
-stay free to mean something narrower later.
+`undefined` variable can never silently become "delete everything". For a single
+file, use [`file.delete()`](#filedelete).
 
 Scope it to a folder instead of writing the prefix into the pattern:
 
 ```js
-const deleted = await bucket.folder("cache").remove(/./); // everything under cache/
-console.log(`removed ${deleted.length} files`);
+const deleted = await bucket.folder("cache").delete(/./); // everything under cache/
+console.log(`deleted ${deleted.length} files`);
 ```
 
-When it resolves, every file it matched is gone, including any that someone else deleted in the meantime. If some cannot be removed, for example because of their permissions, it still tries the rest and then throws a `BucketError` with both lists:
+When it resolves, every file it matched is gone, including any that someone else deleted in the meantime. If some cannot be deleted, for example because of their permissions, it still tries the rest and then throws a `BucketError` with both lists:
 
 ```js
 try {
-  await bucket.folder("cache").remove(/./);
+  await bucket.folder("cache").delete(/./);
 } catch (err) {
   if (!(err instanceof BucketError)) throw err;
-  err.message; // "S3 could not remove 2 of 40 files: cache/a.txt (FORBIDDEN), ..."
-  err.removed; // the files that are gone: BucketFile[]
+  err.message; // "S3 could not delete 2 of 40 files: cache/a.txt (FORBIDDEN), ..."
+  err.deleted; // the files that are gone: BucketFile[]
   err.failed; // the ones that are not: { file, error }[]
 }
 ```
@@ -289,19 +289,19 @@ It deletes up to 1000 files per request on S3, R2 and Backblaze, 256 on Azure an
 
 Some credentials cannot send these larger requests: the master key on Backblaze, and those without permission to write on Azure. With them it deletes each file in its own request, which is slower for a large folder.
 
-Removing is about the path, not the bytes. Afterwards the path stops resolving
+Deleting is about the path, not the bytes. Afterwards the path stops resolving
 everywhere: `.exists()` is `false`, reads throw `NOT_FOUND`, `.info()` is
-`null`, and it is gone from `.list()`, `.scan()` and `.count()`. Removing the
+`null`, and it is gone from `.list()`, `.scan()` and `.count()`. Deleting the
 same path twice is a no-op, not an error.
 
-On a versioned bucket the earlier versions are kept, so removal is reversible
+On a versioned bucket the earlier versions are kept, so deleting is reversible
 and keeps costing storage until a lifecycle rule expires them. Backblaze B2 is
-always versioned: `.remove()` hides the file rather than deleting a version,
+always versioned: `.delete()` hides the file rather than deleting a version,
 which stops the path resolving without uncovering the version before it.
 
 #### Related methods
 
-- [`file.remove()`](#fileremove): delete a single file.
+- [`file.delete()`](#filedelete): delete a single file.
 
 ### .folder()
 
@@ -312,7 +312,7 @@ bucket.folder("public");
 bucket.folder("public/css").folder("../"); // the parent folder, "public"
 ```
 
-It behaves like any other bucket, but it only sees that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.remove()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder(".")` is the same folder, `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`. So does an empty name, since an empty variable would otherwise open the parent folder.
+It behaves like any other bucket, but it only sees that folder: `.file()` resolves names inside it, and `.list()`, `.count()`, `.delete()`, and iteration only see files within it. Folders nest, and the prefix is normalized (`"./public/"` and `"public"` are equivalent). `folder(".")` is the same folder, `folder("../")` navigates to the parent folder and `folder("/")` returns to the bucket root; navigation is bounded by the bucket root, so a path that would climb above it throws a `BucketError` with code `"INVALID_PATH"`. So does an empty name, since an empty variable would otherwise open the parent folder.
 
 ```js
 const assets = bucket.folder("public");
@@ -423,7 +423,7 @@ The file handle, returned by [`bucket.file()`](#file) and as every item of [`lis
   - `.copyTo(path)`: creates a duplicate of the file with a different name.
   - `.moveTo(path)`: moves the file to a different location.
   - `.rename(name)`: renames the file within the same folder.
-  - `.remove()`: deletes the file (alias: `.unlink()`).
+  - `.delete()`: deletes the file.
   - `.writable()`: returns a web `WritableStream`.
   - `.nodeWritable()`: returns a Node.js `Writable` stream.
 
@@ -578,7 +578,7 @@ Counting from the end needs the size of the file, so reading those slices from a
 const head = await bucket.file("big.csv").slice(0, 1024).bytes();
 ```
 
-Methods that change the file (`.write()`, `.writable()`, `.nodeWritable()`, `.moveTo()`, `.rename()` and `.remove()`) throw a `BucketError` with code `"INVALID_CONTENT"` on a slice. So do `.signedUrl()`, `.uploadUrl()` and `.publicUrl()`, since a URL always gives access to the whole file. To save a slice as a new file, use `.copyTo()`:
+Methods that change the file (`.write()`, `.writable()`, `.nodeWritable()`, `.moveTo()`, `.rename()` and `.delete()`) throw a `BucketError` with code `"INVALID_CONTENT"` on a slice. So do `.signedUrl()`, `.uploadUrl()` and `.publicUrl()`, since a URL always gives access to the whole file. To save a slice as a new file, use `.copyTo()`:
 
 ```js
 await bucket.file("big.csv").slice(0, 1024).copyTo("preview.csv");
@@ -651,7 +651,7 @@ A `Response` with a 4xx or 5xx status also throws `"INVALID_CONTENT"`, instead o
 
 A stream can only be read once. A `Response` or Node.js stream that was already read, for example by a body parser, also throws `"INVALID_CONTENT"`. This cannot be detected on a web stream, which would be stored as an empty file. If the write fails, the stream is closed, so you cannot use it again.
 
-Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent). An extension that is not [in the list](#file-types), like a mistyped `"jpgg"`, throws a `BucketError` with code `"INVALID_CONTENT"`. Full types are used as they are, and the name of the file can have any extension. An option that does not exist, like `contentType`, throws `"INVALID_CONTENT"` as well:
+Intermediate directories are created automatically. **Content-type** is inferred from the file extension (e.g. `.jpg` → `image/jpeg`, `.json` → `application/json`). You can override it and set other metadata through the optional second argument, where `type` takes either a MIME type or an extension (`"image/png"`, `"png"` and `".png"` are equivalent). An extension that is not [in the list](#file-types), like a mistyped `"jpgg"`, throws a `BucketError` with code `"INVALID_OPTIONS"`. Full types are used as they are, and the name of the file can have any extension. An option that does not exist, like `contentType`, throws `"INVALID_OPTIONS"` as well:
 
 | Option        | Type                     | Description                                                                |
 | ------------- | ------------------------ | -------------------------------------------------------------------------- |
@@ -730,26 +730,26 @@ published.path; // "published/doc.md"
 
 #### Related methods
 
-- [`.moveTo(path)`](#filemovetopath): same, removing the original.
+- [`.moveTo(path)`](#filemovetopath): same, deleting the original.
 - [`.rename(name)`](#filerenamename): change only the name.
 
 ### file.moveTo(path)
 
-Moves the file to a new path, removing the original, and resolves to the moved file:
+Moves the file to a new path, deleting the original, and resolves to the moved file:
 
 ```js
 await file.moveTo("photos/avatar.jpg");
 await file.moveTo(otherBucket.file("avatar.jpg")); // into another bucket
 ```
 
-The destination follows the same rules as [`copyTo()`](#filecopytopath), takes the same options, and also replaces a file that is already there. The options cannot change for a file that stays in the same path, which throws `"INVALID_CONTENT"`.
+The destination follows the same rules as [`copyTo()`](#filecopytopath), takes the same options, and also replaces a file that is already there. The options cannot change for a file that stays in the same path, which throws `"INVALID_OPTIONS"`.
 
 ```js
 const avatar = await bucket.file("tmp/upload.jpg").moveTo("photos/avatar.jpg");
 avatar.path; // "photos/avatar.jpg"
 ```
 
-A move is a copy followed by a [`remove()`](#fileremove) of the source, so on a versioned bucket it leaves the source path's history behind exactly as a plain remove would. The bytes live at the new path and the old path stops resolving, but its earlier versions stay until a lifecycle rule expires them. On the filesystem it is a single atomic rename instead, with nothing left behind.
+A move is a copy followed by a [`delete()`](#filedelete) of the source, so on a versioned bucket it leaves the source path's history behind exactly as a plain delete would. The bytes live at the new path and the old path stops resolving, but its earlier versions stay until a lifecycle rule expires them. On the filesystem it is a single atomic rename instead, with nothing left behind.
 
 #### Related methods
 
@@ -770,29 +770,27 @@ Throws if `name` is empty, `"."`, `".."`, or contains a `/`; use `.moveTo()` to 
 
 - [`.moveTo(path)`](#filemovetopath): move anywhere in the bucket.
 
-### file.remove()
+### file.delete()
 
 Deletes the file, resolving to it. Pass a [`{ signal }`](#can-i-cancel-an-operation) to cancel it:
 
 ```js
-const gone = await bucket.file("temp.txt").remove();
+const gone = await bucket.file("temp.txt").delete();
 gone.path; // "temp.txt", useful for logging what was deleted
 ```
 
 Afterwards the path stops resolving: `.exists()` is
-`false`, reads throw `NOT_FOUND`, and `.info()` is `null`. Removing a file that
+`false`, reads throw `NOT_FOUND`, and `.info()` is `null`. Deleting a file that
 is already gone is a no-op, not an error.
 
-On a versioned bucket the earlier versions are kept, so removal is reversible
+On a versioned bucket the earlier versions are kept, so deleting is reversible
 and keeps costing storage until a lifecycle rule expires them. Backblaze B2 is
-always versioned: `.remove()` hides the file rather than deleting a version,
+always versioned: `.delete()` hides the file rather than deleting a version,
 which stops the path resolving without uncovering the version before it.
-
-Alias: `.unlink()`, matching Bun's `S3File`.
 
 #### Related methods
 
-- [`bucket.remove(filter)`](#remove): delete many files at once.
+- [`bucket.delete(filter)`](#delete): delete many files at once.
 
 ### file.stream()
 
@@ -921,7 +919,7 @@ await file.signedUrl({ expires: "15min" }); // a duration
 await file.signedUrl({ expires: 900 }); // or seconds
 ```
 
-An `expires` that is not a valid duration, or is not positive, and any other option throw a `BucketError` with code `"INVALID_CONFIG"`, even where the result would be `null`. So does one longer than 7 days on S3, R2, GCS and Backblaze, which is the most they allow.
+An `expires` that is not a valid duration, or is not positive, and any other option throw a `BucketError` with code `"INVALID_OPTIONS"`, even where the result would be `null`. So does one longer than 7 days on S3, R2, GCS and Backblaze, which is the most they allow.
 
 On S3, a URL signed with temporary credentials stops working when they expire, which can be well before `expires`. That is the case for the roles of Lambda, ECS, EKS and EC2, so use the keys of an IAM user for the URLs that have to last.
 
@@ -968,7 +966,7 @@ const upload = bucket.folder("uploads").file(`${id}.jpg`);
 const photo = await upload.copyTo(bucket.folder("photos").file(`${id}.jpg`));
 const { size, type } = await photo.info();
 if (type !== "image/jpeg" || size > 10 * 1024 * 1024) {
-  await photo.remove();
+  await photo.delete();
   throw new Error("Not a valid photo");
 }
 ```
@@ -1020,7 +1018,7 @@ Upper and lower case follow the rules of the disk. On macOS and Windows `a.txt` 
 
 A name cannot be a file and a folder at the same time, as it can on the remote providers: with a file `users/1`, writing `users/1/avatar.png` throws a `BucketError` with code `"CONFLICT"`.
 
-`list()` skips linked files and folders, so `bucket.remove()` never deletes what is inside of a linked folder. Opening that folder by its name does reach it: `bucket.folder("link").remove(/./)` deletes the files inside, even if they are outside of the bucket.
+`list()` skips linked files and folders, so `bucket.delete()` never deletes what is inside of a linked folder. Opening that folder by its name does reach it: `bucket.folder("link").delete(/./)` deletes the files inside, even if they are outside of the bucket.
 
 As a safety net, passing the bucket's own OS path back in throws instead of silently nesting: `FS("/data").file("/data/a.png")` is almost always a mistake for `file("a.png")`, so it throws `INVALID_PATH` with the suggested fix rather than creating `/data/data/a.png`.
 
@@ -1051,7 +1049,7 @@ const info = await file.info();
 info?.type; // "text/csv", not "text/plain"
 ```
 
-Everything else matches the remote providers exactly: folders and path resolution, the error codes, `AbortSignal` support, both stream flavours, and `publicUrl` (which returns `null` unless you set the option, since nothing serves these bytes). `signedUrl()` and `uploadUrl()` are always `null`: there is no endpoint to sign for. Nothing is versioned, so `remove()` deletes.
+Everything else matches the remote providers exactly: folders and path resolution, the error codes, `AbortSignal` support, both stream flavours, and `publicUrl` (which returns `null` unless you set the option, since nothing serves these bytes). `signedUrl()` and `uploadUrl()` are always `null`: there is no endpoint to sign for. Nothing is versioned, so a deleted file is gone.
 
 | Option      | Env var             |
 | ----------- | ------------------- |
@@ -1457,9 +1455,9 @@ app.post("/upload", async (req, reply) => {
   // Stream the file into the uploads folder
   const file = await uploads.create(part.file, { type: part.mimetype });
 
-  // The limit cuts larger files, so remove the incomplete image
+  // The limit cuts larger files, so delete the incomplete image
   if (part.file.truncated) {
-    await file.remove();
+    await file.delete();
     return reply.code(413).send("The image is too large");
   }
   return { path: file.path };
@@ -1507,7 +1505,7 @@ function bucketStorage(bucket) {
     // Called when Multer rolls an upload back
     _removeFile(req, file, callback) {
       if (!file.bucketFile) return callback(null);
-      file.bucketFile.remove().then(() => callback(null), callback);
+      file.bucketFile.delete().then(() => callback(null), callback);
     },
   };
 }
@@ -1793,18 +1791,18 @@ for await (const file of bucket) break; // only asks for the first page
 
 Methods throw a `BucketError` (a subclass of `Error`). Its `message` has the file and the reason that the provider gave, like `S3 GET error: 403 for "data.txt": AccessDenied, Access Denied`. It also carries structured fields you can branch on:
 
-- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem. The exception is wrong keys, since S3 and Azure answer `"FORBIDDEN"` while Google Cloud and Backblaze answer `"UNAUTHORIZED"`, so check for both.
+- `code`: a normalized, uppercase string, one of `"NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "CONFLICT" | "INVALID_PATH" | "INVALID_FILTER" | "INVALID_CONFIG" | "INVALID_OPTIONS" | "INVALID_CONTENT" | "ABORTED" | "NETWORK" | "UNKNOWN"`. It means the same thing across every provider, including the filesystem. The exception is wrong keys, since S3 and Azure answer `"FORBIDDEN"` while Google Cloud and Backblaze answer `"UNAUTHORIZED"`, so check for both.
 - `status`: the raw HTTP status, when the failure came from an HTTP response (absent for the filesystem).
-- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it, and for an invalid `expires` or an option that a method does not have. What can only be known by logging in fails on the first request, like a Backblaze key that needs a bucket name. `"INVALID_CONTENT"` means the body or the options passed to a write, a copy or a move are not valid, or that you used a slice where a whole file is needed.
+- `provider`: which backend produced it, by the name you import it with (e.g. `"S3"` or `"B2"`). Absent for the `INVALID_*` codes, which are raised client-side before any provider is involved, and for `"ABORTED"`, which can happen at any point (including mid-request) and describes your own cancellation rather than anything a provider reported. `"INVALID_CONFIG"` is thrown by the constructor, so an unusable bucket fails where you build it. What can only be known by logging in fails on the first request, like a Backblaze key that needs a bucket name. `"INVALID_OPTIONS"` means that a method got an option that does not exist or is not valid. `"INVALID_CONTENT"` means the body passed to a write is not valid, or that you used a slice where a whole file is needed.
 - `cause`: the original error, when there was one. For `"NETWORK"`, a connection that failed before the response or while reading it, this is what `fetch()` threw.
-- `removed` and `failed`: only when [`bucket.remove()`](#remove) could not remove every file. They are not enumerable, so logging or serializing the error does not include the files.
+- `deleted` and `failed`: only when [`bucket.delete()`](#delete) could not delete every file. They are not enumerable, so logging or serializing the error does not include the files.
 
 Failed connections, `408`, `429`, `500`, `502`, `503` and `504` responses, and the `RequestTimeout` of S3 are tried up to 3 times, with a short wait in between, before the method throws. If the service says how long to wait, with `Retry-After`, it waits that long, up to 10 seconds each time. Uploads and copies on GCS, and starting a large upload on S3, R2 and Backblaze, are only tried again after a `429` or a `503`, since after any other failure they may have worked.
 
 These are tried up to 5 times:
 
-- `bucket.remove()` on S3 and R2, for each group of up to 1000 files. Then it only repeats the ones that are left.
-- Uploads, copies and removals on Backblaze. In a large upload, only the part that failed is sent again.
+- `bucket.delete()` on S3 and R2, for each group of up to 1000 files. Then it only repeats the ones that are left.
+- Uploads, copies and deletions on Backblaze. In a large upload, only the part that failed is sent again.
 - Finishing a large upload on S3, R2 and Backblaze, since failing there would discard everything already sent. On Backblaze, that is only after a `429` or a `503`.
 - Each part of a [copy over 5 GB](#filecopytopath) on S3 and R2.
 - Getting the keys of a role on AWS EKS.
@@ -1825,25 +1823,25 @@ try {
 
 ### What happens on a versioned bucket?
 
-Removing is about the path, never the history. After `.remove()` the path stops resolving (`.exists()` is `false`, reads throw `NOT_FOUND`, `.info()` is `null`, and it is absent from `.list()`, `.scan()` and `.count()`), but the versions written before it are kept:
+Deleting is about the path, never the history. After `.delete()` the path stops resolving (`.exists()` is `false`, reads throw `NOT_FOUND`, `.info()` is `null`, and it is absent from `.list()`, `.scan()` and `.count()`), but the versions written before it are kept:
 
-| Service | Versioning    | What `.remove()` leaves behind               |
+| Service | Versioning    | What `.delete()` leaves behind               |
 | ------- | ------------- | -------------------------------------------- |
 | S3      | Optional      | A delete marker; earlier versions stay       |
 | GCS     | Optional      | The generations become noncurrent            |
 | Azure   | Optional      | The blob and its snapshots go, versions stay |
 | B2      | Always on     | A hide marker; every version stays           |
 | R2      | Not supported | Nothing, the object is gone                  |
-| FS      | Not supported | Nothing, the file is unlinked                |
+| FS      | Not supported | Nothing, the file is deleted                 |
 | Memory  | Not supported | Nothing, the entry is dropped                |
 
-Where versioning is on, removal is reversible through the provider's own console or API, and the retained versions keep costing storage until a lifecycle rule expires them. Bucket never deletes a version itself, so it will not destroy history that the provider is keeping for you.
+Where versioning is on, deleting is reversible through the provider's own console or API, and the retained versions keep costing storage until a lifecycle rule expires them. Bucket never deletes a version itself, so it will not destroy history that the provider is keeping for you.
 
-Where it is off, and always on R2, the filesystem and the in-memory bucket, `.remove()` is permanent, and so is an overwriting `.write()`. Turn versioning on at the provider if you need an undo.
+Where it is off, and always on R2, the filesystem and the in-memory bucket, `.delete()` is permanent, and so is an overwriting `.write()`. Turn versioning on at the provider if you need an undo.
 
-The same applies to [`.moveTo()`](#filemovetopath) and [`.rename()`](#filerenamename), which remove the source once the copy lands: a move within a versioned bucket duplicates the bytes rather than relocating them.
+The same applies to [`.moveTo()`](#filemovetopath) and [`.rename()`](#filerenamename), which delete the source once the copy lands: a move within a versioned bucket duplicates the bytes rather than relocating them.
 
-Backblaze B2 is always versioned, so it hides instead of deleting even when you never turned versioning on. Deleting its newest version would both destroy that version and uncover the one before it, resurrecting old content at a path you just removed.
+Backblaze B2 is always versioned, so it hides instead of deleting even when you never turned versioning on. Deleting its newest version would both destroy that version and uncover the one before it, resurrecting old content at a path you just deleted.
 
 ### Can I cancel an operation?
 
@@ -1856,9 +1854,9 @@ setTimeout(() => controller.abort(), 100);
 const text = await bucket.file("big.csv").text({ signal: controller.signal });
 ```
 
-Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `remove(/./, { signal })`). Any option that a method does not have throws `INVALID_CONFIG`, or `INVALID_CONTENT` for a write, a copy or a move. `scan()` throws when you call it rather than on the first iteration, and stops a loop already running.
+Readers take it as `{ signal }`, writes through the existing options object (`write(content, { signal })`), and the bucket methods after the filter (`list(filter, { signal })`, `delete(/./, { signal })`). Any option that a method does not have throws `"INVALID_OPTIONS"`. `scan()` throws when you call it rather than on the first iteration, and stops a loop already running.
 
-Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.remove(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the remove leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, except in the few cases in [Large file uploads](#large-file-uploads).
+Aborting stops the client, not the server, so it is not a rollback. A single request may already have been committed by the provider even though your call rejects, and a multi-step call stops partway: `bucket.delete(/./, { signal })` leaves already-deleted files deleted, and `moveTo()` aborted between the copy and the delete leaves both copies in place. What is guaranteed is that no further request is made, and that an in-flight multipart upload is cancelled rather than left open and billed, except in the few cases in [Large file uploads](#large-file-uploads).
 
 Treat an abort as "stop as soon as possible", and check the state afterwards if you need to know how far it got.
 
@@ -1908,14 +1906,14 @@ You are unlikely to find any of these, since they need unusual file names, a fau
 
 ### Unusual file names
 
-- **`bucket.remove()` can delete the wrong file when a name has a carriage return (`\r`).** On S3, R2 and Backblaze, `"a\rb.txt"` is read as `"a\nb.txt"`, so if you also have a file with that second name, it is deleted instead. Delete files like these with `file.remove()`, which is not affected.
+- **`bucket.delete()` can delete the wrong file when a name has a carriage return (`\r`).** On S3, R2 and Backblaze, `"a\rb.txt"` is read as `"a\nb.txt"`, so if you also have a file with that second name, it is deleted instead. Delete files like these with `file.delete()`, which is not affected.
 - **`bucket.file()` cannot open a name with two slashes together, or one at the start.** It reads `"a//b.txt"` as `"a/b.txt"`. Other tools can create names like these, and to open them you need the file that `bucket.list()` gives you.
 - **Invalid names do not always throw a clear error.** With half an emoji, a null character or a name that is too long, you can get a `BucketError` with the code `"UNKNOWN"`, or an error that is not a `BucketError`. Check the names that come from your users, or let [`bucket.create()`](#create) choose them.
 
 ### Reading and listing
 
 - **`file.info()` can say that the `size` is `0` when it is not.** It happens if an S3-compatible service does not send the `Content-Length` header. The content is still read in full.
-- **`bucket.list()` can miss files without an error.** It happens if an S3-compatible service says that there are more files, but does not say how to ask for them. It also affects `.scan()`, `.count()` and `bucket.remove()`.
+- **`bucket.list()` can miss files without an error.** It happens if an S3-compatible service says that there are more files, but does not say how to ask for them. It also affects `.scan()`, `.count()` and `bucket.delete()`.
 - **`file.moveTo()` its own path does not always notice that the file is missing.** The filesystem throws `"NOT_FOUND"`, while the other providers do nothing. No file is changed in either case.
 
 ### TypeScript

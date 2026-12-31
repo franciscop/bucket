@@ -1,4 +1,4 @@
-// The bulk remove() of Azure and Google Cloud, which send a request for each
+// The bulk delete() of Azure and Google Cloud, which send a request for each
 // file inside of a bigger one.
 import { Azure, GCS } from "../src/index.ts";
 import { caught, makeResponse, mockFetch, restoreFetch } from "./helpers.ts";
@@ -82,24 +82,24 @@ for (const [name, { make, max, id, url: batchUrl, path }] of Object.entries(
         });
       });
 
-    it("removes many files with few requests", async () => {
+    it("deletes many files with few requests", async () => {
       mock(named(600), () => 204);
-      expect((await make().remove(/./)).length).toBe(600);
+      expect((await make().delete(/./)).length).toBe(600);
       expect(sizes.reduce((a, b) => a + b)).toBe(600);
       expect(sizes.length).toBe(Math.ceil(600 / max));
       expect(Math.max(...sizes)).toBe(max);
       expect(single).toEqual([]);
     });
 
-    it("counts a file already gone as removed", async () => {
+    it("counts a file already gone as deleted", async () => {
       mock(named(3), () => 404);
-      expect((await make().remove(/./)).length).toBe(3);
+      expect((await make().delete(/./)).length).toBe(3);
       expect(single).toEqual([]);
     });
 
     it("tries again only the files that failed", async () => {
       mock(named(5), (file) => (file === "f3.txt" ? 503 : 202));
-      expect((await make().remove(/./)).length).toBe(5);
+      expect((await make().delete(/./)).length).toBe(5);
       expect(single).toEqual(["f3.txt"]);
     });
 
@@ -110,20 +110,20 @@ for (const [name, { make, max, id, url: batchUrl, path }] of Object.entries(
         undefined,
         () => makeResponse("", 403),
       );
-      const err = await caught(() => make().remove(/./));
+      const err = await caught(() => make().delete(/./));
       expect(err.code).toBe("FORBIDDEN");
-      expect(err.removed.length).toBe(4);
+      expect(err.deleted.length).toBe(4);
       expect(err.failed[0].file.path).toBe("f3.txt");
     });
 
-    it("removes them one by one when batches are not allowed", async () => {
+    it("deletes them one by one when batches are not allowed", async () => {
       const count = max * 8;
       mock(
         named(count),
         () => 204,
         () => makeResponse("", 403),
       );
-      expect((await make().remove(/./)).length).toBe(count);
+      expect((await make().delete(/./)).length).toBe(count);
       expect(sizes.length).toBeLessThan(8);
       expect(single.length).toBe(count);
     });
@@ -134,13 +134,13 @@ for (const [name, { make, max, id, url: batchUrl, path }] of Object.entries(
         () => 204,
         () => makeResponse("ok"),
       );
-      expect((await make().remove(/./)).length).toBe(3);
+      expect((await make().delete(/./)).length).toBe(3);
       expect(single.length).toBe(3);
     });
 
     it("sends no batch for a single file", async () => {
       mock(named(1), () => 204);
-      await make().remove(/./);
+      await make().delete(/./);
       expect(sizes).toEqual([]);
       expect(single).toEqual(["f0.txt"]);
     });
@@ -148,7 +148,7 @@ for (const [name, { make, max, id, url: batchUrl, path }] of Object.entries(
     if (name === "Azure")
       it("signs each file, without a version", async () => {
         mock(named(2), () => 202);
-        await make().remove(/./);
+        await make().delete(/./);
         const [body] = bodies;
         expect(body.match(/Authorization: SharedKey a:/g)?.length).toBe(2);
         expect(body.match(/x-ms-delete-snapshots: include/g)?.length).toBe(2);

@@ -89,7 +89,7 @@ export abstract class BaseFile<
   /** Whether `other` is this same stored file, reached through any bucket or
    * folder. Compares config and paths only, never the stored files. */
   protected abstract same(other: this): boolean | Promise<boolean>;
-  /** Deletes this file. Already gone is success, so removing twice is a no-op. */
+  /** Deletes this file. Already gone is success, so deleting twice is a no-op. */
   protected abstract _delete(opts?: ReadOptions): Promise<void>;
   /** A URL to read or write this file for some seconds, or null when the
    * provider cannot sign one. */
@@ -112,7 +112,7 @@ export abstract class BaseFile<
     await this.at(key).write(this, opts);
   }
   /** Moves this file onto another one of the same provider in a single step,
-   * or returns false to copy it and then remove it. It can be the same file. */
+   * or returns false to copy it and then delete it. It can be the same file. */
   protected async _move(_dest: this): Promise<boolean> {
     return false;
   }
@@ -353,8 +353,8 @@ export abstract class BaseFile<
     return this.at(key);
   }
 
-  async remove(opts?: ReadOptions): Promise<this> {
-    this.assertWhole("remove");
+  async delete(opts?: ReadOptions): Promise<this> {
+    this.assertWhole("delete");
     checkOptions(opts);
     await this._delete(opts);
     return this;
@@ -375,17 +375,17 @@ export abstract class BaseFile<
     if (typeof dest === "string") dest = this.at(this.destination(dest));
     if (dest instanceof BaseFile && dest.constructor === this.constructor) {
       if (await this._move(dest as this)) return dest;
-      // Onto itself: copy-then-remove would delete the only copy.
+      // Onto itself: copy-then-delete would delete the only copy.
       if (await this.same(dest as this)) {
         if (!changesInfo(opts)) return dest;
         throw new BucketError(
           "moveTo() cannot change the options of a file that stays in place, use file.write(file, options) instead",
-          { code: "INVALID_CONTENT" },
+          { code: "INVALID_OPTIONS" },
         );
       }
     }
     const moved = await this.copyTo(dest, opts);
-    await this.remove({ signal: opts.signal });
+    await this.delete({ signal: opts.signal });
     return moved;
   }
 
@@ -411,11 +411,6 @@ export abstract class BaseFile<
       );
     const folder = this.path.slice(0, -this.name.length);
     return this.moveTo(this.at(folder + name), opts);
-  }
-
-  // Bun-style alias, so muscle memory from Bun's S3File carries over
-  unlink(opts?: ReadOptions): Promise<this> {
-    return this.remove(opts);
   }
 
   stream(opts?: ReadOptions): ReadableStream<Uint8Array<ArrayBuffer>> {

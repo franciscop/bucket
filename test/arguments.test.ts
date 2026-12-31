@@ -39,7 +39,7 @@ for (const [name, bucket] of Object.entries({
         list: (opts) => bucket.list(/^none/, opts),
         count: (opts) => bucket.count(/^none/, opts),
         scan: (opts) => bucket.scan(/^none/, opts),
-        "bucket.remove": (opts) => bucket.remove(/^none/, opts),
+        "bucket.delete": (opts) => bucket.delete(/^none/, opts),
         info: (opts) => file.info(opts),
         exists: (opts) => file.exists(opts),
         text: (opts) => file.text(opts),
@@ -50,8 +50,7 @@ for (const [name, bucket] of Object.entries({
         stream: (opts) => file.stream(opts),
         nodeReadable: (opts) => file.nodeReadable(opts),
         rename: (opts) => bucket.file("c.txt").rename("d.txt", opts),
-        unlink: (opts) => bucket.file("d.txt").unlink(opts),
-        remove: (opts) => bucket.file("d.txt").remove(opts),
+        delete: (opts) => bucket.file("d.txt").delete(opts),
       };
       await bucket.file("options/a.json").write({ a: 1 });
       for (const [method, run] of Object.entries(methods)) {
@@ -65,7 +64,7 @@ for (const [name, bucket] of Object.entries({
         ])
           expect([method, await codeOf(() => run(bad))]).toEqual([
             method,
-            "INVALID_CONFIG",
+            "INVALID_OPTIONS",
           ]);
         for (const good of [undefined, {}, { signal }, { cache: undefined }]) {
           // The rename takes it away.
@@ -76,7 +75,7 @@ for (const [name, bucket] of Object.entries({
       expect(await file.text()).toBe("x");
       for (const method of ["signedUrl", "uploadUrl"])
         for (const bad of [{ expires: 60, type: "a/b" }, { signal }, "15min"])
-          expect(await codeOf(() => file[method](bad))).toBe("INVALID_CONFIG");
+          expect(await codeOf(() => file[method](bad))).toBe("INVALID_OPTIONS");
       const other = Memory().file("b.txt");
       const writes: Record<string, (opts: any) => unknown> = {
         write: (opts) => file.write("y", opts),
@@ -97,7 +96,7 @@ for (const [name, bucket] of Object.entries({
         ])
           expect([method, await codeOf(() => run(bad))]).toEqual([
             method,
-            "INVALID_CONTENT",
+            "INVALID_OPTIONS",
           ]);
       expect(await file.text()).toBe("x");
     });
@@ -120,11 +119,11 @@ for (const [name, bucket] of Object.entries({
         ],
         "a wrong type": [
           () => bucket.create("x", { type: 5 }),
-          "INVALID_CONTENT",
+          "INVALID_OPTIONS",
         ],
         "a date as expires": [
           () => file.signedUrl({ expires: new Date() }),
-          "INVALID_CONFIG",
+          "INVALID_OPTIONS",
         ],
       };
       for (const [name, [run, code]] of Object.entries(mistakes))
@@ -135,14 +134,29 @@ for (const [name, bucket] of Object.entries({
       expect(files).toEqual([]);
     });
 
+    it("explains how to delete one file, or many", async () => {
+      const file = await bucket.file("kept.txt").write("x");
+      const message = async (filter: unknown) => {
+        const err = await caught(() => bucket.delete(filter));
+        expect(err.code).toBe("INVALID_FILTER");
+        return err.message;
+      };
+      expect(await message("kept.txt")).toBe(
+        'delete() needs a RegExp filter, got the string "kept.txt". To delete one file, use .file("kept.txt").delete()',
+      );
+      for (const filter of ["*.txt", "docs/", "", undefined])
+        expect(await message(filter)).toContain("Use a RegExp like");
+      expect(await file.exists()).toBe(true);
+    });
+
     it("explains the filter of each method", async () => {
       for (const method of ["list", "count", "scan"]) {
         const err = await caught(() => bucket[method]("*.txt"));
         expect(err.code).toBe("INVALID_FILTER");
         expect(err.message).toStartWith(`${method}() takes a RegExp filter`);
-        expect(err.message).not.toContain("remove");
+        expect(err.message).not.toContain("delete");
       }
-      for (const method of ["list", "remove"]) {
+      for (const method of ["list", "delete"]) {
         const { signal } = new AbortController();
         const err = await caught(() => bucket[method]({ signal }));
         expect(err.message).toContain("The filter goes first");
@@ -156,7 +170,7 @@ describe("metadata that is not text", () => {
     for (const value of [5, null, undefined, {}]) {
       const metadata = { width: value } as never;
       const err = await caught(() => file.write("x", { metadata }));
-      expect(err.code).toBe("INVALID_CONTENT");
+      expect(err.code).toBe("INVALID_OPTIONS");
       expect(err.message).toContain('"width"');
     }
     expect(await file.exists()).toBe(false);

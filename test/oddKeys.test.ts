@@ -59,9 +59,9 @@ for (const [name, make] of Object.entries(buckets)) {
       expect(sent[0].path).toBe(read[name as keyof typeof read]);
     });
 
-    it("removes the listed file and no other", async () => {
+    it("deletes the listed file and no other", async () => {
       const sent = serve("/a.txt");
-      await make().remove(/./);
+      await make().delete(/./);
       expect(sent).toHaveLength(1);
       if (name === "S3") expect(sent[0].body).toContain("<Key>/a.txt</Key>");
       else if (name === "B2")
@@ -79,8 +79,8 @@ for (const [name, make] of Object.entries(buckets)) {
           await caught(() => file.info()),
           await caught(() => file.publicUrl()),
         ];
-        await caught(() => file.remove());
-        await caught(() => make().remove(/./));
+        await caught(() => file.delete());
+        await caught(() => make().delete(/./));
         // GCS takes the whole key as one segment, so only a bare ".." fails.
         const works = name === "GCS" && key !== "..";
         expect(errors.map((err) => err?.code)).toEqual(

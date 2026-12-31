@@ -30,7 +30,7 @@ export function assertType(type?: string): void {
   if (!type?.trim() || type.includes("/") || lookup(mimes, bare(type))) return;
   throw new BucketError(
     `Unknown type ${JSON.stringify(type)}. Use a known extension like "png", a full type like "image/png", or add yours to \`mimes\``,
-    { code: "INVALID_CONTENT" },
+    { code: "INVALID_OPTIONS" },
   );
 }
 

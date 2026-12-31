@@ -95,7 +95,7 @@ describe("copies into another bucket", () => {
     const file = await FS("./test/scratch/copy-meta").file("a.txt").write("x");
     const copy = await file.copyTo(Memory().file("b.html"));
     expect((await copy.info())?.type).toBe("text/html");
-    await file.remove();
+    await file.delete();
   });
 });
 
@@ -130,7 +130,7 @@ describe("copies with other options", () => {
   it("are refused for a move that stays in place", async () => {
     const file = await source();
     const err = await caught(() => file.moveTo("a.txt", { cache: 60 }));
-    expect(err.code).toBe("INVALID_CONTENT");
+    expect(err.code).toBe("INVALID_OPTIONS");
     expect(await file.moveTo("a.txt")).toEqual(file);
     expect(await file.text()).toBe("hello");
   });
@@ -254,7 +254,7 @@ describe("copies with other options", () => {
 
       sent = serve({});
       const err = await caught(() => file.copyTo("b", { disposition: "ñ" }));
-      expect(err.code).toBe("INVALID_CONTENT");
+      expect(err.code).toBe("INVALID_OPTIONS");
       expect(sent).toEqual([]);
     });
   });
@@ -290,7 +290,7 @@ describe("remote copies", () => {
     const file = FS("./test/scratch/copy-meta").file("b.txt");
     await S3("a", keys).file("a.txt").copyTo(file);
     expect(methods).toEqual(["GET"]);
-    await file.remove();
+    await file.delete();
   });
 
   it("keeps everything on a B2 copy and rename", async () => {

@@ -12,6 +12,7 @@ import { abortable, type ReadOptions } from "../lib/abort.ts";
 import {
   cleanupSignal,
   isTransient,
+  readJson,
   retry,
   type Http,
   type SendOptions,
@@ -82,7 +83,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
       tries: 1,
       what: "upload url",
     });
-    return (await res.json()) as B2UploadAuth;
+    return readJson<B2UploadAuth>(res, this.provider, "upload url");
   }
 
   // Uploads to an idle URL or the one that `query` asks for, returning the
@@ -116,7 +117,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
           what: "upload",
           tries: 1,
         });
-        await res.json();
+        await readJson(res, this.provider, "upload");
         idle.push(auth);
       },
       {
@@ -228,7 +229,11 @@ export class B2File extends BaseFile<B2Context, string, null> {
           },
           { signal: options.signal },
         );
-        return (await res.json()) as { fileId: string };
+        return readJson<{ fileId: string }>(
+          res,
+          this.provider,
+          "b2_start_large_file",
+        );
       },
       part: ({ fileId }, n, data) =>
         this.#upload(
@@ -245,7 +250,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
           // With any other failure it may be finished, and B2 would refuse it.
           { signal: options.signal, tries: 5 },
         );
-        await res.json();
+        await readJson(res, this.provider, "b2_finish_large_file");
       },
       abort: async ({ fileId }) => {
         // It has to run after an abort too, or the parts stay open and billed.
@@ -254,7 +259,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
           { fileId },
           { signal: cleanupSignal() },
         );
-        await res.json();
+        await readJson(res, this.provider, "b2_cancel_large_file");
       },
     };
   }
@@ -290,7 +295,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
       },
       { signal: opts.signal, tries: 5, repeatable: true },
     );
-    await res.json();
+    await readJson(res, this.provider, "b2_copy_file");
   }
 
   // The name can be omitted, so compare the ids. The session is cached.
@@ -308,7 +313,7 @@ export class B2File extends BaseFile<B2Context, string, null> {
     // Hide, never delete: B2 is always versioned, and deleting the newest
     // version would both destroy it and uncover the one before it. Hiding
     // stops the path resolving and keeps the history for lifecycle rules.
-    // A move relies on this too: it must never destroy history that removing
+    // A move relies on this too: it must never destroy history that deleting
     // the same file would have kept.
     const res = await this.#api(
       "b2_hide_file",
@@ -340,9 +345,9 @@ export class B2File extends BaseFile<B2Context, string, null> {
       fileNamePrefix: this.path,
       validDurationInSeconds: seconds,
     });
-    const { authorizationToken } = (await res.json()) as {
+    const { authorizationToken } = await readJson<{
       authorizationToken: string;
-    };
+    }>(res, this.provider, "b2_get_download_authorization");
     return `${await this.#downloadUrl()}?Authorization=${encodeURIComponent(authorizationToken)}`;
   }
 }

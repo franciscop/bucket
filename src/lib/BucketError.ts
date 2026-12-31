@@ -4,7 +4,8 @@
 // HTTP response. The message stays human-readable and provider-specific.
 // The INVALID_* codes are raised client-side, before any provider is involved:
 // a path that would escape its bucket, a filter that is not a RegExp, a bucket
-// built with an unusable config, and content write() cannot read.
+// built with an unusable config, wrong options for a method, and content that
+// write() cannot read.
 // ABORTED comes from a caller-supplied AbortSignal; lib/abort.ts builds it and
 // retags `name` with the signal's own reason, so the standard idiom works too.
 // NETWORK is a connection that failed, before the response or while reading it.
@@ -19,12 +20,13 @@ export type BucketErrorCode =
   | "INVALID_PATH"
   | "INVALID_FILTER"
   | "INVALID_CONFIG"
+  | "INVALID_OPTIONS"
   | "INVALID_CONTENT"
   | "ABORTED"
   | "NETWORK"
   | "UNKNOWN";
 
-/** A file that `bucket.remove()` could not remove, and why. */
+/** A file that `bucket.delete()` could not delete, and why. */
 export interface FailedFile {
   file: BucketFile;
   error: BucketError;
@@ -41,9 +43,9 @@ export interface BucketErrorOptions {
   code?: BucketErrorCode;
   /** The underlying error or response that caused this */
   cause?: unknown;
-  /** Files that a failed `bucket.remove()` did remove */
-  removed?: BucketFile[];
-  /** Files that a failed `bucket.remove()` could not remove */
+  /** Files that a failed `bucket.delete()` did delete */
+  deleted?: BucketFile[];
+  /** Files that a failed `bucket.delete()` could not delete */
   failed?: FailedFile[];
 }
 
@@ -58,9 +60,9 @@ export default class BucketError extends Error {
   readonly provider?: string;
   readonly status?: number;
   readonly code: BucketErrorCode;
-  /** Only on a failed `bucket.remove()`: the files that were removed. */
-  declare readonly removed?: BucketFile[];
-  /** Only on a failed `bucket.remove()`: the files that were not, and why. */
+  /** Only on a failed `bucket.delete()`: the files that were deleted. */
+  declare readonly deleted?: BucketFile[];
+  /** Only on a failed `bucket.delete()`: the files that were not, and why. */
   declare readonly failed?: FailedFile[];
 
   constructor(message: string, options: BucketErrorOptions) {
@@ -77,7 +79,7 @@ export default class BucketError extends Error {
         ? "UNKNOWN"
         : (CODE_BY_STATUS[options.status] ?? "UNKNOWN"));
     // Hidden from loggers and JSON: a file holds its bucket's credentials.
-    for (const key of ["removed", "failed"] as const)
+    for (const key of ["deleted", "failed"] as const)
       if (options[key])
         Object.defineProperty(this, key, {
           value: options[key],

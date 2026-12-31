@@ -91,7 +91,7 @@ describe("a write option that does not exist", () => {
           () => file.writable(options),
         ])
           expect(await caught(write)).toMatchObject({
-            code: "INVALID_CONTENT",
+            code: "INVALID_OPTIONS",
           });
       }
       const node = { highWaterMark: 1 } as object;
@@ -130,7 +130,7 @@ describe("a write of something that is not the file", () => {
     for (const key of ["type", "disposition"]) {
       const options = { [key]: 3600 } as object;
       const err = await caught(() => Memory().file("a").write("x", options));
-      expect(err).toMatchObject({ code: "INVALID_CONTENT" });
+      expect(err).toMatchObject({ code: "INVALID_OPTIONS" });
       expect(err.message).toContain(`"${key}" must be a string, got number`);
     }
   });

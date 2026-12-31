@@ -1,4 +1,4 @@
-// remove() takes a required RegExp: an `undefined` filter variable used to
+// delete() takes a required RegExp: an `undefined` filter variable used to
 // empty the whole bucket. Validation happens before any provider call, so the
 // filesystem exercises exactly the same code path as the remote providers.
 
@@ -50,7 +50,7 @@ describe("filter validation", () => {
 
   it("names the alternatives, so the message is actionable", async () => {
     const { message } = await caught(() => requireFilter(undefined));
-    expect(message).toContain(".remove(/./)");
+    expect(message).toContain(".delete(/./)");
     expect(message).toContain(".folder(");
     expect(message).toContain("RegExp");
   });
@@ -63,10 +63,10 @@ describe("filter validation", () => {
   });
 });
 
-describe("bucket.remove() requires a RegExp", () => {
+describe("bucket.delete() requires a RegExp", () => {
   it("throws without a filter", async () => {
     const bucket = freshBucket();
-    expect(await code(() => bucket.remove(undefined as never))).toBe(
+    expect(await code(() => bucket.delete(undefined as never))).toBe(
       "INVALID_FILTER",
     );
   });
@@ -74,7 +74,7 @@ describe("bucket.remove() requires a RegExp", () => {
   it("throws for a string, null, or a function", async () => {
     const bucket = freshBucket();
     for (const bad of ["hello", null, () => true]) {
-      expect(await code(() => bucket.remove(bad as never))).toBe(
+      expect(await code(() => bucket.delete(bad as never))).toBe(
         "INVALID_FILTER",
       );
     }
@@ -85,7 +85,7 @@ describe("bucket.remove() requires a RegExp", () => {
     for (const name of ["a.txt", "b.txt", "c.txt"]) {
       await bucket.file(name).write("x");
     }
-    expect(await code(() => bucket.remove(undefined as never))).toBe(
+    expect(await code(() => bucket.delete(undefined as never))).toBe(
       "INVALID_FILTER",
     );
     expect(await bucket.count()).toBe(3);
@@ -96,8 +96,8 @@ describe("bucket.remove() requires a RegExp", () => {
     for (const name of ["a.txt", "b/c.txt"]) await bucket.file(name).write("x");
     expect(await bucket.count()).toBe(2);
 
-    const removed = await bucket.remove(/./);
-    expect(removed.length).toBe(2);
+    const deleted = await bucket.delete(/./);
+    expect(deleted.length).toBe(2);
     expect(await bucket.count()).toBe(0);
   });
 });
@@ -129,6 +129,6 @@ describe("a global RegExp filter", () => {
       await bucket.file(n).write("-");
     expect((await bucket.list(/x/g)).length).toBe(4);
     expect(await bucket.count(/x/g)).toBe(4);
-    expect((await bucket.remove(/x/g)).length).toBe(4);
+    expect((await bucket.delete(/x/g)).length).toBe(4);
   });
 });

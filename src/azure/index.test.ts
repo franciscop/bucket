@@ -31,7 +31,7 @@ describe("Azure module structure", () => {
     expect(typeof bucket.info).toBe("function");
     expect(typeof bucket.list).toBe("function");
     expect(typeof bucket.file).toBe("function");
-    expect(typeof bucket.remove).toBe("function");
+    expect(typeof bucket.delete).toBe("function");
     expect(typeof bucket.count).toBe("function");
   });
 
@@ -57,7 +57,7 @@ describe("Azure module structure", () => {
     expect(typeof file.blob).toBe("function");
     expect(typeof file.bytes).toBe("function");
     expect(typeof file.write).toBe("function");
-    expect(typeof file.remove).toBe("function");
+    expect(typeof file.delete).toBe("function");
     expect(typeof file.copyTo).toBe("function");
     expect(typeof file.moveTo).toBe("function");
     expect(typeof file.rename).toBe("function");
@@ -341,7 +341,7 @@ describe("Azure file().write()", () => {
   });
 });
 
-describe("Azure file().remove()", () => {
+describe("Azure file().delete()", () => {
   let originalFetch: typeof fetch;
 
   beforeEach(() => {
@@ -361,7 +361,7 @@ describe("Azure file().remove()", () => {
       capturedMethod = init?.method;
       return Promise.resolve(makeResponse(null, 202));
     });
-    await bucket.file("hello.txt").remove();
+    await bucket.file("hello.txt").delete();
     expect(capturedMethod).toBe("DELETE");
   });
 });
@@ -709,7 +709,7 @@ describe("Azure bucket.count()", () => {
   });
 });
 
-describe("Azure bucket.remove()", () => {
+describe("Azure bucket.delete()", () => {
   let originalFetch: typeof fetch;
 
   beforeEach(() => {
@@ -732,7 +732,7 @@ describe("Azure bucket.remove()", () => {
       return Promise.resolve(makeResponse(null, 202));
     });
 
-    const deleted = await bucket.remove(/./);
+    const deleted = await bucket.delete(/./);
     expect(deleted.length).toBe(2);
     expect(methods.filter((m) => m === "DELETE").length).toBe(2);
   });
@@ -744,7 +744,7 @@ describe("Azure bucket.remove()", () => {
     });
     const emptyXml = `<?xml version="1.0"?><EnumerationResults><Blobs></Blobs><NextMarker></NextMarker></EnumerationResults>`;
     mockFetch(() => Promise.resolve(makeResponse(emptyXml)));
-    expect(await bucket.remove(/\.nonexistent$/)).toEqual([]);
+    expect(await bucket.delete(/\.nonexistent$/)).toEqual([]);
   });
 });
 
@@ -905,7 +905,7 @@ describe("Azure metadata", () => {
         () => null,
         (e: { code?: string }) => e,
       );
-    expect(err?.code).toBe("INVALID_CONTENT");
+    expect(err?.code).toBe("INVALID_OPTIONS");
     expect(sent).toBe(0);
   });
 });

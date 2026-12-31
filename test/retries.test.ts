@@ -17,7 +17,7 @@ describe("trying again", () => {
   restoreFetch();
   skipWaits();
 
-  it("removes the files on S3 after a 503", async () => {
+  it("deletes the files on S3 after a 503", async () => {
     let calls = 0;
     mockFetch(async (_, init) => {
       if (init?.method !== "POST")
@@ -28,7 +28,7 @@ describe("trying again", () => {
         ? makeResponse("<Deleted><Key>a</Key></Deleted>")
         : makeResponse("", 503);
     });
-    expect(await s3().remove(/./)).toHaveLength(1);
+    expect(await s3().delete(/./)).toHaveLength(1);
     expect(calls).toBe(2);
   });
 

@@ -23,8 +23,8 @@ import type {
   WriteOptions,
 } from "./types.ts";
 
-/** Files that a bulk remove() deletes at once, without a batch delete. */
-const MAX_REMOVES = 50;
+/** Files that a bulk delete() deletes at once, without a batch delete. */
+const MAX_DELETES = 50;
 
 /** Some of a bucket's keys, and the cursor to ask for more. */
 export interface Page {
@@ -73,14 +73,14 @@ export abstract class BaseBucket<
 
   /** Deletes the listed files, returning the ones that could not be.
    * Overridden where the provider has a batch delete. */
-  protected async _removeAll(
+  protected async _deleteAll(
     files: F[],
     opts?: ReadOptions,
   ): Promise<FailedFile[]> {
     const failed: FailedFile[] = [];
-    await pool(files, MAX_REMOVES, async (file) => {
+    await pool(files, MAX_DELETES, async (file) => {
       try {
-        await file.remove(opts);
+        await file.delete(opts);
       } catch (err) {
         throwIfAborted(opts?.signal);
         failed.push({ file, error: this.failure(err) });
@@ -148,13 +148,13 @@ export abstract class BaseBucket<
     return total;
   }
 
-  async remove(filter: RegExp, opts?: ReadOptions): Promise<F[]> {
+  async delete(filter: RegExp, opts?: ReadOptions): Promise<F[]> {
     requireFilter(filter);
     checkOptions(opts);
     const files = await this.list(filter, opts);
     if (!files.length) return [];
     const errors = new Map<BucketFile, BucketError>();
-    for (const { file, error } of await this._removeAll(files, opts))
+    for (const { file, error } of await this._deleteAll(files, opts))
       errors.set(file, error);
     if (!errors.size) return files;
 
@@ -172,13 +172,13 @@ export abstract class BaseBucket<
     const more = failed.length > 5 ? ` and ${failed.length - 5} more` : "";
     const [{ error: first }] = failed;
     throw new BucketError(
-      `${this.ctx.provider} could not remove ${failed.length} of ${files.length} files: ${names}${more}`,
+      `${this.ctx.provider} could not delete ${failed.length} of ${files.length} files: ${names}${more}`,
       {
         provider: this.ctx.provider,
         code: first.code,
         status: first.status,
         cause: first,
-        removed: files.filter((file) => !errors.has(file)),
+        deleted: files.filter((file) => !errors.has(file)),
         failed,
       },
     );

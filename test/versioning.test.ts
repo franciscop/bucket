@@ -1,7 +1,7 @@
-// remove() removes the path, never the history. On a versioned bucket that
+// delete() deletes the path, never the history. On a versioned bucket that
 // means a delete marker (S3) or a noncurrent generation (GCS): the path stops
 // resolving, the earlier versions stay in storage, and the version before the
-// one removed must NOT become readable again.
+// one deleted must NOT become readable again.
 //
 // Runs under the emulator harness, which runs it last: it turns versioning on
 // for the shared buckets and never turns it back off. Only the emulators that
@@ -51,7 +51,7 @@ const codeOf = async (fn: () => unknown) => {
   return undefined;
 };
 
-describe.skipIf(!onS3)("S3 remove() on a versioned bucket", () => {
+describe.skipIf(!onS3)("S3 delete() on a versioned bucket", () => {
   // Built in beforeAll, not here: skipIf still evaluates the describe body, and
   // constructing a bucket with no config throws INVALID_CONFIG.
   let bucket: ReturnType<typeof S3>;
@@ -71,7 +71,7 @@ describe.skipIf(!onS3)("S3 remove() on a versioned bucket", () => {
     await file.write("v2");
     expect(await file.text()).toBe("v2");
 
-    await file.remove();
+    await file.delete();
     expect(await file.exists()).toBe(false);
     expect(await file.info()).toBeNull();
     expect(await codeOf(() => file.text())).toBe("NOT_FOUND"); // not "v1"
@@ -82,7 +82,7 @@ describe.skipIf(!onS3)("S3 remove() on a versioned bucket", () => {
     const file = bucket.file(key);
     await file.write("v1");
     await file.write("v2");
-    await file.remove();
+    await file.delete();
 
     const xml = await rawS3("GET", `?versions&prefix=${key}`);
     expect((xml.match(/<Version>/g) ?? []).length).toBe(2);
@@ -92,7 +92,7 @@ describe.skipIf(!onS3)("S3 remove() on a versioned bucket", () => {
   it("stays absent from list(), scan() and count()", async () => {
     const key = name();
     await bucket.file(key).write("v1");
-    await bucket.file(key).remove();
+    await bucket.file(key).delete();
 
     const filter = new RegExp(key);
     expect(await bucket.count(filter)).toBe(0);
@@ -102,7 +102,7 @@ describe.skipIf(!onS3)("S3 remove() on a versioned bucket", () => {
     }
   });
 
-  it("moveTo() leaves the source's versions behind, like remove()", async () => {
+  it("moveTo() leaves the source's versions behind, like delete()", async () => {
     const src = name();
     const dst = name();
     await bucket.file(src).write("v1");
@@ -119,7 +119,7 @@ describe.skipIf(!onS3)("S3 remove() on a versioned bucket", () => {
   });
 });
 
-describe.skipIf(!onGCS)("GCS remove() on a versioned bucket", () => {
+describe.skipIf(!onGCS)("GCS delete() on a versioned bucket", () => {
   const api = `${GCS_URL}/storage/v1/b/${GCS_BUCKET}`;
   let bucket: ReturnType<typeof GCS>;
 
@@ -138,7 +138,7 @@ describe.skipIf(!onGCS)("GCS remove() on a versioned bucket", () => {
     await file.write("v2");
     expect(await file.text()).toBe("v2");
 
-    await file.remove();
+    await file.delete();
     expect(await file.exists()).toBe(false);
     expect(await file.info()).toBeNull();
     expect(await codeOf(() => file.text())).toBe("NOT_FOUND"); // not "v1"
@@ -149,7 +149,7 @@ describe.skipIf(!onGCS)("GCS remove() on a versioned bucket", () => {
     const file = bucket.file(key);
     await file.write("v1");
     await file.write("v2");
-    await file.remove();
+    await file.delete();
 
     const res = await fetch(`${api}/o?versions=true`);
     const all = (await res.json()) as { items?: { name: string }[] };
@@ -160,7 +160,7 @@ describe.skipIf(!onGCS)("GCS remove() on a versioned bucket", () => {
   it("stays absent from list(), scan() and count()", async () => {
     const key = name();
     await bucket.file(key).write("v1");
-    await bucket.file(key).remove();
+    await bucket.file(key).delete();
 
     const filter = new RegExp(key);
     expect(await bucket.count(filter)).toBe(0);

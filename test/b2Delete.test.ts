@@ -1,5 +1,5 @@
-// A bulk remove() on B2 uses its S3-compatible API, which deletes in batches,
-// and its own API for whatever the batches could not remove.
+// A bulk delete() on B2 uses its S3-compatible API, which deletes in batches,
+// and its own API for whatever the batches could not delete.
 import { B2, GCS } from "../src/index.ts";
 import {
   b2Login,
@@ -56,12 +56,12 @@ function mockB2(names: string[], answers: Answers = {}) {
 
 const make = () => B2("b", { id: "my-id", secret: "my-secret" });
 
-describe("B2 bucket.remove() in batches", () => {
+describe("B2 bucket.delete() in batches", () => {
   restoreFetch();
 
   it("sends up to 1000 files per request, with the same keys", async () => {
     const { batches, hidden, requests } = mockB2(named(2500));
-    expect((await make().remove(/./)).length).toBe(2500);
+    expect((await make().delete(/./)).length).toBe(2500);
     expect(batches.map((b) => b.length)).toEqual([1000, 1000, 500]);
     expect(hidden).toEqual([]);
     const { url, headers } = requests[0];
@@ -75,7 +75,7 @@ describe("B2 bucket.remove() in batches", () => {
     const { batches, hidden } = mockB2(named(1500), {
       batch: () => makeResponse("", 403),
     });
-    expect((await make().remove(/./)).length).toBe(1500);
+    expect((await make().delete(/./)).length).toBe(1500);
     expect(batches.length).toBe(1);
     expect(hidden.length).toBe(1500);
   });
@@ -85,7 +85,7 @@ describe("B2 bucket.remove() in batches", () => {
       batch: (keys) =>
         keys[0] === "f0.txt" ? makeResponse("", 503) : confirm(keys),
     });
-    await make().remove(/./);
+    await make().delete(/./);
     expect(batches.length).toBe(5 + 2);
     expect(hidden.length).toBe(1000);
   });
@@ -94,17 +94,17 @@ describe("B2 bucket.remove() in batches", () => {
     const { batches, hidden } = mockB2(named(1000), {
       batch: (keys, n) => (n === 1 ? makeResponse("", 503) : confirm(keys)),
     });
-    expect((await make().remove(/./)).length).toBe(1000);
+    expect((await make().delete(/./)).length).toBe(1000);
     expect(batches.length).toBe(2);
     expect(hidden).toEqual([]);
   });
 
-  it("goes one by one for the files a batch did not remove", async () => {
+  it("goes one by one for the files a batch did not delete", async () => {
     const { hidden } = mockB2(named(4), {
       batch: () => confirm(["f0.txt", "f3.txt"]),
       hide: (name) => json({}, name === "f1.txt" ? 403 : 200),
     });
-    const err = await caught(() => make().remove(/./));
+    const err = await caught(() => make().delete(/./));
     expect(hidden).toEqual(["f1.txt", "f2.txt"]);
     expect(err.failed.map((f: any) => f.file.path)).toEqual(["f1.txt"]);
     expect(err.failed[0].error.code).toBe("FORBIDDEN");
@@ -112,7 +112,7 @@ describe("B2 bucket.remove() in batches", () => {
 
   it("goes one by one without an S3 address", async () => {
     const { batches, hidden } = mockB2(named(3), { s3ApiUrl: "" });
-    await make().remove(/./);
+    await make().delete(/./);
     expect(batches).toEqual([]);
     expect(hidden.length).toBe(3);
   });
@@ -126,25 +126,25 @@ describe("B2 bucket.remove() in batches", () => {
       },
     });
     const { signal } = controller;
-    const err = await caught(() => make().remove(/./, { signal }));
+    const err = await caught(() => make().delete(/./, { signal }));
     expect(err?.code).toBe("ABORTED");
     expect(hidden).toEqual([]);
   });
 });
 
-describe("B2 file.remove()", () => {
+describe("B2 file.delete()", () => {
   restoreFetch();
 
   it("is FORBIDDEN for a key without the permission", async () => {
     mockB2([], { hide: () => json({ code: "unauthorized" }, 401) });
-    const err = await caught(() => make().file("a.txt").remove());
+    const err = await caught(() => make().file("a.txt").delete());
     expect(err).toMatchObject({ code: "FORBIDDEN", status: 401 });
   });
 
   for (const code of ["already_hidden", "no_such_file", "not_found"])
-    it(`counts ${code} as removed`, async () => {
+    it(`counts ${code} as deleted`, async () => {
       const { hidden } = mockB2([], { hide: () => json({ code }, 400) });
-      await make().file("a.txt").remove();
+      await make().file("a.txt").delete();
       expect(hidden.length).toBe(1);
     });
 
@@ -156,36 +156,36 @@ describe("B2 file.remove()", () => {
         return json({ code: "already_hidden" }, 400);
       },
     });
-    await make().file("a.txt").remove();
+    await make().file("a.txt").delete();
     expect(hidden.length).toBe(3);
   });
 
   it("does not retry a refusal", async () => {
     const { hidden } = mockB2([], { hide: () => json({}, 403) });
-    const err = await caught(() => make().file("a.txt").remove());
+    const err = await caught(() => make().file("a.txt").delete());
     expect(err?.status).toBe(403);
     expect(hidden.length).toBe(1);
   });
 });
 
-describe("removing one by one", () => {
+describe("deleting one by one", () => {
   restoreFetch();
 
   it("runs at most 50 requests at once", async () => {
     let active = 0;
     let most = 0;
-    let removed = 0;
+    let deleted = 0;
     mockFetch(async (_, init) => {
       if (init?.method !== "DELETE")
         return json({ items: named(180).map((name) => ({ name })) });
       most = Math.max(most, ++active);
       await new Promise((resolve) => setTimeout(resolve, 1));
       active--;
-      removed++;
+      deleted++;
       return json({});
     });
-    await GCS("b", { anonymous: true }).remove(/./);
+    await GCS("b", { anonymous: true }).delete(/./);
     expect(most).toBe(50);
-    expect(removed).toBe(180);
+    expect(deleted).toBe(180);
   });
 });

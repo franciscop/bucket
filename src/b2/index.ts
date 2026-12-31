@@ -98,7 +98,7 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
 
   // Only the S3-compatible API deletes in batches. It also hides the files, but
   // it refuses master keys, so whatever it leaves is hidden one by one.
-  protected async _removeAll(files: B2File[], opts?: ReadOptions) {
+  protected async _deleteAll(files: B2File[], opts?: ReadOptions) {
     const { provider, s3: http, session } = this.ctx;
     const { s3Url: url } = await abortable(session.get(), opts?.signal);
     const signal = opts?.signal;
@@ -118,7 +118,7 @@ class BackblazeInstance extends BaseBucket<B2Context, B2File> {
           // Refused, so the next batches would be too.
           batches = isTransient(err);
         }
-      failed.push(...(await super._removeAll(left, opts)));
+      failed.push(...(await super._deleteAll(left, opts)));
     }
     return failed;
   }
