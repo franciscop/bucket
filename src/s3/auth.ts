@@ -42,7 +42,7 @@ function readToken(name: string, path: string): string {
 async function assumeRole(role: string, path: string, region: string) {
   const token = readToken("AWS_WEB_IDENTITY_TOKEN_FILE", path);
   // Where the code runs, which can be another region than the bucket's.
-  const near = env.AWS_REGION || region;
+  const near = env.AWS_REGION || env.AWS_DEFAULT_REGION || region;
   const host = `sts.${near}.${awsDomain(near)}`;
   const body = new URLSearchParams({
     Action: "AssumeRoleWithWebIdentity",

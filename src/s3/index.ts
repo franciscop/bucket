@@ -32,7 +32,7 @@ export interface S3Config {
  * @param config.id - Access Key ID (falls back to `AWS_ACCESS_KEY_ID`)
  * @param config.secret - Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY`)
  * @param config.sessionToken - Session token for temporary credentials (falls back to `AWS_SESSION_TOKEN`)
- * @param config.region - AWS region, default `"us-east-1"` (falls back to `AWS_REGION`)
+ * @param config.region - AWS region, default `"us-east-1"` (falls back to `AWS_REGION`, then `AWS_DEFAULT_REGION`)
  * @param config.url - Endpoint without the bucket, which gets appended (falls back to `AWS_ENDPOINT_URL`)
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AWS_PUBLIC_URL`)
  *
@@ -60,7 +60,7 @@ export default function S3(
     id,
     secret,
     sessionToken,
-    region = env.AWS_REGION || "us-east-1",
+    region = env.AWS_REGION || env.AWS_DEFAULT_REGION || "us-east-1",
     url,
     publicUrl = env.AWS_PUBLIC_URL || "",
   } = config;

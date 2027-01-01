@@ -1312,6 +1312,11 @@ async function request(provider, what, url, init = {}) {
   }
   return res;
 }
+function otherRegion(res) {
+  const region = res.headers.get("x-amz-bucket-region");
+  if (!region || res.status !== 301) return "";
+  return `: the bucket is in "${region}", set the "region" option or AWS_REGION`;
+}
 function redirection(res) {
   const location = res.headers.get("location");
   if (!location || res.status < 300 || res.status > 399) return "";
@@ -1350,7 +1355,7 @@ async function isDenied(res) {
 async function checkStatus(res, provider, what, ok = [], path2, code) {
   if (res.ok || ok.includes(res.status)) return res;
   const file = path2 ? ` for "${path2}"` : "";
-  const reason = redirection(res) || await reasonOf(res);
+  const reason = otherRegion(res) || redirection(res) || await reasonOf(res);
   if (/^: ExpiredToken\b/.test(reason)) code = "UNAUTHORIZED";
   const error = new BucketError(
     `${provider} ${what} error: ${res.status}${file}${reason}`,
@@ -2808,7 +2813,7 @@ function readToken2(name, path2) {
 }
 async function assumeRole(role, path2, region) {
   const token = readToken2("AWS_WEB_IDENTITY_TOKEN_FILE", path2);
-  const near = env.AWS_REGION || region;
+  const near = env.AWS_REGION || env.AWS_DEFAULT_REGION || region;
   const host = `sts.${near}.${awsDomain(near)}`;
   const body = new URLSearchParams({
     Action: "AssumeRoleWithWebIdentity",
@@ -2940,7 +2945,7 @@ function S3(bucket = env.AWS_BUCKET || "", config = {}) {
     id,
     secret,
     sessionToken,
-    region = env.AWS_REGION || "us-east-1",
+    region = env.AWS_REGION || env.AWS_DEFAULT_REGION || "us-east-1",
     url,
     publicUrl = env.AWS_PUBLIC_URL || ""
   } = config;
@@ -3543,7 +3548,10 @@ var GCSInstance = class extends BaseBucket {
     };
   }
   async page(prefix, cursor, opts) {
-    const params = new URLSearchParams({ maxResults: "1000" });
+    const params = new URLSearchParams({
+      maxResults: "1000",
+      fields: "items/name,nextPageToken"
+    });
     if (prefix) params.set("prefix", prefix);
     if (cursor) params.set("pageToken", cursor);
     const res = await this.ctx.http.get(
@@ -3936,7 +3944,7 @@ function resolveConfig2(container, config) {
   const passed = [config.account, config.key, config.connectionString].some(
     (value) => value !== void 0
   );
-  const cs = passed ? config.connectionString : env.AZURE_CONNECTION_STRING;
+  const cs = passed ? config.connectionString : env.AZURE_CONNECTION_STRING || env.AZURE_STORAGE_CONNECTION_STRING;
   const parsed = cs ? parseConnectionString(cs) : null;
   if (parsed && !(parsed.account && parsed.key))
     invalidConfig(
@@ -3946,8 +3954,8 @@ function resolveConfig2(container, config) {
     invalidConfig(
       `Azure account "${config.account}" does not match the AccountName "${parsed.account}" in the connection string`
     );
-  const account = parsed ? parsed.account : (passed ? config.account : env.AZURE_ACCOUNT) ?? "";
-  const key = parsed ? parsed.key : (passed ? config.key : env.AZURE_KEY) ?? "";
+  const account = parsed ? parsed.account : (passed ? config.account : env.AZURE_ACCOUNT || env.AZURE_STORAGE_ACCOUNT) ?? "";
+  const key = parsed ? parsed.key : (passed ? config.key : env.AZURE_KEY || env.AZURE_STORAGE_KEY) ?? "";
   if (passed && !parsed && !account)
     invalidConfig(
       'Azure needs an "account" when passing a "key". Pass neither to read both from the environment.'

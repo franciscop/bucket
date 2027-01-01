@@ -281,7 +281,7 @@ export interface S3Config {
  * @param config.id - Access Key ID (falls back to `AWS_ACCESS_KEY_ID`)
  * @param config.secret - Secret Access Key (falls back to `AWS_SECRET_ACCESS_KEY`)
  * @param config.sessionToken - Session token for temporary credentials (falls back to `AWS_SESSION_TOKEN`)
- * @param config.region - AWS region, default `"us-east-1"` (falls back to `AWS_REGION`)
+ * @param config.region - AWS region, default `"us-east-1"` (falls back to `AWS_REGION`, then `AWS_DEFAULT_REGION`)
  * @param config.url - Endpoint without the bucket, which gets appended (falls back to `AWS_ENDPOINT_URL`)
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AWS_PUBLIC_URL`)
  *
@@ -375,9 +375,9 @@ export interface GCSConfig {
  */
 export function GCS(bucket?: string, config?: GCSConfig): GCSBucket;
 export interface AzureConfig {
-	/** Storage account name (falls back to `AZURE_ACCOUNT`) */
+	/** Storage account name (falls back to `AZURE_ACCOUNT` or `AZURE_STORAGE_ACCOUNT`) */
 	account?: string;
-	/** Base64-encoded storage account key (falls back to `AZURE_KEY`).
+	/** Base64-encoded storage account key (falls back to `AZURE_KEY` or `AZURE_STORAGE_KEY`).
 	 * Omit to use Managed Identity (Azure VMs, App Service, Container Apps, etc.) */
 	key?: string;
 	/** Client id of a user-assigned Managed Identity (falls back to
@@ -386,7 +386,8 @@ export interface AzureConfig {
 	/** Override the blob host (falls back to `AZURE_URL`). Use for the Azurite
 	 * emulator or sovereign clouds, e.g. `http://127.0.0.1:10000/devstoreaccount1`. */
 	url?: string;
-	/** Full Azure connection string (falls back to `AZURE_CONNECTION_STRING`).
+	/** Full Azure connection string (falls back to `AZURE_CONNECTION_STRING`
+	 * or `AZURE_STORAGE_CONNECTION_STRING`).
 	 * Its account, key, and BlobEndpoint or EndpointSuffix are used. */
 	connectionString?: string;
 	/** Public origin the container is served from, e.g. a Front Door domain
@@ -397,8 +398,8 @@ export interface AzureConfig {
  * Create an Azure Blob Storage container handle.
  *
  * @param container - Container name (falls back to `AZURE_CONTAINER` env var)
- * @param config.account - Storage account name (falls back to `AZURE_ACCOUNT`)
- * @param config.key - Base64-encoded storage account key (falls back to `AZURE_KEY`).
+ * @param config.account - Storage account name (falls back to `AZURE_ACCOUNT` or `AZURE_STORAGE_ACCOUNT`)
+ * @param config.key - Base64-encoded storage account key (falls back to `AZURE_KEY` or `AZURE_STORAGE_KEY`).
  *   Omit to use Managed Identity (Azure VMs, App Service, Container Apps, etc.)
  * @param config.clientId - Client id of a user-assigned Managed Identity (falls
  *   back to `AZURE_CLIENT_ID`)
@@ -406,7 +407,7 @@ export interface AzureConfig {
  *   the Azurite emulator or sovereign clouds, e.g.
  *   `http://127.0.0.1:10000/devstoreaccount1`.
  * @param config.connectionString - Full Azure connection string (falls back to
- *   `AZURE_CONNECTION_STRING`). Its account, key, and BlobEndpoint or EndpointSuffix are used.
+ *   `AZURE_CONNECTION_STRING` or `AZURE_STORAGE_CONNECTION_STRING`). Its account, key, and BlobEndpoint or EndpointSuffix are used.
  * @param config.publicUrl - Public origin for `file.publicUrl()` (falls back to `AZURE_PUBLIC_URL`)
  *
  * `account`, `key` and `connectionString` come all from the config or all from

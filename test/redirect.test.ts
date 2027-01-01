@@ -77,3 +77,19 @@ for (const [name, make] of Object.entries(buckets))
       expect(await source.exists()).toBe(true);
     });
   });
+
+describe("a bucket of S3 in another region", () => {
+  it("names the region to set", async () => {
+    const { url } = await serve((res) =>
+      res.writeHead(301, { "x-amz-bucket-region": "eu-west-1" }).end(),
+    );
+    const bucket = buckets.S3(url);
+    for (const run of [
+      () => bucket.file("a.txt").exists(),
+      () => bucket.list(),
+    ])
+      expect((await caught(run)).message).toContain(
+        'the bucket is in "eu-west-1", set the "region" option or AWS_REGION',
+      );
+  });
+});

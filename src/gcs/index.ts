@@ -16,12 +16,7 @@ import {
 import { TokenCache } from "../lib/TokenCache.ts";
 import { BaseBucket } from "../lib/BaseBucket.ts";
 import type { BucketInfo, GCSBucket } from "../lib/types.ts";
-import {
-  GCSFile,
-  makeUrl,
-  type GCSContext,
-  type GCSObjectMeta,
-} from "./File.ts";
+import { GCSFile, makeUrl, type GCSContext } from "./File.ts";
 import { env } from "../lib/env.ts";
 
 export interface GCSConfig {
@@ -129,7 +124,10 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
   }
 
   protected async page(prefix: string, cursor?: string, opts?: ReadOptions) {
-    const params = new URLSearchParams({ maxResults: "1000" });
+    const params = new URLSearchParams({
+      maxResults: "1000",
+      fields: "items/name,nextPageToken",
+    });
     if (prefix) params.set("prefix", prefix);
     if (cursor) params.set("pageToken", cursor);
     const res = await this.ctx.http.get(
@@ -137,7 +135,7 @@ class GCSInstance extends BaseBucket<GCSContext, GCSFile> {
       { signal: opts?.signal, what: "list" },
     );
     const data = await readJson<{
-      items?: GCSObjectMeta[];
+      items?: { name: string }[];
       nextPageToken?: string;
     }>(res, this.ctx.provider, "list");
     return {

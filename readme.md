@@ -1111,15 +1111,15 @@ const bucket = S3("my-bucket-name", {
 
 Environment variable fallbacks:
 
-| Option         | Env var                 |
-| -------------- | ----------------------- |
-| bucket name    | `AWS_BUCKET`            |
-| `id`           | `AWS_ACCESS_KEY_ID`     |
-| `secret`       | `AWS_SECRET_ACCESS_KEY` |
-| `region`       | `AWS_REGION`            |
-| `sessionToken` | `AWS_SESSION_TOKEN`     |
-| `url`          | `AWS_ENDPOINT_URL`      |
-| `publicUrl`    | `AWS_PUBLIC_URL`        |
+| Option         | Env var                              |
+| -------------- | ------------------------------------ |
+| bucket name    | `AWS_BUCKET`                         |
+| `id`           | `AWS_ACCESS_KEY_ID`                  |
+| `secret`       | `AWS_SECRET_ACCESS_KEY`              |
+| `region`       | `AWS_REGION` or `AWS_DEFAULT_REGION` |
+| `sessionToken` | `AWS_SESSION_TOKEN`                  |
+| `url`          | `AWS_ENDPOINT_URL`                   |
+| `publicUrl`    | `AWS_PUBLIC_URL`                     |
 
 `sessionToken` is the third part of a temporary STS credential. If you pass temporary keys by hand, pass it with them, since `AWS_SESSION_TOKEN` is only read together with the other two variables. You rarely need to: leave all three unset and the credentials are resolved for you, from the environment variables on Lambda, from the role of the pod on EKS (IRSA or Pod Identity), from the container credentials endpoint on ECS, and from the instance metadata service (IMDSv2) on EC2.
 
@@ -1265,15 +1265,15 @@ const bucket = Azure("my-container", {
 
 Give the identity the "Storage Blob Data Contributor" role on the container. Until then every request fails with `"FORBIDDEN"`, and a new role can take 10 minutes to work.
 
-| Option             | Env var                   |
-| ------------------ | ------------------------- |
-| container name     | `AZURE_CONTAINER`         |
-| `account`          | `AZURE_ACCOUNT`           |
-| `key`              | `AZURE_KEY`               |
-| `clientId`         | `AZURE_CLIENT_ID`         |
-| `url`              | `AZURE_URL`               |
-| `connectionString` | `AZURE_CONNECTION_STRING` |
-| `publicUrl`        | `AZURE_PUBLIC_URL`        |
+| Option             | Env var                                                        |
+| ------------------ | -------------------------------------------------------------- |
+| container name     | `AZURE_CONTAINER`                                              |
+| `account`          | `AZURE_ACCOUNT` or `AZURE_STORAGE_ACCOUNT`                     |
+| `key`              | `AZURE_KEY` or `AZURE_STORAGE_KEY`                             |
+| `clientId`         | `AZURE_CLIENT_ID`                                              |
+| `url`              | `AZURE_URL`                                                    |
+| `connectionString` | `AZURE_CONNECTION_STRING` or `AZURE_STORAGE_CONNECTION_STRING` |
+| `publicUrl`        | `AZURE_PUBLIC_URL`                                             |
 
 `account`, `key` and `connectionString` are read as a group: if you pass any of them, none are read from the environment. An `account` alone therefore always means Managed Identity, even with `AZURE_KEY` set.
 

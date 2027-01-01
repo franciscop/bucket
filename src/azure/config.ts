@@ -8,9 +8,9 @@ import {
 import { env } from "../lib/env.ts";
 
 export interface AzureConfig {
-  /** Storage account name (falls back to `AZURE_ACCOUNT`) */
+  /** Storage account name (falls back to `AZURE_ACCOUNT` or `AZURE_STORAGE_ACCOUNT`) */
   account?: string;
-  /** Base64-encoded storage account key (falls back to `AZURE_KEY`).
+  /** Base64-encoded storage account key (falls back to `AZURE_KEY` or `AZURE_STORAGE_KEY`).
    * Omit to use Managed Identity (Azure VMs, App Service, Container Apps, etc.) */
   key?: string;
   /** Client id of a user-assigned Managed Identity (falls back to
@@ -19,7 +19,8 @@ export interface AzureConfig {
   /** Override the blob host (falls back to `AZURE_URL`). Use for the Azurite
    * emulator or sovereign clouds, e.g. `http://127.0.0.1:10000/devstoreaccount1`. */
   url?: string;
-  /** Full Azure connection string (falls back to `AZURE_CONNECTION_STRING`).
+  /** Full Azure connection string (falls back to `AZURE_CONNECTION_STRING`
+   * or `AZURE_STORAGE_CONNECTION_STRING`).
    * Its account, key, and BlobEndpoint or EndpointSuffix are used. */
   connectionString?: string;
   /** Public origin the container is served from, e.g. a Front Door domain
@@ -97,7 +98,9 @@ export function resolveConfig(
   const passed = [config.account, config.key, config.connectionString].some(
     (value) => value !== undefined,
   );
-  const cs = passed ? config.connectionString : env.AZURE_CONNECTION_STRING;
+  const cs = passed
+    ? config.connectionString
+    : env.AZURE_CONNECTION_STRING || env.AZURE_STORAGE_CONNECTION_STRING;
   const parsed = cs ? parseConnectionString(cs) : null;
   if (parsed && !(parsed.account && parsed.key))
     invalidConfig(
@@ -110,10 +113,12 @@ export function resolveConfig(
     );
   const account = parsed
     ? parsed.account
-    : ((passed ? config.account : env.AZURE_ACCOUNT) ?? "");
+    : ((passed
+        ? config.account
+        : env.AZURE_ACCOUNT || env.AZURE_STORAGE_ACCOUNT) ?? "");
   const key = parsed
     ? parsed.key
-    : ((passed ? config.key : env.AZURE_KEY) ?? "");
+    : ((passed ? config.key : env.AZURE_KEY || env.AZURE_STORAGE_KEY) ?? "");
   if (passed && !parsed && !account)
     invalidConfig(
       'Azure needs an "account" when passing a "key". ' +

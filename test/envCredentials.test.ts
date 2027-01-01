@@ -155,3 +155,50 @@ describe("Azure keys and the environment", () => {
     expect(sent.auth).toStartWith("SharedKey mine:");
   });
 });
+
+describe("the names that the tools of each provider use", () => {
+  const KEYS = { AWS_ACCESS_KEY_ID: "env-id", AWS_SECRET_ACCESS_KEY: "s" };
+
+  it("reads the region of the AWS CLI", () => {
+    const sent = request(`S3("b")`, {
+      ...KEYS,
+      AWS_DEFAULT_REGION: "eu-west-1",
+    });
+    expect(sent.auth).toContain("/eu-west-1/");
+  });
+
+  it("prefers AWS_REGION", () => {
+    const sent = request(`S3("b")`, {
+      ...KEYS,
+      AWS_REGION: "eu-west-2",
+      AWS_DEFAULT_REGION: "eu-west-1",
+    });
+    expect(sent.auth).toContain("/eu-west-2/");
+  });
+
+  it("reads the account and key of the Azure CLI", () => {
+    const sent = request(`Azure("c")`, {
+      AZURE_STORAGE_ACCOUNT: "cliaccount",
+      AZURE_STORAGE_KEY: "ZW52",
+    });
+    expect(sent.auth).toStartWith("SharedKey cliaccount:");
+  });
+
+  it("reads the connection string of the Azure CLI", () => {
+    const sent = request(`Azure("c")`, {
+      AZURE_STORAGE_CONNECTION_STRING:
+        "AccountName=cliaccount;AccountKey=ZW52;BlobEndpoint=https://env.example/cliaccount",
+    });
+    expect(sent.url).toStartWith("https://env.example/cliaccount/c");
+  });
+
+  it("prefers the shorter Azure names", () => {
+    const sent = request(`Azure("c")`, {
+      AZURE_ACCOUNT: "envaccount",
+      AZURE_KEY: "ZW52",
+      AZURE_STORAGE_ACCOUNT: "cliaccount",
+      AZURE_STORAGE_KEY: "ZW52",
+    });
+    expect(sent.auth).toStartWith("SharedKey envaccount:");
+  });
+});

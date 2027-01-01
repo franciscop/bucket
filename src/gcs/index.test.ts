@@ -223,6 +223,8 @@ describe("GCS bucket.list()", () => {
     expect(files.map((f) => f.name)).toEqual(["a.txt", "b.txt"]);
     expect(requests.length).toBe(2);
     expect(requests[1]).toContain("pageToken=tok2");
+    // Only the names, since a page is much larger with every detail.
+    expect(requests[0]).toContain("fields=items%2Fname%2CnextPageToken");
   });
 
   it("throws on non-OK response", async () => {

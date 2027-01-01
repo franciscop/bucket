@@ -261,6 +261,13 @@ export async function request(
   return res;
 }
 
+/** The region that S3 names when a bucket was asked for in another one. */
+function otherRegion(res: Response): string {
+  const region = res.headers.get("x-amz-bucket-region");
+  if (!region || res.status !== 301) return "";
+  return `: the bucket is in "${region}", set the "region" option or AWS_REGION`;
+}
+
 /** Where a response redirects to, without the query since it can be signed. */
 function redirection(res: Response): string {
   const location = res.headers.get("location");
@@ -322,7 +329,7 @@ export async function checkStatus(
 ): Promise<Response> {
   if (res.ok || ok.includes(res.status)) return res;
   const file = path ? ` for "${path}"` : "";
-  const reason = redirection(res) || (await reasonOf(res));
+  const reason = otherRegion(res) || redirection(res) || (await reasonOf(res));
   // S3 answers a 400 for temporary keys that expired.
   if (/^: ExpiredToken\b/.test(reason)) code = "UNAUTHORIZED";
   const error = new BucketError(
